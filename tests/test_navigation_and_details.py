@@ -72,6 +72,8 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
     conflicting = _dispatch("action=dhcp_preview", viewer, config).body
     assert b"0 included, 3 excluded" in conflicting
     assert conflicting.count(b"Conflicting reservation values: hostname, MAC address, IPv4 address") == 2
+    assert b'href="?action=validate&amp;host_id=other&amp;severity=error">View validation errors</a>' in conflicting
+    assert conflicting.count(b">View validation errors</a>") == 1
     assert b"fixed-address 192.0.2.10" not in conflicting
 
 

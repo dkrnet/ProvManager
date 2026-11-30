@@ -1303,6 +1303,14 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
     reservations = []
     exclusions = []
     candidates = []
+
+    def exclude(host, reason):
+        link = ""
+        if host["id"] in invalid:
+            query = urlencode({"action": "validate", **_validation_scope("hosts", host["id"]), "severity": "error"})
+            link = ' (<a href="?{}">View validation errors</a>)'.format(html.escape(query, quote=True))
+        exclusions.append(f"<li>{_record_link('hosts', host)} — {html.escape(reason)}{link}</li>")
+
     for host in sorted(hosts, key=lambda record: (str(record.get("hostname", "")).casefold(), record["id"])):
         hostname = host.get("hostname")
         nic = _host_interface(host, host.get("provisioning_interface"))
@@ -1319,7 +1327,7 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
         else:
             candidates.append((host, hostname.rstrip(".").lower(), mac, address))
             continue
-        exclusions.append(f"<li>{_record_link('hosts', host)} — {reason}</li>")
+        exclude(host, reason)
     names = Counter(name for _, name, _, _ in candidates)
     macs = Counter(mac for _, _, mac, _ in candidates)
     addresses = Counter(address for _, _, _, address in candidates)
@@ -1336,7 +1344,7 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
         else:
             reservations.append(f"host {name} {{\n    hardware ethernet {mac};\n    fixed-address {address};\n}}")
             continue
-        exclusions.append(f"<li>{_record_link('hosts', host)} — {reason}</li>")
+        exclude(host, reason)
     target = html.escape(target_path)
     main_file = html.escape(config.dhcp_config_file)
     include_path = target_path.replace("\\", "\\\\").replace('"', '\\"')
