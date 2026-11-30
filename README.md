@@ -225,13 +225,24 @@ sudo semodule -r provmanager_tftp_read
 
 ### Host editing
 
-The initial host editor changes hostname and description. To enable it,
-provide a stable, randomly generated secret of at least 32 characters to
-the CGI environment as `PROVMANAGER_CSRF_SECRET`. Provision a separate
-writable `AUDIT_LOG_FILE`, a writable `LOCK_DIR`, and permission to replace
-`HOSTS_FILE` in its containing directory. Keep the secret in administrator-only
-configuration. Host saves reserialize YAML and preserve record data, but do
-not preserve comments or formatting.
+The initial host editor changes hostname and description. Generate a
+stable secret on the server with `openssl rand -hex 32`. In the
+administrator-only Apache configuration, add this directive inside the
+existing `<Location>` block that covers the ProvManager CGI URL:
+
+```apache
+SetEnv PROVMANAGER_CSRF_SECRET "paste-generated-value-here"
+```
+
+Replace the placeholder with the generated value. Keep it outside the web
+root and Git. Run `sudo apachectl configtest` and, if it passes, reload Apache
+with `sudo systemctl reload httpd` on systems using the `httpd` service.
+Open Host Detail as a user with host-write permission to check for **Edit host**.
+
+Provision a separate writable `AUDIT_LOG_FILE`, a writable `LOCK_DIR`, and
+permission to replace `HOSTS_FILE` in its containing directory. Host saves
+preserve record data and reserialize the YAML. Comments and formatting
+are discarded.
 
 ### Build output
 
