@@ -147,7 +147,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'value="boot"' in boot_options and b'value="ks"' not in boot_options
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
-              "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image",
+              "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image", "enabled": "false",
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
               "provisioning_interface": "eno2", "network_interfaces": "provisioning=eno1\nstorage=eno2",
               "nic.eno2.ipv4_address": "192.0.2.20", "nic.eno2.ipv4_netmask": "255.255.255.0"}
@@ -183,6 +183,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert _parse_catalog_document(hosts.read_bytes())["records"][0]["installer_id"] == "image"
     saved_host = _parse_catalog_document(hosts.read_bytes())["records"][0]
     assert saved_host["role_ids"] == ["updates", "base"]
+    assert saved_host["enabled"] is False
     assert saved_host["provisioning_interface"] == "eno2"
     assert b'Provisioning Interface</th><td>eno2 (storage)</td>' in request("host_view").body
     assert saved_host["network_interfaces"] == {"provisioning": "eno1", "storage": "eno2"}
@@ -190,6 +191,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert saved_host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
     assert (saved_host["kickstart_template_id"], saved_host["boot_template_id"]) == ("ks", "boot")
     saved_form = request("host_edit").body
+    assert b'<option value="false" selected>No</option>' in saved_form
     assert b'<option value="image" selected>Image</option>' in saved_form
     assert b"lab\nstorage</textarea>" in saved_form
     assert saved_form.index(b'name="role_ids" value="updates" checked') < saved_form.index(b'name="role_ids" value="base" checked')
@@ -232,7 +234,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     create_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', create_form.body)[1].decode()
     create_fields = {
         "revision": _host_catalog_revision(hosts.read_bytes()), "csrf": create_token,
-        "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "",
+        "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true",
         "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "",
         "network_interfaces": "provisioning=eno1", "new_nic.name": "eno1",
         "new_nic.mac_address": "02:00:00:00:00:04",
@@ -246,6 +248,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert ("Location", f"?action=host_view&id={new_id}") in result.headers
     added = _parse_catalog_document(hosts.read_bytes())["records"][-1]
     assert added["id"] == new_id and added["created_by"] == "editor"
+    assert added["enabled"] is True
     assert added["provisioning_state"] == "unconfigured" and added["provisioning_interface"] == "eno2"
     assert list(added["interfaces"]) == ["eno1", "eno2"]
     create_events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()][-2:]

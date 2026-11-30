@@ -230,6 +230,10 @@ first interface name, and MAC address. Use **Add another interface** to
 enter more NICs before saving. New hosts start as `unconfigured` and
 use the first NIC for provisioning unless you select another.
 
+**Enabled for provisioning** controls whether the host can appear in future
+DHCP and Ansible inventory outputs. Saving this setting leaves deployed
+configuration untouched.
+
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
 the NIC used by host views and provisioning previews. Edit network aliases
 separately, one `network=NIC` mapping per line. Each NIC must be defined on the host.

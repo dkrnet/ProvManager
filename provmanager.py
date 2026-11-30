@@ -2088,7 +2088,15 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         interfaces = current_host.get("interfaces")
         selected_nic = references.get("provisioning_interface")
         selected_nic = selected_nic if isinstance(selected_nic, str) else ""
-        selectors = []
+        enabled = references.get("enabled", True) is not False
+        selectors = [
+            '<label for="host-enabled">Enabled for provisioning</label>'
+            '<select id="host-enabled" name="enabled">'
+            '<option value="true"{}>Yes</option><option value="false"{}>No</option></select>'
+            '<p>This setting affects future DHCP and Ansible inventory previews.</p>'.format(
+                " selected" if enabled else "", "" if enabled else " selected"
+            )
+        ]
         if isinstance(interfaces, dict) and interfaces:
             nics = sorted(name for name, nic in interfaces.items() if isinstance(name, str) and isinstance(nic, dict))
             options = ['<option value="">Select an interface</option>']
@@ -2237,7 +2245,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        expected_fields = {"hostname", "description", "tags", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        expected_fields = {"hostname", "description", "tags", "enabled", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
         removed_nics = tuple(fields.pop("remove_nic", []))
@@ -2270,6 +2278,10 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         fields[key][0] for key in ("hostname", "description", "tags", "revision", "csrf")
     )
     references = {field: fields[field][0] or None for field in HOST_EDIT_REFERENCES}
+    enabled = fields["enabled"][0]
+    if enabled not in {"true", "false"}:
+        return page("<p>Choose Yes or No for Enabled for provisioning.</p>", "400 Bad Request")
+    references["enabled"] = enabled == "true"
     references["provisioning_interface"] = fields["provisioning_interface"][0] or None
     aliases_text = fields["network_interfaces"][0]
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
