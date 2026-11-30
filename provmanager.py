@@ -51,6 +51,12 @@ TEMPLATE_NAME_PATTERN = re.compile(TEMPLATE_NAME_SYNTAX)
 TEMPLATE_SCALAR_TYPES = (str, int, float, bool)
 HOST_PROVISIONING_STATES = ("unconfigured", "ready", "staged", "provisioning", "completed", "failed", "disabled")
 HOST_TEMPLATE_TYPES = {"template_id": None, "kickstart_template_id": "kickstart", "boot_template_id": "boot"}
+HOST_EDIT_REFERENCES = {
+    "installer_id": ("installers", "Installer"),
+    "template_id": ("templates", "Legacy template"),
+    "kickstart_template_id": ("templates", "Kickstart template"),
+    "boot_template_id": ("templates", "Boot template"),
+}
 INSTALLER_TEMPLATE_PATHS = {
     "installer_kernel_path": "kernel_path",
     "installer_initrd_path": "initrd_path",
@@ -190,7 +196,7 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
         "actor": identity.username, "roles": sorted(identity.roles), "capability": "hosts_write",
         "action": "host_update", "target_ids": [record_id], "outcome": outcome,
-        "summary": "Host hostname, description, tags, and installer edit",
+        "summary": "Host details and provisioning selections edit",
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -828,7 +834,7 @@ def _prepare_host_update(config: Config, payload: bytes, record_id: str, changes
     immutable = {"id", "created_at", "created_by", "updated_at", "updated_by"}
     if immutable.intersection(changes):
         raise CatalogError("Host identity and audit metadata cannot be edited.")
-    installer_changed = "installer_id" in changes and changes["installer_id"] != record.get("installer_id")
+    changed_references = [field for field in HOST_EDIT_REFERENCES if field in changes and changes[field] != record.get(field)]
     record.update(changes)
     record["updated_at"] = datetime.now(timezone.utc).isoformat()
     record["updated_by"] = actor
@@ -840,13 +846,16 @@ def _prepare_host_update(config: Config, payload: bytes, record_id: str, changes
     )]
     if relevant:
         raise CatalogError(relevant[0].message)
-    installer_id = record.get("installer_id")
-    if installer_changed and installer_id:
-        installer = next((item for item in catalogs["installers"] if item["id"] == installer_id), None)
-        if installer is None or installer.get("enabled", True) is False or any(
-            finding.catalog == "installers" and finding.record_id == installer_id for finding in errors
+    for field in changed_references:
+        reference = record.get(field)
+        if not reference:
+            continue
+        catalog, label = HOST_EDIT_REFERENCES[field]
+        item = next((item for item in catalogs[catalog] if item["id"] == reference), None)
+        if item is None or item.get("enabled", True) is False or any(
+            finding.catalog == catalog and finding.record_id == reference for finding in errors
         ):
-            raise CatalogError("Select an enabled installer without blocking validation findings.")
+            raise CatalogError(f"Select an enabled {label.lower()} without blocking validation findings.")
     other_host_errors = {
         (finding.record_id, finding.message) for finding in errors if finding.catalog == "hosts"
     }
@@ -1917,34 +1926,42 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     edit_url = "?" + urlencode({"action": "host_edit", "id": record_id})
     update_url = "?" + urlencode({"action": "host_update", "id": record_id})
 
-    def form(hostname, description, tags, installer_id, revision, error=""):
+    def form(hostname, description, tags, references, revision, error=""):
         token = _host_edit_token(secret, identity.username, record_id, revision)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         catalogs, findings = _validated_catalog_snapshot(config)
-        blocked = {finding.record_id for finding in findings if finding.catalog == "installers" and finding.severity == "error"}
-        choices = {"": "No installer"}
-        for installer in sorted(catalogs["installers"], key=lambda item: (str(item.get("name", "")).casefold(), item["id"])):
-            if installer.get("enabled", True) is not False and installer["id"] not in blocked:
-                choices[installer["id"]] = str(installer.get("name") or installer["id"])
-        if installer_id not in choices:
-            choices[installer_id] = f"{installer_id} (unavailable)"
-        options = "".join(
-            '<option value="{}"{}>{}</option>'.format(
-                html.escape(value, quote=True), " selected" if value == installer_id else "", html.escape(label)
+        blocked = {(finding.catalog, finding.record_id) for finding in findings if finding.severity == "error"}
+        selectors = []
+        for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
+            selected = references.get(field) or ""
+            selected = selected if isinstance(selected, str) else ""
+            kind = HOST_TEMPLATE_TYPES.get(field)
+            choices = {"": f"No {label.lower()}"}
+            for item in sorted(catalogs[catalog], key=lambda item: (str(item.get("name", "")).casefold(), item["id"])):
+                if item.get("enabled", True) is not False and (catalog, item["id"]) not in blocked and (
+                    kind is None or item.get("template_type") == kind
+                ):
+                    choices[item["id"]] = str(item.get("name") or item["id"])
+            if selected not in choices:
+                choices[selected] = f"{selected} (unavailable)"
+            options = "".join(
+                '<option value="{}"{}>{}</option>'.format(
+                    html.escape(value, quote=True), " selected" if value == selected else "", html.escape(name)
+                )
+                for value, name in choices.items()
             )
-            for value, label in choices.items()
-        )
+            selectors.append(f'<label for="{field}">{label}</label><select id="{field}" name="{field}">{options}</select>')
         return message + (
             '<form method="post" action="{}">'
             '<input type="hidden" name="revision" value="{}"><input type="hidden" name="csrf" value="{}">'
             '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
             '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
             '<label for="tags">Tags (one per line)</label><textarea id="tags" name="tags">{}</textarea>'
-            '<label for="installer-id">Installer</label><select id="installer-id" name="installer_id">{}</select>'
+            '{}<p>Clear the legacy template selection before assigning Kickstart or boot templates.</p>'
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
             *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags)),
-            options, html.escape(detail_url, quote=True),
+            "".join(selectors), html.escape(detail_url, quote=True),
         )
 
     if action == "host_edit":
@@ -1959,23 +1976,24 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             return page("<p>The host was not found.</p>", "404 Not Found")
         tags = host.get("tags", [])
         tag_text = "\n".join(str(tag) for tag in tags) if isinstance(tags, list) else str(tags or "")
-        current_installer = host.get("installer_id")
         return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), tag_text,
-                         current_installer if isinstance(current_installer, str) else "", _host_catalog_revision(payload)))
+                         host, _host_catalog_revision(payload)))
 
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The host form is too large.</p>", "413 Payload Too Large")
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=6)
-        if set(fields) != {"hostname", "description", "tags", "installer_id", "revision", "csrf"} or any(len(items) != 1 for items in fields.values()):
+        expected_fields = {"hostname", "description", "tags", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields))
+        if set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
             raise ValueError
     except (ValueError, UnicodeError):
         return page("<p>The host edit form is invalid.</p>", "400 Bad Request")
-    hostname, description, tags, installer_id, revision, token = (
-        fields[key][0] for key in ("hostname", "description", "tags", "installer_id", "revision", "csrf")
+    hostname, description, tags, revision, token = (
+        fields[key][0] for key in ("hostname", "description", "tags", "revision", "csrf")
     )
+    references = {field: fields[field][0] or None for field in HOST_EDIT_REFERENCES}
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     event_id = str(uuid.uuid4())
@@ -1991,7 +2009,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
 
             def prepare(payload):
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
-                changes = {"hostname": hostname, "description": description, "tags": tag_list, "installer_id": installer_id or None}
+                changes = {"hostname": hostname, "description": description, "tags": tag_list, **references}
                 updated = _prepare_host_update(config, payload, record_id, changes, identity.username)
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared")
                 return updated
@@ -2004,7 +2022,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except CatalogError as error:
-        return page(form(hostname, description, tags, installer_id, revision, str(error)), "400 Bad Request")
+        return page(form(hostname, description, tags, references, revision, str(error)), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")

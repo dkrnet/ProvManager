@@ -225,8 +225,9 @@ sudo semodule -r provmanager_tftp_read
 
 ### Host editing
 
-The host editor changes hostname, description, tags, and installer selection. Enter one tag per
-line. Generate a
+The host editor changes hostname, description, tags, installer, and template
+selections. Enter one tag per line. Clear the legacy template selection when
+switching to separate Kickstart and boot templates. Generate a
 stable secret on the server with `openssl rand -hex 32`. In the
 administrator-only Apache configuration, add this directive inside the
 existing `<Location>` block that covers the ProvManager CGI URL:
