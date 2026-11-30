@@ -53,7 +53,6 @@ HOST_PROVISIONING_STATES = ("unconfigured", "ready", "staged", "provisioning", "
 HOST_TEMPLATE_TYPES = {"template_id": None, "kickstart_template_id": "kickstart", "boot_template_id": "boot"}
 HOST_EDIT_REFERENCES = {
     "installer_id": ("installers", "Installer"),
-    "template_id": ("templates", "Legacy template"),
     "kickstart_template_id": ("templates", "Kickstart template"),
     "boot_template_id": ("templates", "Boot template"),
 }
@@ -1957,7 +1956,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
             '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
             '<label for="tags">Tags (one per line)</label><textarea id="tags" name="tags">{}</textarea>'
-            '{}<p>Clear the legacy template selection before assigning Kickstart or boot templates.</p>'
+            '{}'
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
             *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags)),

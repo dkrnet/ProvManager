@@ -118,12 +118,13 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert form.status == "200 OK"
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
+    assert b'name="template_id"' not in form.body
     boot_options = form.body.split(b'<select id="boot_template_id"', 1)[1].split(b"</select>", 1)[0]
     assert b'value="boot"' in boot_options and b'value="ks"' not in boot_options
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image",
-              "template_id": "", "kickstart_template_id": "ks", "boot_template_id": "boot"}
+              "kickstart_template_id": "ks", "boot_template_id": "boot"}
     body = urlencode(fields).encode()
     assert request("host_update").status.startswith("405")
     assert request("host_update", "POST", body, replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
