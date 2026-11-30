@@ -136,8 +136,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'name="network_interfaces">provisioning=eno1</textarea>' in form.body
     assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02"' in form.body
     assert b'<summary>Add interface</summary>' in form.body
-    assert b'Interface name (required)</label>' in form.body
-    assert b'MAC address (required)</label>' in form.body
+    assert b'Interface name <small>(required)</small></label>' in form.body
+    assert b'MAC address <small>(required)</small></label>' in form.body
+    assert b'Enabled for provisioning <small>(Affects future DHCP and Ansible inventory previews)</small></label>' in form.body
     assert b"Enter an interface name and MAC address to add a NIC." not in form.body
     assert b'name="remove_nic" value="eno2"' in form.body
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in request("host_view").body
@@ -200,7 +201,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b"lab\nstorage</textarea>" in saved_form
     assert saved_form.index(b'name="role_ids" value="updates" checked') < saved_form.index(b'name="role_ids" value="base" checked')
     role_row = saved_form.split(b'name="role_ids" value="updates" checked', 1)[1].split(b"</li>", 1)[0]
-    assert role_row.index("↑".encode()) < role_row.index("↓".encode()) < role_row.index(b"Updates (<code>")
+    assert role_row.index("↑".encode()) < role_row.index("↓".encode()) < role_row.index(b"Updates <small>(<code>")
     assert b'aria-label="Move updates up"' in role_row and b'aria-label="Move updates down"' in role_row
     events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
     assert [event["outcome"] for event in events] == ["prepared", "saved"]

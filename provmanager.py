@@ -1997,7 +1997,7 @@ def _host_role_picker(roles: List[str], available: Dict[str, str]) -> str:
             '<li><input id="host-role-{}" type="checkbox" name="role_ids" value="{}"{}> '
             '<button type="button" data-move="up" aria-label="Move {} up" hidden>↑</button> '
             '<button type="button" data-move="down" aria-label="Move {} down" hidden>↓</button> '
-            '<label for="host-role-{}" style="display:inline">{} (<code>{}</code>)</label></li>'.format(
+            '<label for="host-role-{}" style="display:inline">{} <small>(<code>{}</code>)</small></label></li>'.format(
                 index, html.escape(role, quote=True), checked,
                 html.escape(role, quote=True), html.escape(role, quote=True),
                 index, html.escape(name), html.escape(role),
@@ -2095,10 +2095,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         selected_nic = selected_nic if isinstance(selected_nic, str) else ""
         enabled = references.get("enabled", True) is not False
         selectors = [
-            '<label for="host-enabled">Enabled for provisioning</label>'
+            '<label for="host-enabled">Enabled for provisioning '
+            '<small>(Affects future DHCP and Ansible inventory previews)</small></label>'
             '<select id="host-enabled" name="enabled">'
             '<option value="true"{}>Yes</option><option value="false"{}>No</option></select>'
-            '<p>This setting affects future DHCP and Ansible inventory previews.</p>'.format(
+            .format(
                 " selected" if enabled else "", "" if enabled else " selected"
             )
         ]
@@ -2133,7 +2134,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 + "".join(options) + "</select>"
             )
             selectors.append(
-                '<label for="network-interfaces">Network aliases (one network=NIC mapping per line)</label>'
+                '<label for="network-interfaces">Network aliases <small>(one network=NIC mapping per line)</small></label>'
                 f'<textarea id="network-interfaces" name="network_interfaces">{html.escape(aliases_text)}</textarea>'
             )
             for name in nics:
@@ -2154,7 +2155,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             selectors.append('<input type="hidden" name="provisioning_interface" value="">')
             if creating:
                 selectors.append(
-                    '<label for="network-interfaces">Network aliases (one network=NIC mapping per line)</label>'
+                    '<label for="network-interfaces">Network aliases <small>(one network=NIC mapping per line)</small></label>'
                     f'<textarea id="network-interfaces" name="network_interfaces">{html.escape(aliases_text)}</textarea>'
                 )
             else:
@@ -2166,7 +2167,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             new_fields = []
             for field in ("name", *INTERFACE_FIELDS):
                 key = prefix + field
-                label = {"name": "Interface name (required)", "mac_address": "MAC address (required)"}.get(
+                label = {"name": "Interface name <small>(required)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
                     field, field.replace("_", " ").capitalize()
                 )
                 value = html.escape(nic.get(field, ""), quote=True)
@@ -2230,7 +2231,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<input type="hidden" name="revision" value="{}"><input type="hidden" name="csrf" value="{}">'
             '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
             '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
-            '<label for="tags">Tags (one per line)</label><textarea id="tags" name="tags">{}</textarea>'
+            '<label for="tags">Tags <small>(one per line)</small></label><textarea id="tags" name="tags">{}</textarea>'
             '{}'
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
