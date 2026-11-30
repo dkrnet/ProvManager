@@ -132,7 +132,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
-    assert b'<option value="eno1" selected>eno1</option>' in form.body
+    assert b'<option value="eno1" selected>eno1 (provisioning)</option>' in form.body
+    assert b'<option value="eno2">eno2</option>' in form.body
     assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body
     boot_options = form.body.split(b'<select id="boot_template_id"', 1)[1].split(b"</select>", 1)[0]
     assert b'value="boot"' in boot_options and b'value="ks"' not in boot_options

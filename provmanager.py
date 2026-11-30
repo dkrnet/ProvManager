@@ -2020,11 +2020,19 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         selectors = []
         if isinstance(interfaces, dict) and interfaces:
             nics = sorted(name for name, nic in interfaces.items() if isinstance(name, str) and isinstance(nic, dict))
+            aliases_by_nic = {}
+            aliases = current_host.get("network_interfaces")
+            if isinstance(aliases, dict):
+                for alias, nic in aliases.items():
+                    if isinstance(alias, str) and isinstance(nic, str):
+                        aliases_by_nic.setdefault(nic, []).append(alias)
             options = ['<option value="">Select an interface</option>']
             for name in nics:
                 escaped = html.escape(name, quote=True)
                 selected = " selected" if name == selected_nic else ""
-                options.append(f'<option value="{escaped}"{selected}>{escaped}</option>')
+                networks = aliases_by_nic.get(name, [])
+                label = f"{name} ({', '.join(sorted(networks))})" if networks else name
+                options.append(f'<option value="{escaped}"{selected}>{html.escape(label)}</option>')
             if selected_nic and selected_nic not in nics:
                 escaped = html.escape(selected_nic, quote=True)
                 options.append(f'<option value="{escaped}" selected>{escaped} (unavailable)</option>')
