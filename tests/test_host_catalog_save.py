@@ -162,6 +162,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         b'<tr><th scope="row">eno2</th><td>\xe2\x80\x94</td><td>02:00:00:00:00:02</td></tr></tbody>'
     ) in detail
     assert b"Network Interfaces</th>" not in detail
+    assert (
+        b'Variables</th><td><div style="overflow-wrap:anywhere">api_token=[redacted]</div>'
+        b'<div style="overflow-wrap:anywhere">structured=one</div></td>'
+    ) in detail
     hosts.write_bytes(original.replace(b"provisioning: eno1}", b"provisioning: eno1, storage: eno9}"))
     assert b'</table><p style="overflow-wrap:anywhere">Unused network names: storage</p>' in request("host_view").body
     hosts.write_bytes(original)

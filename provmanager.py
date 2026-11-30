@@ -2014,6 +2014,11 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
             rendered_value = html.escape(_host_interface_label(record, record[key]))
         elif catalog_action == "hosts" and key == "interfaces":
             rendered_value = _host_interfaces_detail(record[key], aliases if isinstance(aliases, dict) else {})
+        elif catalog_action == "hosts" and key == "variables" and isinstance(record[key], dict):
+            rendered_value = "".join(
+                '<div style="overflow-wrap:anywhere">{}</div>'.format(html.escape(_display_value({name: value}, key)))
+                for name, value in sorted(record[key].items(), key=lambda item: str(item[0]))
+            )
         elif reference is not None:
             rendered_value = reference
         else:
