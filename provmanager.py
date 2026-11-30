@@ -3068,15 +3068,11 @@ def dispatch(
             and _query_value(params, "result") == "dhcp_update"
         ):
             detail_query = html.escape(urlencode({"action": "host_view", "id": record_id}), quote=True)
-            dhcp_link = (
-                '<a href="?action=apply">Review and apply DHCP reservations</a> · '
-                if "apply" in identity.capabilities else
-                '<a href="?action=dhcp_preview">DHCP preview</a> · ' if can_validate else ""
-            )
+            dhcp_link = ' · <a href="?action=dhcp_preview">DHCP preview</a>' if can_validate else ""
             return _html_response(
                 "Host saved",
                 '<p role="status">The host was saved. Its changes affect the generated DHCP reservations.</p>'
-                f'<p>{dhcp_link}<a href="?{detail_query}">View host details</a></p>',
+                f'<p><a href="?{detail_query}">View host details</a>{dhcp_link}</p>',
                 public=False, identity=identity, config=active,
             )
         detail = _record_detail(catalog_action, record, catalogs)

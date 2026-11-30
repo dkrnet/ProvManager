@@ -359,8 +359,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert ("Location", "?action=host_view&id=h&result=dhcp_update") in result.headers
     notice = request("host_view", identity=admin, result="dhcp_update").body
     assert b"The host was saved" in notice
-    assert b'href="?action=apply">Review and apply DHCP reservations' in notice
-    assert b'href="?action=host_view&amp;id=h">View host details' in notice
+    assert b'<p><a href="?action=host_view&amp;id=h">View host details</a> \xc2\xb7 <a href="?action=dhcp_preview">DHCP preview</a></p>' in notice
+    assert b'href="?action=apply"' not in notice
     restricted_notice = request("host_view", identity=replace(editor, capabilities=editor.capabilities | {"preview"}),
                                 result="dhcp_update").body
     assert b'href="?action=dhcp_preview">DHCP preview' in restricted_notice
