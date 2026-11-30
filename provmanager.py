@@ -2336,7 +2336,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
         return _html_response(
             "DHCP reservations saved",
             '<p role="status">The managed DHCP include was successfully saved. Validate the DHCP configuration and reload the service manually.</p>'
-            '<p><a href="?action=apply">DHCP Review</a></p>',
+            '<p><a href="?action=dhcp_preview">DHCP preview</a></p>',
             public=False, identity=identity, config=config,
         )
     secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
