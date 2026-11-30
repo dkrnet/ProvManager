@@ -50,7 +50,9 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
         },
     }
     legacy = {"id": "legacy", "hostname": "legacy.example", "provisioning_state": "staged"}
-    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda config: ({"hosts": [host, legacy]}, []))
+    records = [host, legacy]
+    findings = []
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda config: ({"hosts": records}, findings))
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "preview"}))
     response = _dispatch("action=dhcp_preview", viewer, config)
     assert response.status == "200 OK"
@@ -65,6 +67,12 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
     assert b"must be a separate, absolute reservations file" in _dispatch("action=dhcp_preview", viewer, same_target).body
     assert b">DHCP preview</a>" in _dispatch("action=hosts", viewer, config).body
     assert _dispatch("action=dhcp_preview", replace(viewer, capabilities=frozenset({"preview"})), config).status.startswith("403")
+    records.append({**host, "id": "other", "hostname": "HOST.EXAMPLE."})
+    findings.append(Finding("error", "Other", "Duplicate", catalog="hosts", record_id="other"))
+    conflicting = _dispatch("action=dhcp_preview", viewer, config).body
+    assert b"0 included, 3 excluded" in conflicting
+    assert conflicting.count(b"Conflicting reservation values: hostname, MAC address, IPv4 address") == 2
+    assert b"fixed-address 192.0.2.10" not in conflicting
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:

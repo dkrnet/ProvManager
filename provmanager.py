@@ -9,6 +9,7 @@ import os
 import pwd
 import re
 import stat
+from collections import Counter
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
@@ -1301,6 +1302,7 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
     invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
     reservations = []
     exclusions = []
+    candidates = []
     for host in sorted(hosts, key=lambda record: (str(record.get("hostname", "")).casefold(), record["id"])):
         hostname = host.get("hostname")
         nic = _host_interface(host, host.get("provisioning_interface"))
@@ -1310,12 +1312,29 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
             reason = "Disabled"
         elif host.get("provisioning_state") not in ("ready", "staged"):
             reason = "Provisioning state must be ready or staged"
-        elif host["id"] in invalid or not _valid_hostname(hostname):
+        elif not _valid_hostname(hostname):
             reason = "Has validation errors"
         elif not address or not mac:
-            reason = "The provisioning interface needs an IPv4 address and a MAC address"
+            reason = "Has validation errors" if host["id"] in invalid else "The provisioning interface needs an IPv4 address and a MAC address"
         else:
-            reservations.append(f"host {hostname.rstrip('.').lower()} {{\n    hardware ethernet {mac};\n    fixed-address {address};\n}}")
+            candidates.append((host, hostname.rstrip(".").lower(), mac, address))
+            continue
+        exclusions.append(f"<li>{_record_link('hosts', host)} — {reason}</li>")
+    names = Counter(name for _, name, _, _ in candidates)
+    macs = Counter(mac for _, _, mac, _ in candidates)
+    addresses = Counter(address for _, _, _, address in candidates)
+    for host, name, mac, address in candidates:
+        conflicts = [
+            label for label, count in (
+                ("hostname", names[name]), ("MAC address", macs[mac]), ("IPv4 address", addresses[address])
+            ) if count > 1
+        ]
+        if conflicts:
+            reason = "Conflicting reservation values: " + ", ".join(conflicts)
+        elif host["id"] in invalid:
+            reason = "Has validation errors"
+        else:
+            reservations.append(f"host {name} {{\n    hardware ethernet {mac};\n    fixed-address {address};\n}}")
             continue
         exclusions.append(f"<li>{_record_link('hosts', host)} — {reason}</li>")
     target = html.escape(target_path)

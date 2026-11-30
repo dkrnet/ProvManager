@@ -410,6 +410,7 @@ All pages described below shall share the presentation, authorization, error, ca
 
 - Preview shall display the exact proposed generated inventory/boot/Kickstart/DHCP-managed output, or a bounded diff against current deployed artifacts, with sensitive values redacted.
 - The initial DHCP preview shall show ISC DHCP IPv4 host reservations for enabled ready or staged hosts without blocking findings and with a MAC and IPv4 address on their selected provisioning NIC. Show exclusions and the configured target. The preview shall not inspect or modify the deployed DHCP configuration.
+- Exclude all DHCP reservation candidates that share a canonical hostname, provisioning MAC address, or provisioning IPv4 address, and report the conflicting fields.
 - Preview shall name target paths and list affected hosts, without applying any external change.
 - Generate shall require provisioning-admin/admin permission; it writes only into `GENERATED_OUTPUT_DIR` under a unique revision/manifest.
 - A generated manifest shall list source record revisions, filenames, hashes, target paths, validation results, requesting user, and timestamps.
