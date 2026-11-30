@@ -228,6 +228,8 @@ sudo semodule -r provmanager_tftp_read
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
 the NIC used by host views and provisioning previews. Edit network aliases
 separately, one `network=NIC` mapping per line. Each NIC must be defined on the host.
+The editor also accepts changes to the MAC, IPv4 address, netmask, gateway,
+and connection name of existing NICs.
 
 The host editor changes hostname, description, tags, installer, templates,
 and ordered Ansible roles. Enter tags one per line. Check roles to assign them

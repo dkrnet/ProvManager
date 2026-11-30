@@ -134,6 +134,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'name="template_id"' not in form.body
     assert b'<option value="eno1" selected>eno1 (provisioning)</option>' in form.body
     assert b'name="network_interfaces">provisioning=eno1</textarea>' in form.body
+    assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02" required' in form.body
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in request("host_view").body
     assert b'<option value="eno2">eno2</option>' in form.body
     assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body
@@ -143,7 +144,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image",
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
-              "provisioning_interface": "eno2", "network_interfaces": "provisioning=eno1\nstorage=eno2"}
+              "provisioning_interface": "eno2", "network_interfaces": "provisioning=eno1\nstorage=eno2",
+              "nic.eno2.ipv4_address": "192.0.2.20", "nic.eno2.ipv4_netmask": "255.255.255.0"}
     body = urlencode(fields, doseq=True).encode()
     assert request("host_update").status.startswith("405")
     assert request("host_update", "POST", body, replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
@@ -155,6 +157,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert request("host_update", "POST", unavailable).status.startswith("400")
     bad_nic = urlencode({**fields, "provisioning_interface": "missing"}, doseq=True).encode()
     assert request("host_update", "POST", bad_nic).status.startswith("400")
+    invalid_ip = urlencode({**fields, "nic.eno2.ipv4_address": "invalid"}, doseq=True).encode()
+    assert b"Interface eno2 has an invalid ipv4_address." in request("host_update", "POST", invalid_ip).body
+    unknown_nic = urlencode({**fields, "nic.eno3.connection_name": "Test"}, doseq=True).encode()
+    assert b"Only existing interfaces can be edited." in request("host_update", "POST", unknown_nic).body
     bad_alias = urlencode({**fields, "network_interfaces": "storage=missing"}, doseq=True).encode()
     assert b"Network storage must reference an interface defined on this host." in request("host_update", "POST", bad_alias).body
     assert request("host_update", "POST", urlencode({**fields, "role_ids": "disabled-role"}).encode()).status.startswith("400")
@@ -175,6 +181,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert saved_host["provisioning_interface"] == "eno2"
     assert b'Provisioning Interface</th><td>eno2 (storage)</td>' in request("host_view").body
     assert saved_host["network_interfaces"] == {"provisioning": "eno1", "storage": "eno2"}
+    assert saved_host["interfaces"]["eno2"]["ipv4_address"] == "192.0.2.20"
+    assert saved_host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
     assert (saved_host["kickstart_template_id"], saved_host["boot_template_id"]) == ("ks", "boot")
     saved_form = request("host_edit").body
     assert b'<option value="image" selected>Image</option>' in saved_form

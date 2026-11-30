@@ -832,7 +832,10 @@ def validate_catalogs(config: Config) -> List[Finding]:
     return _validated_catalog_snapshot(config)[1]
 
 
-def _prepare_host_update(config: Config, payload: bytes, record_id: str, changes: dict, actor: str) -> bytes:
+def _prepare_host_update(
+    config: Config, payload: bytes, record_id: str, changes: dict, actor: str,
+    interface_edits: Optional[Dict[str, Dict[str, str]]] = None,
+) -> bytes:
     """Build and validate one update from the locked catalog contents."""
     document = _parse_catalog_document(payload)
     record = next((item for item in document["records"] if item["id"] == record_id), None)
@@ -847,6 +850,24 @@ def _prepare_host_update(config: Config, payload: bytes, record_id: str, changes
     previous_roles = record.get("role_ids", [])
     previous_roles = {role for role in previous_roles if isinstance(role, str)} if isinstance(previous_roles, list) else set()
     record.update(changes)
+    if interface_edits:
+        interfaces = record.get("interfaces")
+        if not isinstance(interfaces, dict):
+            raise CatalogError("This host has no interfaces to edit.")
+        interfaces = dict(interfaces)
+        for name, edits in interface_edits.items():
+            if not isinstance(interfaces.get(name), dict):
+                raise CatalogError("Only existing interfaces can be edited.")
+            nic = dict(interfaces[name])
+            for field, value in edits.items():
+                if field not in INTERFACE_FIELDS:
+                    raise CatalogError("An interface field is not editable.")
+                if value:
+                    nic[field] = value
+                else:
+                    nic.pop(field, None)
+            interfaces[name] = nic
+        record["interfaces"] = interfaces
     record["updated_at"] = datetime.now(timezone.utc).isoformat()
     record["updated_by"] = actor
     updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
@@ -2014,7 +2035,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     edit_url = "?" + urlencode({"action": "host_edit", "id": record_id})
     update_url = "?" + urlencode({"action": "host_update", "id": record_id})
 
-    def form(hostname, description, tags, roles, aliases_text, references, revision, error=""):
+    def form(hostname, description, tags, roles, aliases_text, references, revision, error="", interface_edits=None):
         token = _host_edit_token(secret, identity.username, record_id, revision)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         catalogs, findings = _validated_catalog_snapshot(config)
@@ -2049,6 +2070,19 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 '<label for="network-interfaces">Network aliases (one network=NIC mapping per line)</label>'
                 f'<textarea id="network-interfaces" name="network_interfaces">{html.escape(aliases_text)}</textarea>'
             )
+            for name in nics:
+                if not INTERFACE_NAME_PATTERN.fullmatch(name):
+                    continue
+                inputs = []
+                edits = (interface_edits or {}).get(name, {})
+                for field in INTERFACE_FIELDS:
+                    key = f"nic.{name}.{field}"
+                    label = field.replace("_", " ").capitalize()
+                    value = edits.get(field, interfaces[name].get(field, ""))
+                    escaped_value = html.escape(str(value) if value is not None else "", quote=True)
+                    required = " required" if field == "mac_address" else ""
+                    inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}"{required}>')
+                selectors.append(f'<fieldset><legend>{html.escape(_host_interface_label(current_host, name))}</legend>{"".join(inputs)}</fieldset>')
         else:
             selectors.append('<input type="hidden" name="provisioning_interface" value="">')
             selectors.append('<input type="hidden" name="network_interfaces" value="">')
@@ -2109,8 +2143,15 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
         expected_fields = {"hostname", "description", "tags", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
-        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT)
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
+        interface_edits = {}
+        for key in [name for name in fields if name.startswith("nic.")]:
+            parts = key.split(".")
+            items = fields.pop(key)
+            if len(parts) != 3 or len(items) != 1 or not INTERFACE_NAME_PATTERN.fullmatch(parts[1]) or parts[2] not in INTERFACE_FIELDS:
+                raise ValueError
+            interface_edits.setdefault(parts[1], {})[parts[2]] = items[0].strip()
         if len(roles) > HOST_ROLE_LIMIT or set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
             raise ValueError
     except (ValueError, UnicodeError):
@@ -2149,7 +2190,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     aliases[name] = nic
                 if aliases or references["provisioning_interface"]:
                     changes["network_interfaces"] = aliases
-                updated = _prepare_host_update(config, payload, record_id, changes, identity.username)
+                updated = _prepare_host_update(config, payload, record_id, changes, identity.username, interface_edits)
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared")
                 return updated
 
@@ -2161,7 +2202,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except CatalogError as error:
-        return page(form(hostname, description, tags, roles, aliases_text, references, revision, str(error)), "400 Bad Request")
+        return page(form(hostname, description, tags, roles, aliases_text, references, revision, str(error), interface_edits), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
