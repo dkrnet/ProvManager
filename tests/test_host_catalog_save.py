@@ -341,3 +341,62 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         ("host_clone_submit", "prepared", [clone["id"]]),
         ("host_clone_submit", "saved", [clone["id"]]),
     ]
+
+
+def test_host_retirement_and_restoration(tmp_path):
+    hosts = tmp_path / "hosts.yaml"
+    audit = tmp_path / "audit.jsonl"
+    audit.touch()
+    payload = (
+        b"schema_version: 1\nrecords:\n"
+        b"  - {id: h, hostname: example.test, enabled: true, provisioning_state: ready, created_by: original}\n"
+    )
+    active = payload.replace(b"ready", b"provisioning")
+    hosts.write_bytes(active)
+    config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit))
+    editor = Identity("editor", "Editor", frozenset(), frozenset({"hosts_read", "hosts_write"}))
+
+    def request(action, method="GET", body=b"", identity=editor):
+        return dispatch(
+            {"QUERY_STRING": urlencode({"action": action, "id": "h"}), "REMOTE_USER": identity.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret-only" * 3},
+            body, config, lambda username, active_config: identity,
+        )
+
+    def confirmation(action):
+        response = request(action)
+        assert response.status == "200 OK" and b"example.test" in response.body
+        return urlencode({
+            name: re.search(fr'name="{name}" value="([0-9a-f]+)"'.encode(), response.body)[1].decode()
+            for name in ("csrf", "revision")
+        }).encode()
+
+    viewer = replace(editor, capabilities=frozenset({"hosts_read"}))
+    assert request("host_retire", identity=viewer).status.startswith("403")
+    stale = confirmation("host_retire")
+    assert b"currently provisioning" in request("host_retire", "POST", stale).body
+    assert hosts.read_bytes() == active and not audit.read_bytes()
+    hosts.write_bytes(payload)
+    assert request("host_retire", "POST", stale).status.startswith("409")
+    retire = confirmation("host_retire")
+    assert hosts.read_bytes() == payload and not audit.read_bytes()
+    assert request("host_restore", "POST", retire).status.startswith("403")
+    result = request("host_retire", "POST", retire)
+    assert ("Location", "?action=host_view&id=h&result=retired") in result.headers
+    retired = _parse_catalog_document(hosts.read_bytes())["records"][0]
+    assert retired["provisioning_state"] == "retired" and retired["enabled"] is False
+    assert retired["created_by"] == "original" and retired["updated_by"] == "editor"
+    with pytest.raises(CatalogError, match="Restore the host"):
+        _prepare_host_update(config, hosts.read_bytes(), "h", {"enabled": True}, "editor")
+    restore = confirmation("host_restore")
+    result = request("host_restore", "POST", restore)
+    assert ("Location", "?action=host_view&id=h&result=restored") in result.headers
+    restored = _parse_catalog_document(hosts.read_bytes())["records"][0]
+    assert restored["provisioning_state"] == "unconfigured" and restored["enabled"] is False
+    assert restored["id"] == retired["id"] and restored["created_by"] == retired["created_by"]
+    events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    assert [(event["action"], event["outcome"]) for event in events] == [
+        ("host_retire", "prepared"), ("host_retire", "saved"),
+        ("host_restore", "prepared"), ("host_restore", "saved"),
+    ]

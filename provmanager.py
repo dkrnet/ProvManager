@@ -50,7 +50,7 @@ TEMPLATE_NAME_SYNTAX = (
 )
 TEMPLATE_NAME_PATTERN = re.compile(TEMPLATE_NAME_SYNTAX)
 TEMPLATE_SCALAR_TYPES = (str, int, float, bool)
-HOST_PROVISIONING_STATES = ("unconfigured", "ready", "staged", "provisioning", "completed", "failed", "disabled")
+HOST_PROVISIONING_STATES = ("unconfigured", "ready", "staged", "provisioning", "completed", "failed", "disabled", "retired")
 HOST_TEMPLATE_TYPES = {"template_id": None, "kickstart_template_id": "kickstart", "boot_template_id": "boot"}
 HOST_EDIT_REFERENCES = {
     "installer_id": ("installers", "Installer"),
@@ -84,6 +84,8 @@ ACTION_CAPABILITIES = {
     "host_create_submit": "hosts_write",
     "host_clone": "hosts_write",
     "host_clone_submit": "hosts_write",
+    "host_retire": "hosts_write",
+    "host_restore": "hosts_write",
     "installers": "catalogs_read",
     "installer_view": "catalogs_read",
     "roles": "catalogs_read",
@@ -209,6 +211,8 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
         "summary": {
             "host_create_submit": "Host creation",
             "host_clone_submit": "Host cloning",
+            "host_retire": "Host retirement",
+            "host_restore": "Host restoration",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -870,6 +874,8 @@ def _prepare_host_update(
     immutable = {"id", "created_at", "created_by", "updated_at", "updated_by"}
     if immutable.intersection(changes):
         raise CatalogError("Host identity and audit metadata cannot be edited.")
+    if record.get("provisioning_state") == "retired" and changes.get("enabled"):
+        raise CatalogError("Restore the host before enabling it for provisioning.")
     if "provisioning_state" in changes and (
         create or record.get("provisioning_state", "unconfigured") not in ("unconfigured", "ready")
         or changes["provisioning_state"] not in ("unconfigured", "ready")
@@ -1065,6 +1071,8 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
         if "provisioning_state" in host and host["provisioning_state"] not in HOST_PROVISIONING_STATES:
             message = "Provisioning state must be one of: " + ", ".join(HOST_PROVISIONING_STATES) + "."
             report("hosts", host, Finding("error", resource, message), "provisioning_state")
+        if host.get("provisioning_state") == "retired" and host.get("enabled") is not False:
+            report("hosts", host, Finding("error", resource, "A retired host must be disabled."), "enabled")
         if not _valid_hostname(host.get("hostname")):
             report("hosts", host, Finding("error", resource, "Hostname is not a valid DNS name."), "hostname")
         macs = host.get("mac_addresses", [])
@@ -1513,8 +1521,8 @@ def _inventory_preview(hosts: List[Dict[str, Any]], findings: List[Finding], sel
     for host in sorted(hosts, key=lambda record: (str(record.get("hostname") or record["id"]).casefold(), record["id"])):
         hostname = host.get("hostname") or host["id"]
         validation_link = ""
-        if host.get("enabled", True) is False:
-            reason = "Disabled"
+        if host.get("provisioning_state") == "retired" or host.get("enabled", True) is False:
+            reason = "Retired" if host.get("provisioning_state") == "retired" else "Disabled"
         elif host.get("provisioning_state") not in ("ready", "staged"):
             reason = "Provisioning state must be ready or staged"
         elif host["id"] in invalid:
@@ -1578,8 +1586,8 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
         nic = _host_interface(host, host.get("provisioning_interface"))
         address = _interface_value(nic, "ipv4_address")
         mac = _interface_value(nic, "mac_address")
-        if host.get("enabled", True) is False:
-            reason = "Disabled"
+        if host.get("provisioning_state") == "retired" or host.get("enabled", True) is False:
+            reason = "Retired" if host.get("provisioning_state") == "retired" else "Disabled"
         elif host.get("provisioning_state") not in ("ready", "staged"):
             reason = "Provisioning state must be ready or staged"
         elif not _valid_hostname(hostname):
@@ -2211,6 +2219,114 @@ def _host_role_picker(roles: List[str], available: Dict[str, str]) -> str:
     )
 
 
+def _open_host_audit(config: Config):
+    if not os.path.isabs(config.audit_log_file):
+        raise OSError("Audit path must be absolute")
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    audit = os.fdopen(os.open(config.audit_log_file, flags), "a", encoding="utf-8")
+    try:
+        audit_stat = os.fstat(audit.fileno())
+        host_stat = os.stat(config.hosts_file, follow_symlinks=False)
+        if not stat.S_ISREG(audit_stat.st_mode) or os.path.samestat(audit_stat, host_stat):
+            raise OSError("Audit log must be a separate regular file")
+    except OSError:
+        audit.close()
+        raise
+    return audit
+
+
+def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
+    retiring = action == "host_retire"
+    title = "Retire host" if retiring else "Restore host"
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Host changes require a configured CSRF secret.</p>", "503 Service Unavailable")
+    if not record_id:
+        return page("<p>A host record ID is required.</p>", "400 Bad Request")
+    detail_url = "?" + urlencode({"action": "host_view", "id": record_id})
+    action_url = "?" + urlencode({"action": action, "id": record_id})
+    method = environ.get("REQUEST_METHOD", "GET")
+    if method == "GET":
+        try:
+            with open(config.hosts_file, "rb") as stream:
+                payload = stream.read()
+            records = _parse_catalog_document(payload)["records"]
+        except (OSError, CatalogError):
+            return page("<p>The host catalog could not be read. See Validation.</p>", "500 Internal Server Error")
+        record = next((item for item in records if item["id"] == record_id), None)
+        if record is None:
+            return page("<p>The host was not found.</p>", "404 Not Found")
+        revision = _host_catalog_revision(payload)
+        token = _host_edit_token(secret, identity.username, record_id, revision, action)
+        description = (
+            "Retirement excludes this host from future provisioning and keeps its record and history."
+            if retiring else "The host will return to Unconfigured and stay disabled until you enable it."
+        )
+        return page(
+            f'<p>{title} <strong>{html.escape(str(record.get("hostname") or record_id))}</strong>?</p><p>{description}</p>'
+            f'<form method="post" action="{html.escape(action_url, quote=True)}">'
+            f'<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="csrf" value="{token}">'
+            f'<button type="submit">{title}</button> <a href="{html.escape(detail_url, quote=True)}">Cancel</a></form>'
+        )
+    if method != "POST":
+        response = page("<p>This action requires GET or POST.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", "GET, POST"),))
+    if len(body) > HOST_FORM_LIMIT:
+        return page("<p>The host form is too large.</p>", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("<p>Submit the URL-encoded host form.</p>", "415 Unsupported Media Type")
+    try:
+        fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=2)
+        if set(fields) != {"csrf", "revision"} or any(len(values) != 1 for values in fields.values()):
+            raise ValueError
+        token, revision = fields["csrf"][0], fields["revision"][0]
+    except (ValueError, UnicodeError):
+        return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
+    if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(
+        token, _host_edit_token(secret, identity.username, record_id, revision, action)
+    ):
+        return page("<p>The confirmation could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
+    event_id = str(uuid.uuid4())
+    try:
+        with _open_host_audit(config) as audit:
+            def prepare(payload):
+                document = _parse_catalog_document(payload)
+                record = next((item for item in document["records"] if item["id"] == record_id), None)
+                if record is None:
+                    raise CatalogError("The host no longer exists.")
+                state = record.get("provisioning_state")
+                if state == "provisioning":
+                    raise CatalogError("The host is currently provisioning. Wait for the operation to finish.")
+                if retiring == (state == "retired"):
+                    raise CatalogError("The host is already retired." if retiring else "Only retired hosts can be restored.")
+                record.update(
+                    provisioning_state="retired" if retiring else "unconfigured", enabled=False,
+                    updated_at=datetime.now(timezone.utc).isoformat(), updated_by=identity.username,
+                )
+                updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
+                _host_edit_audit(audit, identity, event_id, record_id, "prepared", action)
+                return updated
+
+            _save_host_catalog(config, revision, prepare)
+            try:
+                _host_edit_audit(audit, identity, event_id, record_id, "saved", action)
+            except OSError:
+                return page("<p>The host was saved, but its audit completion could not be recorded.</p>", "500 Internal Server Error")
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))} <a href="{html.escape(action_url, quote=True)}">Reload confirmation</a>.</p>', "409 Conflict")
+    except CatalogError as error:
+        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
+    except OSError:
+        return page("<p>The save could not be confirmed. Check the host catalog and audit log before retrying.</p>", "500 Internal Server Error")
+    result = "retired" if retiring else "restored"
+    location = f"{detail_url}&result={result}"
+    return Response("303 See Other", (("Location", location), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
+
+
 def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
     cloning = action in ("host_clone", "host_clone_submit")
     creating = cloning or action in ("host_create", "host_create_submit")
@@ -2298,7 +2414,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         selected_nic = references.get("provisioning_interface")
         selected_nic = selected_nic if isinstance(selected_nic, str) else ""
         enabled = references.get("enabled", True) is not False
-        selectors = [
+        selectors = ['<input type="hidden" name="enabled" value="false">'] if current_host.get("provisioning_state") == "retired" else [
             '<label for="host-enabled">Enabled for provisioning '
             '<small>(Affects future DHCP and Ansible inventory previews)</small></label>'
             '<select id="host-enabled" name="enabled">'
@@ -2536,15 +2652,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                          interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     event_id = str(uuid.uuid4())
     try:
-        if not os.path.isabs(config.audit_log_file):
-            raise OSError("Audit path must be absolute")
-        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
-        with os.fdopen(os.open(config.audit_log_file, flags), "a", encoding="utf-8") as audit:
-            audit_stat = os.fstat(audit.fileno())
-            host_stat = os.stat(config.hosts_file, follow_symlinks=False)
-            if not stat.S_ISREG(audit_stat.st_mode) or os.path.samestat(audit_stat, host_stat):
-                raise OSError("Audit log must be a separate regular file")
-
+        with _open_host_audit(config) as audit:
             def prepare(payload):
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
                 changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
@@ -2665,6 +2773,8 @@ def dispatch(
         return _html_response("Forbidden", "<p>You do not have permission to perform this action.</p>", "403 Forbidden", public=False, identity=identity, config=active)
     if action in ("host_edit", "host_update", "host_create", "host_create_submit", "host_clone", "host_clone_submit"):
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
+    if action in ("host_retire", "host_restore"):
+        return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
         can_validate = "preview" in identity.capabilities
@@ -2729,9 +2839,17 @@ def dispatch(
         if catalog_action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
             edit_query = urlencode({"action": "host_edit", "id": record_id})
             clone_query = urlencode({"action": "host_clone", "id": record_id})
-            detail = '<p><a href="?{}">Edit host</a> · <a href="?{}">Clone host</a></p>'.format(
-                html.escape(edit_query, quote=True), html.escape(clone_query, quote=True)
+            retired = record.get("provisioning_state") == "retired"
+            lifecycle_query = urlencode({"action": "host_restore" if retired else "host_retire", "id": record_id})
+            detail = '<p><a href="?{}">Edit host</a> · <a href="?{}">Clone host</a> · <a href="?{}">{}</a></p>'.format(
+                html.escape(edit_query, quote=True), html.escape(clone_query, quote=True),
+                html.escape(lifecycle_query, quote=True), "Restore host" if retired else "Retire host",
             ) + detail
+            result = _query_value(params, "result")
+            if result == "retired" and retired:
+                detail = '<p role="status">Host retired.</p>' + detail
+            elif result == "restored" and record.get("provisioning_state") == "unconfigured" and record.get("enabled") is False:
+                detail = '<p role="status">Host restored. Enable it when it is ready for provisioning.</p>' + detail
         if can_validate:
             if catalog_action == "hosts" and "catalogs_read" in identity.capabilities:
                 if all(isinstance(record.get(field), str) and record[field] for field in ("boot_template_id", "kickstart_template_id")):

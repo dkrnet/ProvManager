@@ -218,7 +218,7 @@ Each host record shall support:
 | `kickstart_template_id`, `boot_template_id` | Optional independent references to templates of type `kickstart` and `boot`, respectively |
 | `role_ids` | Ordered, deduplicated references to Ansible roles |
 | `enabled` | Whether included in active provisioning output |
-| `provisioning_state` | `unconfigured`, `ready`, `staged`, `provisioning`, `completed`, `failed`, or `disabled` |
+| `provisioning_state` | `unconfigured`, `ready`, `staged`, `provisioning`, `completed`, `failed`, `disabled`, or `retired` |
 | `variables` | Optional mapping of host-scoped values keyed by case-sensitive names matching `[A-Za-z_][A-Za-z0-9_]*` |
 | `tags` | Search/filter tags |
 | `created_at`, `updated_at`, `created_by`, `updated_by` | Metadata |
@@ -347,6 +347,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - State-changing requests use POST, require host-write permission, and validate dependencies/active jobs.
 - Disabling excludes the host from newly generated active provisioning outputs. Previously deployed configuration remains until an authorized apply reconciles it.
 - Retiring retains the record and audit trail but prevents future provisioning until explicitly restored.
+- Host Detail shall offer `host_retire` and `host_restore` confirmation forms. A confirmed retirement disables the host and is blocked while the host is provisioning. Restoration returns the host to Unconfigured and leaves it disabled until explicitly enabled.
 - Permanent deletion is admin-only, requires a confirmation naming the host, and is blocked if active work or required audit/reference retention would be violated.
 - Each successful change redirects to the relevant detail/list with a result message.
 
