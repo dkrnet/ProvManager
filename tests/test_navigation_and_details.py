@@ -553,7 +553,7 @@ def test_detail_page_redacts_sensitive_keys(tmp_path: Path) -> None:
     assert b"do-not-display" not in response.body
     assert b"also-hidden" not in response.body
     assert response.body.count(b"[redacted]") == 2
-    assert b"locale=en_US" in response.body
+    assert b'<tr><th scope="row">locale</th><td>en_US</td></tr>' in response.body
 
 
 def test_host_detail_links_named_catalog_references_in_role_order(tmp_path: Path) -> None:
