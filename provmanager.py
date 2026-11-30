@@ -2013,7 +2013,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     edit_url = "?" + urlencode({"action": "host_edit", "id": record_id})
     update_url = "?" + urlencode({"action": "host_update", "id": record_id})
 
-    def form(hostname, description, tags, roles, references, revision, error=""):
+    def form(hostname, description, tags, roles, aliases_text, references, revision, error=""):
         token = _host_edit_token(secret, identity.username, record_id, revision)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         catalogs, findings = _validated_catalog_snapshot(config)
@@ -2044,8 +2044,13 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 '<select id="provisioning-interface" name="provisioning_interface" required>'
                 + "".join(options) + "</select>"
             )
+            selectors.append(
+                '<label for="network-interfaces">Network aliases (one network=NIC mapping per line)</label>'
+                f'<textarea id="network-interfaces" name="network_interfaces">{html.escape(aliases_text)}</textarea>'
+            )
         else:
             selectors.append('<input type="hidden" name="provisioning_interface" value="">')
+            selectors.append('<input type="hidden" name="network_interfaces" value="">')
         for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
             selected = references.get(field) or ""
             selected = selected if isinstance(selected, str) else ""
@@ -2092,15 +2097,17 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         tag_text = "\n".join(str(tag) for tag in tags) if isinstance(tags, list) else str(tags or "")
         roles = host.get("role_ids", [])
         selected_roles = [str(role) for role in roles] if isinstance(roles, list) else ([str(roles)] if roles else [])
+        aliases = host.get("network_interfaces", {})
+        aliases_text = "\n".join(f"{name}={nic}" for name, nic in aliases.items()) if isinstance(aliases, dict) else ""
         return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), tag_text,
-                         selected_roles, host, _host_catalog_revision(payload)))
+                         selected_roles, aliases_text, host, _host_catalog_revision(payload)))
 
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The host form is too large.</p>", "413 Payload Too Large")
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        expected_fields = {"hostname", "description", "tags", "provisioning_interface", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        expected_fields = {"hostname", "description", "tags", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT)
         roles = fields.pop("role_ids", [])
         if len(roles) > HOST_ROLE_LIMIT or set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
@@ -2112,6 +2119,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     )
     references = {field: fields[field][0] or None for field in HOST_EDIT_REFERENCES}
     references["provisioning_interface"] = fields["provisioning_interface"][0] or None
+    aliases_text = fields["network_interfaces"][0]
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     event_id = str(uuid.uuid4())
@@ -2128,6 +2136,18 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             def prepare(payload):
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
                 changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
+                aliases = {}
+                for line in aliases_text.splitlines():
+                    if not line.strip():
+                        continue
+                    name, separator, nic = (part.strip() for part in line.partition("="))
+                    if not separator or not VARIABLE_NAME_PATTERN.fullmatch(name) or not INTERFACE_NAME_PATTERN.fullmatch(nic):
+                        raise CatalogError("Enter each network alias as network=NIC.")
+                    if name in aliases:
+                        raise CatalogError(f"Network alias {name} is listed more than once.")
+                    aliases[name] = nic
+                if aliases or references["provisioning_interface"]:
+                    changes["network_interfaces"] = aliases
                 updated = _prepare_host_update(config, payload, record_id, changes, identity.username)
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared")
                 return updated
@@ -2140,7 +2160,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except CatalogError as error:
-        return page(form(hostname, description, tags, roles, references, revision, str(error)), "400 Bad Request")
+        return page(form(hostname, description, tags, roles, aliases_text, references, revision, str(error)), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
