@@ -78,7 +78,13 @@ def test_validated_update_preserves_metadata_and_rejects_conflicts(tmp_path):
 
 def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     hosts = tmp_path / "hosts.yaml"
-    original = b"schema_version: 1\nrecords: [{id: h, hostname: old.example, mac_addresses: ['02:00:00:00:00:01']}]\n"
+    original = (
+        b"schema_version: 1\nrecords:\n"
+        b"  - id: h\n    hostname: old.example\n    provisioning_interface: eno1\n"
+        b"    network_interfaces: {provisioning: eno1}\n    interfaces:\n"
+        b"      eno1: {mac_address: '02:00:00:00:00:01'}\n"
+        b"      eno2: {mac_address: '02:00:00:00:00:02'}\n"
+    )
     hosts.write_bytes(original)
     dependencies = {}
     for field in ("installers_file", "roles_file", "templates_file"):
@@ -126,13 +132,15 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
+    assert b'<option value="eno1" selected>eno1</option>' in form.body
     assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body
     boot_options = form.body.split(b'<select id="boot_template_id"', 1)[1].split(b"</select>", 1)[0]
     assert b'value="boot"' in boot_options and b'value="ks"' not in boot_options
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image",
-              "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"]}
+              "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
+              "provisioning_interface": "eno2"}
     body = urlencode(fields, doseq=True).encode()
     assert request("host_update").status.startswith("405")
     assert request("host_update", "POST", body, replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
@@ -142,6 +150,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     audit.touch()
     unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()
     assert request("host_update", "POST", unavailable).status.startswith("400")
+    bad_nic = urlencode({**fields, "provisioning_interface": "missing"}, doseq=True).encode()
+    assert request("host_update", "POST", bad_nic).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "role_ids": "disabled-role"}).encode()).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "role_ids": ["base", "base"]}, doseq=True).encode()).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "boot_template_id": "ks"}, doseq=True).encode()).status.startswith("400")
@@ -157,6 +167,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert _parse_catalog_document(hosts.read_bytes())["records"][0]["installer_id"] == "image"
     saved_host = _parse_catalog_document(hosts.read_bytes())["records"][0]
     assert saved_host["role_ids"] == ["updates", "base"]
+    assert saved_host["provisioning_interface"] == "eno2"
+    assert saved_host["network_interfaces"] == {"provisioning": "eno1"}
     assert (saved_host["kickstart_template_id"], saved_host["boot_template_id"]) == ("ks", "boot")
     saved_form = request("host_edit").body
     assert b'<option value="image" selected>Image</option>' in saved_form

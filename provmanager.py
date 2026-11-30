@@ -833,6 +833,8 @@ def _prepare_host_update(config: Config, payload: bytes, record_id: str, changes
     immutable = {"id", "created_at", "created_by", "updated_at", "updated_by"}
     if immutable.intersection(changes):
         raise CatalogError("Host identity and audit metadata cannot be edited.")
+    if "provisioning_interface" in changes and not changes["provisioning_interface"] and "interfaces" not in record and "provisioning_interface" not in record:
+        changes = {field: value for field, value in changes.items() if field != "provisioning_interface"}
     changed_references = [field for field in HOST_EDIT_REFERENCES if field in changes and changes[field] != record.get(field)]
     previous_roles = record.get("role_ids", [])
     previous_roles = {role for role in previous_roles if isinstance(role, str)} if isinstance(previous_roles, list) else set()
@@ -2011,7 +2013,28 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             for role in sorted(catalogs["roles"], key=lambda item: item["id"])
             if role.get("enabled", True) is not False and ("roles", role["id"]) not in blocked
         }
+        current_host = next((item for item in catalogs["hosts"] if item["id"] == record_id), {})
+        interfaces = current_host.get("interfaces")
+        selected_nic = references.get("provisioning_interface")
+        selected_nic = selected_nic if isinstance(selected_nic, str) else ""
         selectors = []
+        if isinstance(interfaces, dict) and interfaces:
+            nics = sorted(name for name, nic in interfaces.items() if isinstance(name, str) and isinstance(nic, dict))
+            options = ['<option value="">Select an interface</option>']
+            for name in nics:
+                escaped = html.escape(name, quote=True)
+                selected = " selected" if name == selected_nic else ""
+                options.append(f'<option value="{escaped}"{selected}>{escaped}</option>')
+            if selected_nic and selected_nic not in nics:
+                escaped = html.escape(selected_nic, quote=True)
+                options.append(f'<option value="{escaped}" selected>{escaped} (unavailable)</option>')
+            selectors.append(
+                '<label for="provisioning-interface">Provisioning interface</label>'
+                '<select id="provisioning-interface" name="provisioning_interface" required>'
+                + "".join(options) + "</select>"
+            )
+        else:
+            selectors.append('<input type="hidden" name="provisioning_interface" value="">')
         for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
             selected = references.get(field) or ""
             selected = selected if isinstance(selected, str) else ""
@@ -2066,7 +2089,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        expected_fields = {"hostname", "description", "tags", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        expected_fields = {"hostname", "description", "tags", "provisioning_interface", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT)
         roles = fields.pop("role_ids", [])
         if len(roles) > HOST_ROLE_LIMIT or set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
@@ -2077,6 +2100,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         fields[key][0] for key in ("hostname", "description", "tags", "revision", "csrf")
     )
     references = {field: fields[field][0] or None for field in HOST_EDIT_REFERENCES}
+    references["provisioning_interface"] = fields["provisioning_interface"][0] or None
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     event_id = str(uuid.uuid4())
