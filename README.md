@@ -233,6 +233,9 @@ use the first NIC for provisioning unless you select another.
 **Enabled for provisioning** controls whether the host can appear in future
 DHCP and Ansible inventory outputs. Saving this setting leaves deployed
 configuration untouched.
+Use **Provisioning state** to move an existing host between **Unconfigured**
+and **Ready**. Saving as Ready runs the readiness checks. Other lifecycle
+states are not editable through this control.
 
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
 the NIC used by host views and provisioning previews. Edit network aliases

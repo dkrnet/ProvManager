@@ -149,7 +149,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image", "enabled": "false",
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
-              "provisioning_interface": "eno2", "network_interfaces": "provisioning=eno1\nstorage=eno2",
+              "provisioning_interface": "eno2", "provisioning_state": "ready", "network_interfaces": "provisioning=eno1\nstorage=eno2",
               "nic.eno2.ipv4_address": "192.0.2.20", "nic.eno2.ipv4_netmask": "255.255.255.0"}
     body = urlencode(fields, doseq=True).encode()
     assert request("host_update").status.startswith("405")
@@ -160,6 +160,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     audit.touch()
     unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()
     assert request("host_update", "POST", unavailable).status.startswith("400")
+    assert request("host_update", "POST", urlencode({**fields, "provisioning_state": "staged"}, doseq=True).encode()).status.startswith("400")
+    incomplete = request("host_update", "POST", urlencode({**fields, "installer_id": ""}, doseq=True).encode())
+    assert b"A ready or staged host must select its installer." in incomplete.body
     bad_nic = urlencode({**fields, "provisioning_interface": "missing"}, doseq=True).encode()
     assert request("host_update", "POST", bad_nic).status.startswith("400")
     invalid_ip = urlencode({**fields, "nic.eno2.ipv4_address": "invalid"}, doseq=True).encode()
@@ -184,6 +187,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     saved_host = _parse_catalog_document(hosts.read_bytes())["records"][0]
     assert saved_host["role_ids"] == ["updates", "base"]
     assert saved_host["enabled"] is False
+    assert saved_host["provisioning_state"] == "ready"
     assert saved_host["provisioning_interface"] == "eno2"
     assert b'Provisioning Interface</th><td>eno2 (storage)</td>' in request("host_view").body
     assert saved_host["network_interfaces"] == {"provisioning": "eno1", "storage": "eno2"}
@@ -235,7 +239,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     create_fields = {
         "revision": _host_catalog_revision(hosts.read_bytes()), "csrf": create_token,
         "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true",
-        "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "",
+        "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "", "provisioning_state": "",
         "network_interfaces": "provisioning=eno1", "new_nic.name": "eno1",
         "new_nic.mac_address": "02:00:00:00:00:04",
         "new_nic.1.name": "eno2", "new_nic.1.mac_address": "02:00:00:00:00:05",

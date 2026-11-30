@@ -858,6 +858,11 @@ def _prepare_host_update(
     immutable = {"id", "created_at", "created_by", "updated_at", "updated_by"}
     if immutable.intersection(changes):
         raise CatalogError("Host identity and audit metadata cannot be edited.")
+    if "provisioning_state" in changes and (
+        create or record.get("provisioning_state", "unconfigured") not in ("unconfigured", "ready")
+        or changes["provisioning_state"] not in ("unconfigured", "ready")
+    ):
+        raise CatalogError("Only Unconfigured and Ready hosts can change provisioning state in the editor.")
     if "provisioning_interface" in changes and not changes["provisioning_interface"] and "interfaces" not in record and "provisioning_interface" not in record:
         changes = {field: value for field, value in changes.items() if field != "provisioning_interface"}
     changed_references = [field for field in HOST_EDIT_REFERENCES if field in changes and changes[field] != record.get(field)]
@@ -2097,6 +2102,20 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 " selected" if enabled else "", "" if enabled else " selected"
             )
         ]
+        current_state = current_host.get("provisioning_state", "unconfigured")
+        if not creating and current_state in ("unconfigured", "ready"):
+            state = references.get("provisioning_state") or current_state
+            selectors.append(
+                '<label for="host-provisioning-state">Provisioning state</label>'
+                '<select id="host-provisioning-state" name="provisioning_state">'
+                '<option value="unconfigured"{}>Unconfigured</option>'
+                '<option value="ready"{}>Ready</option></select>'.format(
+                    " selected" if state == "unconfigured" else "",
+                    " selected" if state == "ready" else "",
+                )
+            )
+        else:
+            selectors.append('<input type="hidden" name="provisioning_state" value="">')
         if isinstance(interfaces, dict) and interfaces:
             nics = sorted(name for name, nic in interfaces.items() if isinstance(name, str) and isinstance(nic, dict))
             options = ['<option value="">Select an interface</option>']
@@ -2245,7 +2264,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        expected_fields = {"hostname", "description", "tags", "enabled", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        expected_fields = {"hostname", "description", "tags", "enabled", "provisioning_state", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
         removed_nics = tuple(fields.pop("remove_nic", []))
@@ -2282,6 +2301,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     if enabled not in {"true", "false"}:
         return page("<p>Choose Yes or No for Enabled for provisioning.</p>", "400 Bad Request")
     references["enabled"] = enabled == "true"
+    state = fields["provisioning_state"][0]
+    if state:
+        references["provisioning_state"] = state
     references["provisioning_interface"] = fields["provisioning_interface"][0] or None
     aliases_text = fields["network_interfaces"][0]
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
