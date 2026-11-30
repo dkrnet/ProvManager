@@ -175,7 +175,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert hosts.read_bytes() == original and audit.read_bytes() == b""
     missing = request("host_update", "POST", urlencode({**fields, "variables": "{}"}, doseq=True).encode())
     assert b"Missing required template variables: site_name." in missing.body
-    assert b"Required: mirror_count, site_name</li>" in missing.body
+    assert b"Value required: site_name</li>" in missing.body
+    assert b"Has a default: mirror_count</li>" in missing.body
     assert b"Optional: notes</li>" in missing.body
     assert b"&lt;REPLACE WITH A VALUE&gt;" in missing.body
     unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()

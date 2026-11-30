@@ -2197,15 +2197,25 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     required_names.update(_checked_template_chunks(source, allowed_names)[1::2])
                 except ValueError:
                     pass  # The selected template's validation findings describe source errors.
-            required_names = {name for name in required_names if not _template_variable_from_form_fields(name)}
-            optional_names = {
-                name for name in allowed_names - required_names if not _template_variable_from_form_fields(name)
+            editable_names = {name for name in allowed_names if not _template_variable_from_form_fields(name)}
+            defaults = template.get("variable_defaults", {})
+            defaulted_names = {
+                name for name in editable_names if isinstance(defaults, dict) and defaults.get(name) is not None
             }
-            if required_names or optional_names:
+            required_names = (required_names & editable_names) - defaulted_names
+            optional_names = editable_names - required_names - defaulted_names
+            if editable_names:
                 label = html.escape(str(template.get("name") or template["id"]))
-                required_text = html.escape(", ".join(sorted(required_names))) or "None"
-                optional_text = html.escape(", ".join(sorted(optional_names))) or "None"
-                variable_notes.append(f"<li>{label} <ul><li>Required: {required_text}</li><li>Optional: {optional_text}</li></ul></li>")
+                groups = (
+                    ("Value required", required_names),
+                    ("Has a default", defaulted_names),
+                    ("Optional", optional_names),
+                )
+                items = "".join(
+                    f"<li>{heading}: {html.escape(', '.join(sorted(names)))}</li>"
+                    for heading, names in groups if names
+                )
+                variable_notes.append(f"<li>{label}<ul>{items}</ul></li>")
         variable_help = "<p>Variables by selected template</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
         interfaces = current_host.get("interfaces")
         selected_nic = references.get("provisioning_interface")
