@@ -119,9 +119,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     )
     editor = Identity("editor", "Editor", frozenset({"provisioning_user"}), frozenset({"hosts_read", "hosts_write"}))
 
-    def request(action, method="GET", body=b"", identity=editor):
+    def request(action, method="GET", body=b"", identity=editor, record_id="h"):
         return dispatch(
-            {"QUERY_STRING": f"action={action}&id=h", "REMOTE_USER": identity.username,
+            {"QUERY_STRING": urlencode({"action": action, "id": record_id}), "REMOTE_USER": identity.username,
              "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
              "PROVMANAGER_CSRF_SECRET": "test-secret-only" * 3},
             body, config, lambda username, active: identity,
@@ -223,3 +223,25 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     saved = _parse_catalog_document(hosts.read_bytes())["records"][0]
     assert set(saved["interfaces"]) == {"eno1", "eno3"}
     assert saved["provisioning_interface"] == saved["network_interfaces"]["storage"] == "eno3"
+    create_form = request("host_create")
+    assert create_form.status == "200 OK"
+    assert b'>Add host</a>' in request("hosts").body
+    new_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', create_form.body)[1].decode()
+    create_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', create_form.body)[1].decode()
+    create_fields = {
+        "revision": _host_catalog_revision(hosts.read_bytes()), "csrf": create_token,
+        "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "",
+        "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "",
+        "network_interfaces": "provisioning=eno1", "new_nic.name": "eno1",
+        "new_nic.mac_address": "02:00:00:00:00:04",
+    }
+    create_body = urlencode(create_fields).encode()
+    assert request("host_update", "POST", create_body, record_id=new_id).status.startswith("403")
+    result = request("host_create_submit", "POST", create_body, record_id=new_id)
+    assert result.status == "303 See Other"
+    assert ("Location", f"?action=host_view&id={new_id}") in result.headers
+    added = _parse_catalog_document(hosts.read_bytes())["records"][-1]
+    assert added["id"] == new_id and added["created_by"] == "editor"
+    assert added["provisioning_state"] == "unconfigured" and added["provisioning_interface"] == "eno1"
+    create_events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()][-2:]
+    assert [event["action"] for event in create_events] == ["host_create_submit", "host_create_submit"]

@@ -79,6 +79,8 @@ ACTION_CAPABILITIES = {
     "host_view": "hosts_read",
     "host_edit": "hosts_write",
     "host_update": "hosts_write",
+    "host_create": "hosts_write",
+    "host_create_submit": "hosts_write",
     "installers": "catalogs_read",
     "installer_view": "catalogs_read",
     "roles": "catalogs_read",
@@ -185,17 +187,17 @@ def _host_catalog_revision(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _host_edit_token(secret: str, actor: str, record_id: str, revision: str) -> str:
-    data = json.dumps(["host_update", actor, record_id, revision]).encode("utf-8")
+def _host_edit_token(secret: str, actor: str, record_id: str, revision: str, action: str = "host_update") -> str:
+    data = json.dumps([action, actor, record_id, revision]).encode("utf-8")
     return hmac.new(secret.encode("utf-8"), data, hashlib.sha256).hexdigest()
 
 
-def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str) -> None:
+def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update") -> None:
     event = {
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
         "actor": identity.username, "roles": sorted(identity.roles), "capability": "hosts_write",
-        "action": "host_update", "target_ids": [record_id], "outcome": outcome,
-        "summary": "Host details and provisioning selections edit",
+        "action": action, "target_ids": [record_id], "outcome": outcome,
+        "summary": "Host creation" if action == "host_create_submit" else "Host details and provisioning selections edit",
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -837,11 +839,21 @@ def _prepare_host_update(
     interface_edits: Optional[Dict[str, Dict[str, str]]] = None,
     new_interface: Optional[Tuple[str, Dict[str, str]]] = None,
     removed_interfaces: Tuple[str, ...] = (),
+    *, create: bool = False,
 ) -> bytes:
     """Build and validate one update from the locked catalog contents."""
     document = _parse_catalog_document(payload)
     record = next((item for item in document["records"] if item["id"] == record_id), None)
-    if record is None:
+    now = datetime.now(timezone.utc).isoformat()
+    if create:
+        if record is not None:
+            raise HostCatalogConflict("This host record already exists. Reload before creating another.")
+        record = {
+            "id": record_id, "created_at": now, "created_by": actor,
+            "enabled": True, "provisioning_state": "unconfigured",
+        }
+        document["records"].append(record)
+    elif record is None:
         raise CatalogError("The host record no longer exists.")
     immutable = {"id", "created_at", "created_by", "updated_at", "updated_by"}
     if immutable.intersection(changes):
@@ -886,7 +898,7 @@ def _prepare_host_update(
         if isinstance(aliases, dict) and any(nic in removed_interfaces for nic in aliases.values()):
             raise CatalogError("Reassign or remove network aliases before removing their NIC.")
         record["interfaces"] = interfaces
-    record["updated_at"] = datetime.now(timezone.utc).isoformat()
+    record["updated_at"] = now
     record["updated_by"] = actor
     updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
     catalogs, findings = _validated_catalog_snapshot(config, updated)
@@ -2034,28 +2046,33 @@ def _host_role_picker(roles: List[str], available: Dict[str, str]) -> str:
 
 
 def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
-    title = "Edit host"
+    creating = action in ("host_create", "host_create_submit")
+    submit_action = "host_create_submit" if creating else "host_update"
+    title = "Add host" if creating else "Edit host"
 
     def page(content, status="200 OK"):
         return _html_response(title, content, status, public=False, identity=identity, config=config)
 
     method = environ.get("REQUEST_METHOD", "GET")
-    required_method = "GET" if action == "host_edit" else "POST"
+    required_method = "GET" if action in ("host_edit", "host_create") else "POST"
     if method != required_method:
         response = page(f"<p>This action requires {required_method}.</p>", "405 Method Not Allowed")
         return replace(response, headers=response.headers + (("Allow", required_method),))
     secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
     if len(secret) < 32:
         return page("<p>Host editing requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if action == "host_create":
+        record_id = str(uuid.uuid4())
     if not record_id:
         return page("<p>A host record ID is required.</p>", "400 Bad Request")
     detail_url = "?" + urlencode({"action": "host_view", "id": record_id})
-    edit_url = "?" + urlencode({"action": "host_edit", "id": record_id})
-    update_url = "?" + urlencode({"action": "host_update", "id": record_id})
+    edit_url = "?action=host_create" if creating else "?" + urlencode({"action": "host_edit", "id": record_id})
+    update_url = "?" + urlencode({"action": submit_action, "id": record_id})
+    cancel_url = "?action=hosts" if creating else detail_url
 
     def form(hostname, description, tags, roles, aliases_text, references, revision, error="",
              interface_edits=None, new_nic=None, removed_nics=()):
-        token = _host_edit_token(secret, identity.username, record_id, revision)
+        token = _host_edit_token(secret, identity.username, record_id, revision, submit_action)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         catalogs, findings = _validated_catalog_snapshot(config)
         blocked = {(finding.catalog, finding.record_id) for finding in findings if finding.severity == "error"}
@@ -2105,7 +2122,13 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 selectors.append(f'<fieldset><legend>{html.escape(_host_interface_label(current_host, name))}</legend>{"".join(inputs)}</fieldset>')
         else:
             selectors.append('<input type="hidden" name="provisioning_interface" value="">')
-            selectors.append('<input type="hidden" name="network_interfaces" value="">')
+            if creating:
+                selectors.append(
+                    '<label for="network-interfaces">Network aliases (one network=NIC mapping per line)</label>'
+                    f'<textarea id="network-interfaces" name="network_interfaces">{html.escape(aliases_text)}</textarea>'
+                )
+            else:
+                selectors.append('<input type="hidden" name="network_interfaces" value="">')
         new_nic = new_nic or {}
         new_fields = []
         for field in ("name", *INTERFACE_FIELDS):
@@ -2114,12 +2137,16 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 field, field.replace("_", " ").capitalize()
             )
             value = html.escape(new_nic.get(field, ""), quote=True)
-            new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}">')
+            required = " required" if creating and field in ("name", "mac_address") else ""
+            new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
         checked = " checked" if new_nic.get("provisioning") else ""
-        open_details = " open" if any(new_nic.values()) else ""
+        open_details = " open" if creating or any(new_nic.values()) else ""
+        provision_checkbox = "" if creating else (
+            f'<label><input type="checkbox" name="new_nic.provisioning" value="yes"{checked}> Use as provisioning interface</label>'
+        )
         selectors.append(
             f'<details{open_details}><summary>Add interface</summary>{"".join(new_fields)}'
-            f'<label><input type="checkbox" name="new_nic.provisioning" value="yes"{checked}> Use as provisioning interface</label>'
+            f'{provision_checkbox}'
             '</details>'
         )
         for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
@@ -2151,16 +2178,18 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
             *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags)),
-            _host_role_picker(roles, role_options) + "".join(selectors), html.escape(detail_url, quote=True),
+            _host_role_picker(roles, role_options) + "".join(selectors), html.escape(cancel_url, quote=True),
         )
 
-    if action == "host_edit":
+    if required_method == "GET":
         try:
             with open(config.hosts_file, "rb") as stream:
                 payload = stream.read()
             records = _parse_catalog_document(payload)["records"]
         except (OSError, CatalogError):
             return page("<p>The host catalog could not be read. See Validation.</p>", "500 Internal Server Error")
+        if creating:
+            return page(form("", "", "", [], "", {}, _host_catalog_revision(payload)))
         host = next((record for record in records if record["id"] == record_id), None)
         if host is None:
             return page("<p>The host was not found.</p>", "404 Not Found")
@@ -2210,7 +2239,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     references = {field: fields[field][0] or None for field in HOST_EDIT_REFERENCES}
     references["provisioning_interface"] = fields["provisioning_interface"][0] or None
     aliases_text = fields["network_interfaces"][0]
-    if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision)):
+    if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     event_id = str(uuid.uuid4())
     try:
@@ -2239,23 +2268,23 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 if aliases or references["provisioning_interface"]:
                     changes["network_interfaces"] = aliases
                 new_interface = None
-                if any(new_nic.values()):
+                if creating or any(new_nic.values()):
                     name = new_nic.get("name", "")
                     if not INTERFACE_NAME_PATTERN.fullmatch(name) or not new_nic.get("mac_address"):
                         raise CatalogError("Enter a valid interface name and MAC address for the new NIC.")
                     new_interface = (name, {field: new_nic[field] for field in INTERFACE_FIELDS if new_nic.get(field)})
-                    if new_nic.get("provisioning"):
+                    if creating or new_nic.get("provisioning"):
                         changes["provisioning_interface"] = name
                 updated = _prepare_host_update(
                     config, payload, record_id, changes, identity.username, interface_edits,
-                    new_interface, removed_nics,
+                    new_interface, removed_nics, create=creating,
                 )
-                _host_edit_audit(audit, identity, event_id, record_id, "prepared")
+                _host_edit_audit(audit, identity, event_id, record_id, "prepared", submit_action)
                 return updated
 
             _save_host_catalog(config, revision, prepare)
             try:
-                _host_edit_audit(audit, identity, event_id, record_id, "saved")
+                _host_edit_audit(audit, identity, event_id, record_id, "saved", submit_action)
             except OSError:
                 return page("<p>The host was saved, but its audit completion could not be recorded.</p>", "500 Internal Server Error")
     except HostCatalogConflict as error:
@@ -2303,7 +2332,7 @@ def dispatch(
     required = ACTION_CAPABILITIES.get(action)
     if required is not None and required not in identity.capabilities:
         return _html_response("Forbidden", "<p>You do not have permission to perform this action.</p>", "403 Forbidden", public=False, identity=identity, config=active)
-    if action in ("host_edit", "host_update"):
+    if action in ("host_edit", "host_update", "host_create", "host_create_submit"):
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
@@ -2327,6 +2356,8 @@ def dispatch(
                 if finding.catalog == action:
                     finding_counts[finding.record_id] = finding_counts.get(finding.record_id, 0) + 1
         content = _catalog_table(action, records, params, active, finding_counts)
+        if action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+            content = '<p><a href="?action=host_create">Add host</a></p>' + content
         if action == "hosts" and can_validate:
             content = '<p><a href="?action=dhcp_preview">DHCP preview</a></p>' + content
         if action == "roles" and {"preview", "hosts_read"}.issubset(identity.capabilities):
