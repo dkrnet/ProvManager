@@ -315,17 +315,17 @@ def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
     )
     hosts.write_text(host_yaml, encoding="utf-8")
     source = tmp_path / "network.txt"
-    source.write_text("{{ networks.storage.interface }} {{ networks.storage.ipv4_address }} {{ networks.storage.connection_name }}", encoding="utf-8")
+    source.write_text("{{ networks.storage.interface }} {{ networks.storage.ipv4_address }}{{ networks.storage.ipv4_prefix }} {{ networks.storage.connection_name }}", encoding="utf-8")
     Path(config.templates_file).write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Kickstart, template_type: kickstart, content_path: '{source}', allowed_variables: [networks]}}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}', "
-        "allowed_variables: [networks.storage.interface, networks.storage.ipv4_address, networks.storage.connection_name]}\n",
+        "allowed_variables: [networks.storage.interface, networks.storage.ipv4_address, networks.storage.ipv4_prefix, networks.storage.connection_name]}\n",
         encoding="utf-8",
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     for template in ("ks", "boot"):
-        for host, expected in (("one", b"eno1 192.0.2.10 Storage one"), ("two", b"enp5s0 192.0.2.11 Storage two")):
+        for host, expected in (("one", b"eno1 192.0.2.10/24 Storage one"), ("two", b"enp5s0 192.0.2.11/24 Storage two")):
             preview = _dispatch(f"action=template_preview&host_id={host}&template_id={template}", viewer, config)
             assert b"<pre>" + expected + b"</pre>" in preview.body
     assert b"No validation findings" in _dispatch("action=validate", viewer, config).body

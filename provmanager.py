@@ -32,10 +32,11 @@ VARIABLE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 INTERFACE_NAME_SYNTAX = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,14}"
 INTERFACE_NAME_PATTERN = re.compile(INTERFACE_NAME_SYNTAX)
 INTERFACE_FIELDS = ("mac_address", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
+INTERFACE_TEMPLATE_FIELDS = (*INTERFACE_FIELDS, "ipv4_prefix")
 TEMPLATE_NAME_SYNTAX = (
     r"[A-Za-z_][A-Za-z0-9_]*|interfaces\." + INTERFACE_NAME_SYNTAX
-    + r"\.(?:" + "|".join(INTERFACE_FIELDS) + ")"
-    + r"|networks\.[A-Za-z_][A-Za-z0-9_]*\.(?:" + "|".join(("interface", *INTERFACE_FIELDS)) + ")"
+    + r"\.(?:" + "|".join(INTERFACE_TEMPLATE_FIELDS) + ")"
+    + r"|networks\.[A-Za-z_][A-Za-z0-9_]*\.(?:" + "|".join(("interface", *INTERFACE_TEMPLATE_FIELDS)) + ")"
 )
 TEMPLATE_NAME_PATTERN = re.compile(TEMPLATE_NAME_SYNTAX)
 TEMPLATE_SCALAR_TYPES = (str, int, float, bool)
@@ -367,7 +368,7 @@ def _host_interface(host: dict, name: Any) -> dict:
 
 
 def _interface_value(interface: dict, field: str) -> Optional[str]:
-    value = interface.get(field)
+    value = interface.get("ipv4_netmask" if field == "ipv4_prefix" else field)
     if field == "connection_name":
         if isinstance(value, str) and value.strip() and value.isprintable():
             return value
@@ -377,10 +378,12 @@ def _interface_value(interface: dict, field: str) -> Optional[str]:
     if not isinstance(value, str):
         return None
     try:
-        if field == "ipv4_netmask":
+        if field in ("ipv4_netmask", "ipv4_prefix"):
             mask = ipaddress.IPv4Address(value)
             network = ipaddress.IPv4Network(f"0.0.0.0/{mask}")
-            return str(mask) if mask == network.netmask else None
+            if mask != network.netmask:
+                return None
+            return f"/{network.prefixlen}" if field == "ipv4_prefix" else str(mask)
         return str(ipaddress.IPv4Address(value))
     except ValueError:
         return None
@@ -403,7 +406,7 @@ def _template_value(name: str, host: dict, values: dict, defaults: dict, install
     if name == "provisioning_interface":
         selected = host.get(name)
         return selected if _host_interface(host, selected) else None
-    if name.startswith("provisioning_") and name[len("provisioning_"):] in INTERFACE_FIELDS:
+    if name.startswith("provisioning_") and name[len("provisioning_"):] in INTERFACE_TEMPLATE_FIELDS:
         return _interface_value(_host_interface(host, host.get("provisioning_interface")), name[len("provisioning_"):])
     if name in INSTALLER_TEMPLATE_PATHS:
         field = INSTALLER_TEMPLATE_PATHS[name]

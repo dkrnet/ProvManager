@@ -53,6 +53,11 @@ connection profile. It must be nonblank printable text. Templates can use
 `{{ interfaces.eno2.connection_name }}`, `{{ networks.storage.connection_name }}`,
 or the explicitly allowlisted `{{ provisioning_connection_name }}`.
 
+Use `ipv4_netmask` for dotted-decimal text and `ipv4_prefix` for slash
+notation. For example, `{{ networks.storage.ipv4_prefix }}` renders
+`/24` from a mask of `255.255.255.0`. The prefix is derived and requires
+no additional YAML field.
+
 To reuse a template when NIC names vary, map logical network names to NICs in
 each host record. For example, `network_interfaces: {provisioning: eno1, storage: eno2}`
 maps storage to `eno2`. With `networks` in the template's allowlist,
