@@ -2381,8 +2381,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     if action == "apply" and _query_value(parse_qs(environ.get("QUERY_STRING", "")), "result") == "applied":
         return _html_response(
             "DHCP reservations saved",
-            '<p role="status">The managed DHCP include was successfully saved. Reload the DHCP service manually.</p>'
-            '<p><a href="?action=dhcp_preview">DHCP preview</a></p>',
+            '<p role="status">The managed DHCP include was successfully saved. Reload the DHCP service manually.</p>',
             public=False, identity=identity, config=config,
         )
     secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
