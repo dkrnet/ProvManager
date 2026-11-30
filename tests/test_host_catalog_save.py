@@ -156,10 +156,15 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     detail = request("host_view").body
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in detail
     assert (
-        b'<thead><tr><th scope="col">Interface</th><th scope="col">Mac Address</th></tr></thead><tbody>'
-        b'<tr><th scope="row">eno1</th><td>02:00:00:00:00:01</td></tr>'
-        b'<tr><th scope="row">eno2</th><td>02:00:00:00:00:02</td></tr></tbody>'
+        b'<thead><tr><th scope="col">Interface</th><th scope="col">Network names</th>'
+        b'<th scope="col">Mac Address</th></tr></thead><tbody>'
+        b'<tr><th scope="row">eno1</th><td>provisioning</td><td>02:00:00:00:00:01</td></tr>'
+        b'<tr><th scope="row">eno2</th><td>\xe2\x80\x94</td><td>02:00:00:00:00:02</td></tr></tbody>'
     ) in detail
+    assert b"Network Interfaces</th>" not in detail
+    hosts.write_bytes(original.replace(b"provisioning: eno1}", b"provisioning: eno1, storage: eno9}"))
+    assert b'</table><p style="overflow-wrap:anywhere">Unused network names: storage</p>' in request("host_view").body
+    hosts.write_bytes(original)
     assert b'<option value="eno2">eno2</option>' in form.body
     assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body
     boot_options = form.body.split(b'<select id="boot_template_id"', 1)[1].split(b"</select>", 1)[0]
