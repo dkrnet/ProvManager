@@ -2191,12 +2191,6 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             required = template.get("required_variables", [])
             allowed_names = {name for name in allowed if isinstance(name, str)} if isinstance(allowed, list) else set()
             required_names = {name for name in required if isinstance(name, str)} if isinstance(required, list) else set()
-            source = _read_template_source(template, config)
-            if source is not None:
-                try:
-                    required_names.update(_checked_template_chunks(source, allowed_names)[1::2])
-                except ValueError:
-                    pass  # The selected template's validation findings describe source errors.
             editable_names = {name for name in allowed_names if not _template_variable_from_form_fields(name)}
             defaults = template.get("variable_defaults", {})
             defaulted_names = {

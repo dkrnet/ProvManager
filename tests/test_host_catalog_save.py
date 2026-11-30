@@ -111,14 +111,16 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         encoding="utf-8",
     )
     source = tmp_path / "source.txt"
-    source.write_text("# template\n", encoding="utf-8")
+    source.write_text("# {{ notes }}\n", encoding="utf-8")
+    boot_source = tmp_path / "boot.txt"
+    boot_source.write_text("# boot template\n", encoding="utf-8")
     (tmp_path / "templates_file").write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
         "allowed_variables: [site_name, mirror_count, hostname, notes, networks, interfaces.eno1.ipv4_address, "
         "installer_kernel_path, role_ids], required_variables: [site_name, mirror_count, hostname], "
         "variable_defaults: {mirror_count: 0}}\n"
-        f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}'}}\n",
+        f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{boot_source}'}}\n",
         encoding="utf-8",
     )
     editor = Identity("editor", "Editor", frozenset({"provisioning_user"}), frozenset({"hosts_read", "hosts_write"}))
@@ -137,6 +139,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     variable_field = form.body.split(b'name="variables"', 1)[1].split(b"</textarea>", 1)[0]
     assert b'&quot;site_name&quot;: &quot;&lt;REPLACE WITH A VALUE&gt;&quot;' in variable_field
     assert b"mirror_count" not in variable_field and b"hostname" not in variable_field
+    assert b"notes" not in variable_field
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
@@ -159,7 +162,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image", "enabled": "false",
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
               "provisioning_interface": "eno2", "provisioning_state": "ready", "network_interfaces": "provisioning=eno1\nstorage=eno2",
-              "variables": '{"site_name": "lab"}',
+              "variables": '{"site_name": "lab", "notes": "test"}',
               "nic.eno2.ipv4_address": "192.0.2.20", "nic.eno2.ipv4_netmask": "255.255.255.0"}
     body = urlencode(fields, doseq=True).encode()
     assert request("host_update").status.startswith("405")
@@ -209,7 +212,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert saved_host["role_ids"] == ["updates", "base"]
     assert saved_host["enabled"] is False
     assert saved_host["provisioning_state"] == "ready"
-    assert saved_host["variables"] == {"site_name": "lab", "api_token": "private-value", "structured": ["one"]}
+    assert saved_host["variables"] == {"site_name": "lab", "notes": "test", "api_token": "private-value", "structured": ["one"]}
     assert saved_host["provisioning_interface"] == "eno2"
     assert b'Provisioning Interface</th><td>eno2 (storage)</td>' in request("host_view").body
     assert saved_host["network_interfaces"] == {"provisioning": "eno1", "storage": "eno2"}
