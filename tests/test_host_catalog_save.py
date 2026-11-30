@@ -289,3 +289,42 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert list(added["interfaces"]) == ["eno1", "eno2"]
     create_events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()][-2:]
     assert [event["action"] for event in create_events] == ["host_create_submit", "host_create_submit"]
+
+    before_clone = _parse_catalog_document(hosts.read_bytes())["records"]
+    clone_form = request("host_clone")
+    assert clone_form.status == "200 OK"
+    assert b'action=host_clone_submit&amp;id=h' in clone_form.body
+    assert b'name="hostname" value=""' in clone_form.body
+    assert b'02:00:00:00:00:01' not in clone_form.body and b"private-value" not in clone_form.body
+    assert b'<option value="ks" selected>Setup</option>' in clone_form.body
+    assert b'&quot;site_name&quot;: &quot;lab&quot;' in clone_form.body
+    assert request("host_clone", record_id="missing").status.startswith("404")
+    assert request("host_clone_submit").status.startswith("405")
+    assert request("host_clone", identity=replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
+    clone_fields = {
+        **create_fields,
+        "revision": _host_catalog_revision(hosts.read_bytes()),
+        "csrf": re.search(rb'name="csrf" value="([0-9a-f]+)"', clone_form.body)[1].decode(),
+        "hostname": "clone.example",
+        "kickstart_template_id": "ks",
+        "variables": '{"site_name": "lab", "notes": "test"}',
+        "new_nic.mac_address": "02:00:00:00:00:01",
+        "new_nic.1.mac_address": "02:00:00:00:00:07",
+    }
+    rejected = request("host_clone_submit", "POST", urlencode(clone_fields).encode())
+    assert b"MAC addresses different from the source host" in rejected.body
+    clone_fields["new_nic.mac_address"] = "02:00:00:00:00:06"
+    result = request("host_clone_submit", "POST", urlencode(clone_fields).encode())
+    assert result.status == "303 See Other"
+    records = _parse_catalog_document(hosts.read_bytes())["records"]
+    assert records[:-1] == before_clone
+    clone = records[-1]
+    assert clone["id"] not in {"h", new_id}
+    assert ("Location", f"?action=host_view&id={clone['id']}") in result.headers
+    assert clone["hostname"] == "clone.example" and clone["provisioning_state"] == "unconfigured"
+    assert clone["created_by"] == "editor" and clone["variables"] == {"site_name": "lab", "notes": "test"}
+    clone_events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()][-2:]
+    assert [(event["action"], event["outcome"], event["target_ids"]) for event in clone_events] == [
+        ("host_clone_submit", "prepared", [clone["id"]]),
+        ("host_clone_submit", "saved", [clone["id"]]),
+    ]

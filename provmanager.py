@@ -82,6 +82,8 @@ ACTION_CAPABILITIES = {
     "host_update": "hosts_write",
     "host_create": "hosts_write",
     "host_create_submit": "hosts_write",
+    "host_clone": "hosts_write",
+    "host_clone_submit": "hosts_write",
     "installers": "catalogs_read",
     "installer_view": "catalogs_read",
     "roles": "catalogs_read",
@@ -204,7 +206,10 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
         "actor": identity.username, "roles": sorted(identity.roles), "capability": "hosts_write",
         "action": action, "target_ids": [record_id], "outcome": outcome,
-        "summary": "Host creation" if action == "host_create_submit" else "Host details and provisioning selections edit",
+        "summary": {
+            "host_create_submit": "Host creation",
+            "host_clone_submit": "Host cloning",
+        }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -2174,15 +2179,16 @@ def _host_role_picker(roles: List[str], available: Dict[str, str]) -> str:
 
 
 def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
-    creating = action in ("host_create", "host_create_submit")
-    submit_action = "host_create_submit" if creating else "host_update"
-    title = "Add host" if creating else "Edit host"
+    cloning = action in ("host_clone", "host_clone_submit")
+    creating = cloning or action in ("host_create", "host_create_submit")
+    submit_action = "host_clone_submit" if cloning else "host_create_submit" if creating else "host_update"
+    title = "Clone host" if cloning else "Add host" if creating else "Edit host"
 
     def page(content, status="200 OK"):
         return _html_response(title, content, status, public=False, identity=identity, config=config)
 
     method = environ.get("REQUEST_METHOD", "GET")
-    required_method = "GET" if action in ("host_edit", "host_create") else "POST"
+    required_method = "GET" if action in ("host_edit", "host_create", "host_clone") else "POST"
     if method != required_method:
         response = page(f"<p>This action requires {required_method}.</p>", "405 Method Not Allowed")
         return replace(response, headers=response.headers + (("Allow", required_method),))
@@ -2193,10 +2199,17 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         record_id = str(uuid.uuid4())
     if not record_id:
         return page("<p>A host record ID is required.</p>", "400 Bad Request")
-    detail_url = "?" + urlencode({"action": "host_view", "id": record_id})
-    edit_url = "?action=host_create" if creating else "?" + urlencode({"action": "host_edit", "id": record_id})
+    if cloning and "hosts_read" not in identity.capabilities:
+        return page("<p>Access to the source host is required.</p>", "403 Forbidden")
+    target_id = str(uuid.uuid4()) if cloning else record_id
+    detail_url = "?" + urlencode({"action": "host_view", "id": target_id})
+    if cloning:
+        edit_url = "?" + urlencode({"action": "host_clone", "id": record_id})
+        cancel_url = "?" + urlencode({"action": "host_view", "id": record_id})
+    else:
+        edit_url = "?action=host_create" if creating else "?" + urlencode({"action": "host_edit", "id": record_id})
+        cancel_url = "?action=hosts" if creating else detail_url
     update_url = "?" + urlencode({"action": submit_action, "id": record_id})
-    cancel_url = "?action=hosts" if creating else detail_url
 
     def form(hostname, description, tags, roles, aliases_text, references, revision, error="",
              interface_edits=None, new_nics=None, removed_nics=(), variables_text=None):
@@ -2209,7 +2222,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             for role in sorted(catalogs["roles"], key=lambda item: item["id"])
             if role.get("enabled", True) is not False and ("roles", role["id"]) not in blocked
         }
-        current_host = next((item for item in catalogs["hosts"] if item["id"] == record_id), {})
+        current_host = next((item for item in catalogs["hosts"] if item["id"] == target_id), {})
+        if cloning:
+            current_host = references
         if variables_text is None:
             current_variables = current_host.get("variables", {})
             editable = {
@@ -2405,7 +2420,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             records = _parse_catalog_document(payload)["records"]
         except (OSError, CatalogError):
             return page("<p>The host catalog could not be read. See Validation.</p>", "500 Internal Server Error")
-        if creating:
+        if creating and not cloning:
             return page(form("", "", "", [], "", {}, _host_catalog_revision(payload)))
         host = next((record for record in records if record["id"] == record_id), None)
         if host is None:
@@ -2414,6 +2429,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         tag_text = "\n".join(str(tag) for tag in tags) if isinstance(tags, list) else str(tags or "")
         roles = host.get("role_ids", [])
         selected_roles = [str(role) for role in roles] if isinstance(roles, list) else ([str(roles)] if roles else [])
+        if cloning:
+            references = {field: host[field] for field in HOST_EDIT_REFERENCES if field in host}
+            references["variables"] = host.get("variables", {})
+            return page(form("", str(host.get("description") or ""), tag_text, selected_roles, "",
+                             references, _host_catalog_revision(payload)))
         aliases = host.get("network_interfaces", {})
         aliases_text = "\n".join(f"{name}={nic}" for name, nic in aliases.items()) if isinstance(aliases, dict) else ""
         return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), tag_text,
@@ -2517,21 +2537,36 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         new_provisioning.append(name)
                 if len(new_provisioning) > 1:
                     raise CatalogError("Select only one provisioning interface.")
+                if cloning:
+                    source = next((item for item in _parse_catalog_document(payload)["records"] if item["id"] == record_id), None)
+                    if source is None:
+                        raise CatalogError("The source host no longer exists.")
+                    legacy_macs = source.get("mac_addresses", [])
+                    source_macs = {_normalize_mac(mac) for mac in legacy_macs} if isinstance(legacy_macs, list) else set()
+                    source_interfaces = source.get("interfaces", {})
+                    if isinstance(source_interfaces, dict):
+                        source_macs.update(
+                            _normalize_mac(fields.get("mac_address"))
+                            for fields in source_interfaces.values() if isinstance(fields, dict)
+                        )
+                    source_macs.discard(None)
+                    if any(_normalize_mac(fields["mac_address"]) in source_macs for _, fields in new_interfaces):
+                        raise CatalogError("The clone must use MAC addresses different from the source host.")
                 if new_provisioning:
                     changes["provisioning_interface"] = new_provisioning[0]
                 elif creating:
                     changes["provisioning_interface"] = new_interfaces[0][0]
                 updated = _prepare_host_update(
-                    config, payload, record_id, changes, identity.username, interface_edits,
+                    config, payload, target_id, changes, identity.username, interface_edits,
                     tuple(new_interfaces), removed_nics, create=creating,
                     template_variables=template_variables,
                 )
-                _host_edit_audit(audit, identity, event_id, record_id, "prepared", submit_action)
+                _host_edit_audit(audit, identity, event_id, target_id, "prepared", submit_action)
                 return updated
 
             _save_host_catalog(config, revision, prepare)
             try:
-                _host_edit_audit(audit, identity, event_id, record_id, "saved", submit_action)
+                _host_edit_audit(audit, identity, event_id, target_id, "saved", submit_action)
             except OSError:
                 return page("<p>The host was saved, but its audit completion could not be recorded.</p>", "500 Internal Server Error")
     except HostCatalogConflict as error:
@@ -2584,7 +2619,7 @@ def dispatch(
     required = ACTION_CAPABILITIES.get(action)
     if required is not None and required not in identity.capabilities:
         return _html_response("Forbidden", "<p>You do not have permission to perform this action.</p>", "403 Forbidden", public=False, identity=identity, config=active)
-    if action in ("host_edit", "host_update", "host_create", "host_create_submit"):
+    if action in ("host_edit", "host_update", "host_create", "host_create_submit", "host_clone", "host_clone_submit"):
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
@@ -2649,7 +2684,10 @@ def dispatch(
         detail = _record_detail(catalog_action, record, catalogs)
         if catalog_action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
             edit_query = urlencode({"action": "host_edit", "id": record_id})
-            detail = '<p><a href="?{}">Edit host</a></p>'.format(html.escape(edit_query, quote=True)) + detail
+            clone_query = urlencode({"action": "host_clone", "id": record_id})
+            detail = '<p><a href="?{}">Edit host</a> · <a href="?{}">Clone host</a></p>'.format(
+                html.escape(edit_query, quote=True), html.escape(clone_query, quote=True)
+            ) + detail
         if can_validate:
             if catalog_action == "hosts" and "catalogs_read" in identity.capabilities:
                 if all(isinstance(record.get(field), str) and record[field] for field in ("boot_template_id", "kickstart_template_id")):
