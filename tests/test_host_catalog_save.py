@@ -134,7 +134,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'name="template_id"' not in form.body
     assert b'<option value="eno1" selected>eno1 (provisioning)</option>' in form.body
     assert b'name="network_interfaces">provisioning=eno1</textarea>' in form.body
-    assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02" required' in form.body
+    assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02"' in form.body
+    assert b'<summary>Add interface</summary>' in form.body
+    assert b'name="remove_nic" value="eno2"' in form.body
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in request("host_view").body
     assert b'<option value="eno2">eno2</option>' in form.body
     assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body
@@ -199,3 +201,22 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
                "csrf": re.search(rb'name="csrf" value="([0-9a-f]+)"', saved_form)[1].decode(), "role_ids": []}
     assert request("host_update", "POST", urlencode(cleared, doseq=True).encode()).status.startswith("303")
     assert _parse_catalog_document(hosts.read_bytes())["records"][0]["role_ids"] == []
+    before_nic_edit = hosts.read_bytes()
+    nic_form = request("host_edit").body
+    nic_fields = {
+        **cleared, "revision": _host_catalog_revision(before_nic_edit),
+        "csrf": re.search(rb'name="csrf" value="([0-9a-f]+)"', nic_form)[1].decode(),
+        "remove_nic": "eno2",
+    }
+    blocked = request("host_update", "POST", urlencode(nic_fields, doseq=True).encode())
+    assert b"Choose another provisioning interface" in blocked.body
+    assert hosts.read_bytes() == before_nic_edit
+    nic_fields.update({"new_nic.name": "eno3", "new_nic.mac_address": "02:00:00:00:00:03", "new_nic.provisioning": "yes"})
+    blocked = request("host_update", "POST", urlencode(nic_fields, doseq=True).encode())
+    assert b"Reassign or remove network aliases" in blocked.body
+    assert hosts.read_bytes() == before_nic_edit
+    nic_fields["network_interfaces"] = "provisioning=eno1\nstorage=eno3"
+    assert request("host_update", "POST", urlencode(nic_fields, doseq=True).encode()).status.startswith("303")
+    saved = _parse_catalog_document(hosts.read_bytes())["records"][0]
+    assert set(saved["interfaces"]) == {"eno1", "eno3"}
+    assert saved["provisioning_interface"] == saved["network_interfaces"]["storage"] == "eno3"

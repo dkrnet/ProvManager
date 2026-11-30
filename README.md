@@ -230,6 +230,10 @@ the NIC used by host views and provisioning previews. Edit network aliases
 separately, one `network=NIC` mapping per line. Each NIC must be defined on the host.
 The editor also accepts changes to the MAC, IPv4 address, netmask, gateway,
 and connection name of existing NICs.
+Open **Add interface** to add a NIC by name and MAC address. To replace the
+provisioning NIC in the same save, select **Use as provisioning interface**
+for the new NIC. Before removing a NIC, reassign the provisioning selection
+and any network aliases that still refer to it.
 
 The host editor changes hostname, description, tags, installer, templates,
 and ordered Ansible roles. Enter tags one per line. Check roles to assign them

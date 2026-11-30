@@ -835,6 +835,8 @@ def validate_catalogs(config: Config) -> List[Finding]:
 def _prepare_host_update(
     config: Config, payload: bytes, record_id: str, changes: dict, actor: str,
     interface_edits: Optional[Dict[str, Dict[str, str]]] = None,
+    new_interface: Optional[Tuple[str, Dict[str, str]]] = None,
+    removed_interfaces: Tuple[str, ...] = (),
 ) -> bytes:
     """Build and validate one update from the locked catalog contents."""
     document = _parse_catalog_document(payload)
@@ -850,14 +852,16 @@ def _prepare_host_update(
     previous_roles = record.get("role_ids", [])
     previous_roles = {role for role in previous_roles if isinstance(role, str)} if isinstance(previous_roles, list) else set()
     record.update(changes)
-    if interface_edits:
-        interfaces = record.get("interfaces")
+    if interface_edits or new_interface or removed_interfaces:
+        interfaces = record.get("interfaces", {})
         if not isinstance(interfaces, dict):
             raise CatalogError("This host has no interfaces to edit.")
         interfaces = dict(interfaces)
-        for name, edits in interface_edits.items():
+        for name, edits in (interface_edits or {}).items():
             if not isinstance(interfaces.get(name), dict):
                 raise CatalogError("Only existing interfaces can be edited.")
+            if name in removed_interfaces:
+                continue
             nic = dict(interfaces[name])
             for field, value in edits.items():
                 if field not in INTERFACE_FIELDS:
@@ -867,6 +871,20 @@ def _prepare_host_update(
                 else:
                     nic.pop(field, None)
             interfaces[name] = nic
+        if new_interface:
+            name, nic = new_interface
+            if not INTERFACE_NAME_PATTERN.fullmatch(name) or name in interfaces:
+                raise CatalogError("Enter a valid, unused interface name.")
+            interfaces[name] = nic
+        for name in removed_interfaces:
+            if name not in interfaces or (new_interface and name == new_interface[0]):
+                raise CatalogError("Only existing interfaces can be removed.")
+            del interfaces[name]
+        if any(name == record.get("provisioning_interface") for name in removed_interfaces):
+            raise CatalogError("Choose another provisioning interface before removing this NIC.")
+        aliases = record.get("network_interfaces", {})
+        if isinstance(aliases, dict) and any(nic in removed_interfaces for nic in aliases.values()):
+            raise CatalogError("Reassign or remove network aliases before removing their NIC.")
         record["interfaces"] = interfaces
     record["updated_at"] = datetime.now(timezone.utc).isoformat()
     record["updated_by"] = actor
@@ -2035,7 +2053,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     edit_url = "?" + urlencode({"action": "host_edit", "id": record_id})
     update_url = "?" + urlencode({"action": "host_update", "id": record_id})
 
-    def form(hostname, description, tags, roles, aliases_text, references, revision, error="", interface_edits=None):
+    def form(hostname, description, tags, roles, aliases_text, references, revision, error="",
+             interface_edits=None, new_nic=None, removed_nics=()):
         token = _host_edit_token(secret, identity.username, record_id, revision)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         catalogs, findings = _validated_catalog_snapshot(config)
@@ -2063,7 +2082,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 options.append(f'<option value="{escaped}" selected>{escaped} (unavailable)</option>')
             selectors.append(
                 '<label for="provisioning-interface">Provisioning interface</label>'
-                '<select id="provisioning-interface" name="provisioning_interface" required>'
+                '<select id="provisioning-interface" name="provisioning_interface">'
                 + "".join(options) + "</select>"
             )
             selectors.append(
@@ -2080,12 +2099,27 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     label = field.replace("_", " ").capitalize()
                     value = edits.get(field, interfaces[name].get(field, ""))
                     escaped_value = html.escape(str(value) if value is not None else "", quote=True)
-                    required = " required" if field == "mac_address" else ""
-                    inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}"{required}>')
+                    inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}">')
+                checked = " checked" if name in removed_nics else ""
+                inputs.append(f'<label><input type="checkbox" name="remove_nic" value="{html.escape(name, quote=True)}"{checked}> Remove this interface on save</label>')
                 selectors.append(f'<fieldset><legend>{html.escape(_host_interface_label(current_host, name))}</legend>{"".join(inputs)}</fieldset>')
         else:
             selectors.append('<input type="hidden" name="provisioning_interface" value="">')
             selectors.append('<input type="hidden" name="network_interfaces" value="">')
+        new_nic = new_nic or {}
+        new_fields = []
+        for field in ("name", *INTERFACE_FIELDS):
+            key = f"new_nic.{field}"
+            label = "Interface name" if field == "name" else field.replace("_", " ").capitalize()
+            value = html.escape(new_nic.get(field, ""), quote=True)
+            new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}">')
+        checked = " checked" if new_nic.get("provisioning") else ""
+        open_details = " open" if any(new_nic.values()) else ""
+        selectors.append(
+            f'<details{open_details}><summary>Add interface</summary>{"".join(new_fields)}'
+            f'<label><input type="checkbox" name="new_nic.provisioning" value="yes"{checked}> Use as provisioning interface</label>'
+            '<p>Enter an interface name and MAC address to add a NIC.</p></details>'
+        )
         for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
             selected = references.get(field) or ""
             selected = selected if isinstance(selected, str) else ""
@@ -2145,6 +2179,18 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         expected_fields = {"hostname", "description", "tags", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
+        removed_nics = tuple(fields.pop("remove_nic", []))
+        if any(not INTERFACE_NAME_PATTERN.fullmatch(name) for name in removed_nics) or len(set(removed_nics)) != len(removed_nics):
+            raise ValueError
+        new_nic = {}
+        for key in [name for name in fields if name.startswith("new_nic.")]:
+            field = key[len("new_nic."):]
+            items = fields.pop(key)
+            if len(items) != 1 or field not in ("name", "provisioning", *INTERFACE_FIELDS):
+                raise ValueError
+            if field == "provisioning" and items[0] != "yes":
+                raise ValueError
+            new_nic[field] = items[0].strip()
         interface_edits = {}
         for key in [name for name in fields if name.startswith("nic.")]:
             parts = key.split(".")
@@ -2190,7 +2236,18 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     aliases[name] = nic
                 if aliases or references["provisioning_interface"]:
                     changes["network_interfaces"] = aliases
-                updated = _prepare_host_update(config, payload, record_id, changes, identity.username, interface_edits)
+                new_interface = None
+                if any(new_nic.values()):
+                    name = new_nic.get("name", "")
+                    if not INTERFACE_NAME_PATTERN.fullmatch(name) or not new_nic.get("mac_address"):
+                        raise CatalogError("Enter a valid interface name and MAC address for the new NIC.")
+                    new_interface = (name, {field: new_nic[field] for field in INTERFACE_FIELDS if new_nic.get(field)})
+                    if new_nic.get("provisioning"):
+                        changes["provisioning_interface"] = name
+                updated = _prepare_host_update(
+                    config, payload, record_id, changes, identity.username, interface_edits,
+                    new_interface, removed_nics,
+                )
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared")
                 return updated
 
@@ -2202,7 +2259,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except CatalogError as error:
-        return page(form(hostname, description, tags, roles, aliases_text, references, revision, str(error), interface_edits), "400 Bad Request")
+        return page(form(hostname, description, tags, roles, aliases_text, references, revision,
+                         str(error), interface_edits, new_nic, removed_nics), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
