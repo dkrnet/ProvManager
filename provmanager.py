@@ -3180,7 +3180,7 @@ def dispatch(
         catalogs, findings = _validated_catalog_snapshot(active)
         content = _dhcp_preview(active, catalogs["hosts"], findings)
         if active.enable_dhcp_apply and "apply" in identity.capabilities:
-            content += '<p><a href="?action=apply">Review and apply DHCP reservations</a></p>'
+            content += '<p><a href="?action=apply">Apply DHCP reservations</a></p>'
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "preview":
         title = "Ansible inventory preview"

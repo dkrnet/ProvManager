@@ -114,7 +114,7 @@ any other include files. On SELinux systems, check the CGI domain for AVC
 denials if validation cannot run.
 
 As a Provisioning Admin or Application Admin, open **DHCP preview**, choose
-**Review and apply DHCP reservations**, then confirm. ProvManager tests a
+**Apply DHCP reservations**, then confirm. ProvManager tests a
 temporary copy of the full configuration with `dhcpd -t -cf`, substituting
 the proposed reservations for the single standalone `DHCP_HOSTS_FILE` include
 line. Use absolute paths for other includes so the test and service resolve
