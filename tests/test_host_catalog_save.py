@@ -145,7 +145,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
     assert b'<option value="eno1" selected>eno1 (provisioning)</option>' in form.body
-    assert b'name="network_interfaces">provisioning=eno1</textarea>' in form.body
+    assert b'name="nic.eno1.network_names" value="provisioning"' in form.body
+    assert b'name="network_interfaces"' not in form.body
     assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02"' in form.body
     assert b'<summary>Add interface</summary>' in form.body
     assert b'Interface name <small>(required)</small></label>' in form.body
@@ -178,7 +179,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image", "enabled": "false",
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
-              "provisioning_interface": "eno2", "provisioning_state": "ready", "network_interfaces": "provisioning=eno1\nstorage=eno2",
+              "provisioning_interface": "eno2", "provisioning_state": "ready",
+              "nic.eno1.network_names": "provisioning, management", "nic.eno2.network_names": "storage",
               "variables": '{"site_name": "lab", "notes": "test"}',
               "nic.eno2.ipv4_address": "192.0.2.20", "nic.eno2.ipv4_netmask": "255.255.255.0"}
     body = urlencode(fields, doseq=True).encode()
@@ -210,8 +212,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b"Interface eno2 has an invalid ipv4_address." in request("host_update", "POST", invalid_ip).body
     unknown_nic = urlencode({**fields, "nic.eno3.connection_name": "Test"}, doseq=True).encode()
     assert b"Only existing interfaces can be edited." in request("host_update", "POST", unknown_nic).body
-    bad_alias = urlencode({**fields, "network_interfaces": "storage=missing"}, doseq=True).encode()
-    assert b"Network storage must reference an interface defined on this host." in request("host_update", "POST", bad_alias).body
+    bad_alias = urlencode({**fields, "nic.eno2.network_names": "provisioning"}, doseq=True).encode()
+    assert b"Network name provisioning is listed more than once." in request("host_update", "POST", bad_alias).body
     assert request("host_update", "POST", urlencode({**fields, "role_ids": "disabled-role"}).encode()).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "role_ids": ["base", "base"]}, doseq=True).encode()).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "boot_template_id": "ks"}, doseq=True).encode()).status.startswith("400")
@@ -232,7 +234,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert saved_host["variables"] == {"site_name": "lab", "notes": "test", "api_token": "private-value", "structured": ["one"]}
     assert saved_host["provisioning_interface"] == "eno2"
     assert b'Provisioning Interface</th><td>eno2 (storage)</td>' in request("host_view").body
-    assert saved_host["network_interfaces"] == {"provisioning": "eno1", "storage": "eno2"}
+    assert saved_host["network_interfaces"] == {"provisioning": "eno1", "management": "eno1", "storage": "eno2"}
     assert saved_host["interfaces"]["eno2"]["ipv4_address"] == "192.0.2.20"
     assert saved_host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
     assert (saved_host["kickstart_template_id"], saved_host["boot_template_id"]) == ("ks", "boot")
@@ -266,7 +268,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     blocked = request("host_update", "POST", urlencode(nic_fields, doseq=True).encode())
     assert b"Reassign or remove network aliases" in blocked.body
     assert hosts.read_bytes() == before_nic_edit
-    nic_fields["network_interfaces"] = "provisioning=eno1\nstorage=eno3"
+    nic_fields["nic.eno2.network_names"] = ""
+    nic_fields["new_nic.network_names"] = "storage"
     assert request("host_update", "POST", urlencode(nic_fields, doseq=True).encode()).status.startswith("303")
     saved = _parse_catalog_document(hosts.read_bytes())["records"][0]
     assert set(saved["interfaces"]) == {"eno1", "eno3"}
@@ -282,7 +285,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "revision": _host_catalog_revision(hosts.read_bytes()), "csrf": create_token,
         "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true", "variables": "{}",
         "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "", "provisioning_state": "",
-        "network_interfaces": "provisioning=eno1", "new_nic.name": "eno1",
+        "new_nic.network_names": "provisioning", "new_nic.name": "eno1",
         "new_nic.mac_address": "02:00:00:00:00:04",
         "new_nic.1.name": "eno2", "new_nic.1.mac_address": "02:00:00:00:00:05",
         "new_nic.1.provisioning": "yes",

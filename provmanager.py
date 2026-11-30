@@ -2244,7 +2244,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         cancel_url = "?action=hosts" if creating else detail_url
     update_url = "?" + urlencode({"action": submit_action, "id": record_id})
 
-    def form(hostname, description, tags, roles, aliases_text, references, revision, error="",
+    def form(hostname, description, tags, roles, references, revision, error="",
              interface_edits=None, new_nics=None, removed_nics=(), variables_text=None):
         token = _host_edit_token(secret, identity.username, record_id, revision, submit_action)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
@@ -2337,19 +2337,23 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 '<select id="provisioning-interface" name="provisioning_interface">'
                 + "".join(options) + "</select>"
             )
-            selectors.append(
-                '<label for="network-interfaces">Network aliases <small>(one network=NIC mapping per line)</small></label>'
-                f'<textarea id="network-interfaces" name="network_interfaces">{html.escape(aliases_text)}</textarea>'
-            )
             for name in nics:
                 if not INTERFACE_NAME_PATTERN.fullmatch(name):
                     continue
                 inputs = []
                 edits = (interface_edits or {}).get(name, {})
-                for field in INTERFACE_FIELDS:
+                aliases = current_host.get("network_interfaces")
+                network_names = ", ".join(
+                    sorted(network for network, nic in aliases.items() if isinstance(network, str) and nic == name)
+                ) if isinstance(aliases, dict) else ""
+                for field in (*INTERFACE_FIELDS, "network_names"):
                     key = f"nic.{name}.{field}"
                     label = field.replace("_", " ").capitalize()
-                    value = edits.get(field, interfaces[name].get(field, ""))
+                    if field == "network_names":
+                        label = "Network names <small>(comma-separated)</small>"
+                        value = edits.get(field, network_names)
+                    else:
+                        value = edits.get(field, interfaces[name].get(field, ""))
                     escaped_value = html.escape(str(value) if value is not None else "", quote=True)
                     inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}">')
                 checked = " checked" if name in removed_nics else ""
@@ -2357,22 +2361,24 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 selectors.append(f'<fieldset><legend>{html.escape(_host_interface_label(current_host, name))}</legend>{"".join(inputs)}</fieldset>')
         else:
             selectors.append('<input type="hidden" name="provisioning_interface" value="">')
-            if creating:
+        aliases = current_host.get("network_interfaces")
+        if isinstance(aliases, dict):
+            unused = sorted(str(network) for network, nic in aliases.items() if not _host_interface(current_host, nic))
+            if unused:
                 selectors.append(
-                    '<label for="network-interfaces">Network aliases <small>(one network=NIC mapping per line)</small></label>'
-                    f'<textarea id="network-interfaces" name="network_interfaces">{html.escape(aliases_text)}</textarea>'
+                    f'<p>Unused network names: {html.escape(", ".join(unused))}. '
+                    'Enter any names you want to keep in the appropriate interface fields before saving.</p>'
                 )
-            else:
-                selectors.append('<input type="hidden" name="network_interfaces" value="">')
         new_nics = new_nics or {0: {}}
         nic_rows = []
         for index, nic in sorted(new_nics.items()):
             prefix = "new_nic." if index == 0 else f"new_nic.{index}."
             new_fields = []
-            for field in ("name", *INTERFACE_FIELDS):
+            for field in ("name", *INTERFACE_FIELDS, "network_names"):
                 key = prefix + field
                 label = {"name": "Interface name <small>(required)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
-                    field, field.replace("_", " ").capitalize()
+                    field, "Network names <small>(comma-separated)</small>" if field == "network_names"
+                    else field.replace("_", " ").capitalize()
                 )
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and index == 0 and field in ("name", "mac_address") else ""
@@ -2454,7 +2460,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         except (OSError, CatalogError):
             return page("<p>The host catalog could not be read. See Validation.</p>", "500 Internal Server Error")
         if creating and not cloning:
-            return page(form("", "", "", [], "", {}, _host_catalog_revision(payload)))
+            return page(form("", "", "", [], {}, _host_catalog_revision(payload)))
         host = next((record for record in records if record["id"] == record_id), None)
         if host is None:
             return page("<p>The host was not found.</p>", "404 Not Found")
@@ -2465,19 +2471,17 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         if cloning:
             references = {field: host[field] for field in HOST_EDIT_REFERENCES if field in host}
             references["variables"] = host.get("variables", {})
-            return page(form("", str(host.get("description") or ""), tag_text, selected_roles, "",
+            return page(form("", str(host.get("description") or ""), tag_text, selected_roles,
                              references, _host_catalog_revision(payload)))
-        aliases = host.get("network_interfaces", {})
-        aliases_text = "\n".join(f"{name}={nic}" for name, nic in aliases.items()) if isinstance(aliases, dict) else ""
         return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), tag_text,
-                         selected_roles, aliases_text, host, _host_catalog_revision(payload)))
+                         selected_roles, host, _host_catalog_revision(payload)))
 
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The host form is too large.</p>", "413 Payload Too Large")
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        expected_fields = {"hostname", "description", "tags", "variables", "enabled", "provisioning_state", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        expected_fields = {"hostname", "description", "tags", "variables", "enabled", "provisioning_state", "provisioning_interface", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
         removed_nics = tuple(fields.pop("remove_nic", []))
@@ -2490,7 +2494,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             if not match or len(items) != 1:
                 raise ValueError
             index, field = int(match.group(1) or 0), match.group(2)
-            if field not in ("name", "provisioning", *INTERFACE_FIELDS):
+            if field not in ("name", "provisioning", *INTERFACE_FIELDS, "network_names"):
                 raise ValueError
             if field == "provisioning" and items[0] != "yes":
                 raise ValueError
@@ -2499,7 +2503,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         for key in [name for name in fields if name.startswith("nic.")]:
             parts = key.split(".")
             items = fields.pop(key)
-            if len(parts) != 3 or len(items) != 1 or not INTERFACE_NAME_PATTERN.fullmatch(parts[1]) or parts[2] not in INTERFACE_FIELDS:
+            if len(parts) != 3 or len(items) != 1 or not INTERFACE_NAME_PATTERN.fullmatch(parts[1]) or parts[2] not in (*INTERFACE_FIELDS, "network_names"):
                 raise ValueError
             interface_edits.setdefault(parts[1], {})[parts[2]] = items[0].strip()
         if len(roles) > HOST_ROLE_LIMIT or set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
@@ -2518,17 +2522,16 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     if state:
         references["provisioning_state"] = state
     references["provisioning_interface"] = fields["provisioning_interface"][0] or None
-    aliases_text = fields["network_interfaces"][0]
     variables_text = fields["variables"][0]
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     try:
         template_variables = _parse_host_variables(variables_text)
     except CatalogError as error:
-        return page(form(hostname, description, tags, roles, aliases_text, references, revision,
+        return page(form(hostname, description, tags, roles, references, revision,
                          str(error), interface_edits, new_nics, removed_nics), "400 Bad Request")
     if TEMPLATE_VALUE_PLACEHOLDER in template_variables.values():
-        return page(form(hostname, description, tags, roles, aliases_text, references, revision,
+        return page(form(hostname, description, tags, roles, references, revision,
                          "Replace the template variable placeholders before saving.",
                          interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     event_id = str(uuid.uuid4())
@@ -2546,17 +2549,18 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
                 changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
                 aliases = {}
-                for line in aliases_text.splitlines():
-                    if not line.strip():
-                        continue
-                    name, separator, nic = (part.strip() for part in line.partition("="))
-                    if not separator or not VARIABLE_NAME_PATTERN.fullmatch(name) or not INTERFACE_NAME_PATTERN.fullmatch(nic):
-                        raise CatalogError("Enter each network alias as network=NIC.")
-                    if name in aliases:
-                        raise CatalogError(f"Network alias {name} is listed more than once.")
-                    aliases[name] = nic
-                if aliases or references["provisioning_interface"]:
-                    changes["network_interfaces"] = aliases
+                def add_network_names(nic_name, text):
+                    if not text:
+                        return
+                    for name in (part.strip() for part in text.split(",")):
+                        if not VARIABLE_NAME_PATTERN.fullmatch(name):
+                            raise CatalogError("Enter valid network names separated by commas.")
+                        if name in aliases:
+                            raise CatalogError(f"Network name {name} is listed more than once.")
+                        aliases[name] = nic_name
+
+                for name, edits in interface_edits.items():
+                    add_network_names(name, edits.get("network_names", ""))
                 new_interfaces = []
                 new_provisioning = []
                 for index, nic in sorted(new_nics.items()):
@@ -2566,6 +2570,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     if not INTERFACE_NAME_PATTERN.fullmatch(name) or not nic.get("mac_address"):
                         raise CatalogError("Enter a valid interface name and MAC address for the new NIC.")
                     new_interfaces.append((name, {field: nic[field] for field in INTERFACE_FIELDS if nic.get(field)}))
+                    add_network_names(name, nic.get("network_names", ""))
                     if nic.get("provisioning"):
                         new_provisioning.append(name)
                 if len(new_provisioning) > 1:
@@ -2589,8 +2594,14 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     changes["provisioning_interface"] = new_provisioning[0]
                 elif creating:
                     changes["provisioning_interface"] = new_interfaces[0][0]
+                if aliases or changes["provisioning_interface"] or any("network_names" in edits for edits in interface_edits.values()):
+                    changes["network_interfaces"] = aliases
+                physical_edits = {
+                    name: {field: value for field, value in edits.items() if field in INTERFACE_FIELDS}
+                    for name, edits in interface_edits.items()
+                }
                 updated = _prepare_host_update(
-                    config, payload, target_id, changes, identity.username, interface_edits,
+                    config, payload, target_id, changes, identity.username, physical_edits,
                     tuple(new_interfaces), removed_nics, create=creating,
                     template_variables=template_variables,
                 )
@@ -2606,11 +2617,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except MissingHostTemplateValues as error:
         template_variables.update(dict.fromkeys(error.names, TEMPLATE_VALUE_PLACEHOLDER))
-        return page(form(hostname, description, tags, roles, aliases_text, references, revision,
+        return page(form(hostname, description, tags, roles, references, revision,
                          str(error), interface_edits, new_nics, removed_nics,
                          json.dumps(template_variables, indent=2)), "400 Bad Request")
     except CatalogError as error:
-        return page(form(hostname, description, tags, roles, aliases_text, references, revision,
+        return page(form(hostname, description, tags, roles, references, revision,
                          str(error), interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
