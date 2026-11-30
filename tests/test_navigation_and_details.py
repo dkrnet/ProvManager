@@ -3,6 +3,8 @@
 
 from dataclasses import replace
 from pathlib import Path
+import re
+from urllib.parse import urlencode
 
 import pytest
 
@@ -113,6 +115,58 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
     assert b'href="?action=validate&amp;host_id=other&amp;severity=error">View validation errors</a>' in conflicting
     assert conflicting.count(b">View validation errors</a>") == 1
     assert b"fixed-address 192.0.2.10" not in conflicting
+
+
+def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_path: Path, monkeypatch) -> None:
+    main = tmp_path / "dhcpd.conf"
+    include = tmp_path / "reservations.conf"
+    audit = tmp_path / "audit.log"
+    main.write_text(f'include "{include}";\n', encoding="utf-8")
+    original_main = main.read_bytes()
+    include.write_bytes(b"# original\n")
+    include.chmod(0o640)
+    audit.touch()
+    config = replace(_config(tmp_path), dhcp_config_file=str(main), dhcp_hosts_file=str(include),
+                     audit_log_file=str(audit), lock_dir=str(tmp_path), enable_dhcp_apply=True)
+    interface = {"mac_address": "02:00:00:00:00:01", "ipv4_address": "192.0.2.10"}
+    host = {"id": "host", "hostname": "example.test", "provisioning_state": "ready",
+            "provisioning_interface": "eno1", "interfaces": {"eno1": interface}}
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: ({"hosts": [host]}, []))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+
+    def request(action, method="GET", body=b"", identity=admin):
+        return dispatch({"QUERY_STRING": f"action={action}", "REMOTE_USER": identity.username,
+                         "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                         "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+                        body, config, lambda username, active: identity)
+
+    def confirmation():
+        response = request("apply")
+        assert response.status == "200 OK"
+        return urlencode({
+            field: re.search(fr'name="{field}" value="([0-9a-f]+)"'.encode(), response.body)[1].decode()
+            for field in ("revision", "csrf")
+        }).encode()
+
+    assert request("apply_submit", identity=viewer).status.startswith("403")
+    assert request("apply_submit").status.startswith("405")
+    stale = confirmation()
+    assert include.read_bytes() == b"# original\n"
+    interface["ipv4_address"] = "192.0.2.11"
+    assert request("apply_submit", "POST", stale).status.startswith("409")
+    stale = confirmation()
+    include.write_bytes(b"# changed externally\n")
+    assert request("apply_submit", "POST", stale).status.startswith("409")
+    assert not list(tmp_path.glob("dhcp-reservations-*.bak")) and not audit.read_bytes()
+    result = request("apply_submit", "POST", confirmation())
+    assert ("Location", "?action=dhcp_preview&result=applied") in result.headers
+    assert include.read_bytes() == b"host example.test {\n    hardware ethernet 02:00:00:00:00:01;\n    fixed-address 192.0.2.11;\n}\n"
+    assert include.stat().st_mode & 0o777 == 0o640
+    backup, = tmp_path.glob("dhcp-reservations-*.bak")
+    assert backup.read_bytes() == b"# changed externally\n"
+    assert main.read_bytes() == original_main
+    assert b'"capability": "apply"' in audit.read_bytes()
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:

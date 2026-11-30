@@ -170,6 +170,7 @@ class Config:
     max_template_bytes: int = 1048576
     enable_provisioning_execution: bool = False
     enable_service_reload: bool = False
+    enable_dhcp_apply: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,13 +207,14 @@ def _host_edit_token(secret: str, actor: str, record_id: str, revision: str, act
 def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update") -> None:
     event = {
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
-        "actor": identity.username, "roles": sorted(identity.roles), "capability": "hosts_write",
+        "actor": identity.username, "roles": sorted(identity.roles), "capability": ACTION_CAPABILITIES[action],
         "action": action, "target_ids": [record_id], "outcome": outcome,
         "summary": {
             "host_create_submit": "Host creation",
             "host_clone_submit": "Host cloning",
             "host_retire": "Host retirement",
             "host_restore": "Host restoration",
+            "apply_submit": "DHCP reservations apply",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -228,17 +230,22 @@ def _save_host_catalog(
     config: Config, expected_revision: str, prepare: Callable[[bytes], bytes], *, lock_timeout: float = 2.0
 ) -> str:
     """Commit prepared host YAML. The caller authenticates and validates the edit."""
-    target = config.hosts_file
+    return _replace_managed_file(
+        config.hosts_file, config.lock_dir, "hosts.yaml.lock", expected_revision, prepare, "host catalog", lock_timeout
+    )
+
+
+def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepare, label, lock_timeout=2.0):
     directory, filename = os.path.split(target)
-    if not os.path.isabs(target) or not filename or not os.path.isabs(config.lock_dir):
-        raise CatalogError("The host catalog and lock directory must use absolute paths.")
-    lock_path = os.path.join(config.lock_dir, "hosts.yaml.lock")
+    if not os.path.isabs(target) or not filename or not os.path.isabs(lock_dir):
+        raise CatalogError(f"The {label} and lock directory must use absolute paths.")
+    lock_path = os.path.join(lock_dir, lock_name)
     flags = os.O_NOFOLLOW | os.O_NONBLOCK
     if os.path.realpath(lock_path) == os.path.realpath(target):
-        raise CatalogError("The host catalog and its lock must be separate files.")
+        raise CatalogError(f"The {label} and its lock must be separate files.")
     with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | flags, 0o600), "r+b") as lock:
         if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-            raise CatalogError("The host catalog lock must be a regular file.")
+            raise CatalogError(f"The {label} lock must be a regular file.")
         deadline = time.monotonic() + lock_timeout
         while True:
             try:
@@ -247,19 +254,19 @@ def _save_host_catalog(
             except BlockingIOError:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise HostCatalogConflict("The host catalog is busy. Retry the edit.")
+                    raise HostCatalogConflict(f"The {label} is busy. Retry the operation.")
                 time.sleep(min(0.05, remaining))
 
         with os.fdopen(os.open(target, os.O_RDONLY | flags), "rb") as current:
             original = os.fstat(current.fileno())
             if not stat.S_ISREG(original.st_mode):
-                raise CatalogError("The host catalog must be a regular file.")
+                raise CatalogError(f"The {label} must be a regular file.")
             payload = current.read()
         if _host_catalog_revision(payload) != expected_revision:
-            raise HostCatalogConflict("The host catalog changed. Reload before saving.")
+            raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
 
         updated = prepare(payload)
-        descriptor, temporary = tempfile.mkstemp(prefix=".provmanager-hosts-", dir=directory)
+        descriptor, temporary = tempfile.mkstemp(prefix=".provmanager-", dir=directory)
         try:
             with os.fdopen(descriptor, "wb") as output:
                 metadata = os.fstat(output.fileno())
@@ -273,7 +280,7 @@ def _save_host_catalog(
             if (latest.st_dev, latest.st_ino, latest.st_ctime_ns) != (
                 original.st_dev, original.st_ino, original.st_ctime_ns
             ):
-                raise HostCatalogConflict("The host catalog changed. Reload before saving.")
+                raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
             os.replace(temporary, target)
             temporary = None
             directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -1402,7 +1409,7 @@ _CONFIG_KEYS = {field.name.upper(): field.name for field in fields(Config)}
 _PATH_FIELDS = frozenset(
     name for name in _CONFIG_KEYS.values() if name.endswith(("_file", "_dir", "_root"))
 )
-_BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload"})
+_BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload", "enable_dhcp_apply"})
 _PATH_LIST_FIELDS = frozenset({"installer_roots"})
 _INT_FIELDS = frozenset(
     {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes"}
@@ -1559,15 +1566,7 @@ def _inventory_preview(hosts: List[Dict[str, Any]], findings: List[Finding], sel
     )
 
 
-def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Finding]) -> str:
-    target_path = config.dhcp_hosts_file
-    if (
-        not os.path.isabs(target_path) or not target_path.isprintable()
-        or os.path.normpath(target_path) == os.path.normpath(config.dhcp_config_file)
-    ):
-        return "<p>DHCP_HOSTS_FILE must be a separate, absolute reservations file path.</p>"
-    if any(not finding.catalog and finding.severity == "error" for finding in findings):
-        return '<p>DHCP preview is unavailable because a catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>'
+def _dhcp_reservations(hosts, findings):
     invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
     reservations = []
     included = []
@@ -1617,6 +1616,19 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
             included.append(f"<li>{_record_link('hosts', host)} — {nic_name}, {mac}, {address}</li>")
             continue
         exclude(host, reason)
+    return reservations, included, exclusions
+
+
+def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Finding]) -> str:
+    target_path = config.dhcp_hosts_file
+    if (
+        not os.path.isabs(target_path) or not target_path.isprintable()
+        or os.path.normpath(target_path) == os.path.normpath(config.dhcp_config_file)
+    ):
+        return "<p>DHCP_HOSTS_FILE must be a separate, absolute reservations file path.</p>"
+    if any(not finding.catalog and finding.severity == "error" for finding in findings):
+        return '<p>DHCP preview is unavailable because a catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>'
+    reservations, included, exclusions = _dhcp_reservations(hosts, findings)
     target = html.escape(target_path)
     main_file = html.escape(config.dhcp_config_file)
     include_path = target_path.replace("\\", "\\\\").replace('"', '\\"')
@@ -1670,7 +1682,10 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
         ("execute", "Execute", "Job tracking is unavailable."),
     ):
         if capability in identity.capabilities:
-            stages.append(f"<li><strong>{label}</strong> <small>{status}</small></li>")
+            if capability == "apply" and config.enable_dhcp_apply:
+                stages.append('<li><a href="?action=apply">Apply DHCP reservations</a></li>')
+            else:
+                stages.append(f"<li><strong>{label}</strong> <small>{status}</small></li>")
     return f'<h2>Host readiness</h2>{readiness}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
 
 
@@ -2275,6 +2290,111 @@ def _open_host_audit(config: Config):
     return audit
 
 
+def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:
+    title = "Apply DHCP reservations"
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    method = "GET" if action == "apply" else "POST"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Applying DHCP reservations requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    target = config.dhcp_hosts_file
+    protected = (
+        config.dhcp_config_file, config.hosts_file, config.installers_file, config.roles_file,
+        config.templates_file, config.audit_log_file, config.site_config_file,
+    )
+    if (
+        not os.path.isabs(target) or not target.isprintable() or not os.path.isabs(config.lock_dir)
+        or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if path)
+    ):
+        return page("<p>DHCP_HOSTS_FILE must be a separate, absolute reservations file path.</p>", "400 Bad Request")
+
+    def candidate():
+        catalogs, findings = _validated_catalog_snapshot(config)
+        if any(not finding.catalog and finding.severity == "error" for finding in findings):
+            raise CatalogError("A catalog could not be loaded. See Validation.")
+        hosts = catalogs["hosts"]
+        reservations, included, _ = _dhcp_reservations(hosts, findings)
+        eligible = sum(
+            host.get("enabled", True) is not False and host.get("provisioning_state") in ("ready", "staged")
+            for host in hosts
+        )
+        if len(included) != eligible:
+            raise CatalogError("An enabled ready or staged host cannot be included. Review Validation and the DHCP preview.")
+        return ("\n\n".join(reservations) + ("\n" if reservations else "")).encode("utf-8")
+
+    def token_for(target_revision, content):
+        revision = f"{target_revision}:{_host_catalog_revision(content)}"
+        return _host_edit_token(secret, identity.username, target, revision, "apply_submit")
+
+    try:
+        if action == "apply":
+            with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as current:
+                metadata = os.fstat(current.fileno())
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    raise CatalogError("The DHCP include must be an existing regular file with one link.")
+                revision = _host_catalog_revision(current.read())
+            content = candidate()
+            proposed = html.escape(content.decode("utf-8")) if content else "(No reservations. The managed include will be emptied.)"
+            return page(
+                f'<p>Replace <code>{html.escape(target)}</code> with these reservations?</p>'
+                '<p>ProvManager will back up the current include in the lock directory. Reload DHCP manually after applying.</p>'
+                f'<pre>{proposed}</pre><form method="post" action="?action=apply_submit">'
+                f'<input type="hidden" name="revision" value="{revision}">'
+                f'<input type="hidden" name="csrf" value="{token_for(revision, content)}">'
+                '<button type="submit">Apply DHCP reservations</button> <a href="?action=dhcp_preview">Cancel</a></form>'
+            )
+        if len(body) > HOST_FORM_LIMIT:
+            return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded confirmation form.</p>", "415 Unsupported Media Type")
+        try:
+            fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=2)
+            if set(fields) != {"csrf", "revision"} or any(
+                len(values) != 1 or not re.fullmatch(r"[0-9a-f]{64}", values[0]) for values in fields.values()
+            ):
+                raise ValueError
+            token, revision = fields["csrf"][0], fields["revision"][0]
+        except (ValueError, UnicodeError):
+            return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
+        event_id = str(uuid.uuid4())
+        with _open_host_audit(config) as audit:
+            def prepare(previous):
+                if os.stat(target, follow_symlinks=False).st_nlink != 1:
+                    raise CatalogError("The DHCP include must have only one link.")
+                content = candidate()
+                if not hmac.compare_digest(token, token_for(revision, content)):
+                    raise HostCatalogConflict("The confirmation is stale or invalid. Review the reservations again.")
+                with tempfile.NamedTemporaryFile(
+                    prefix="dhcp-reservations-", suffix=".bak", dir=config.lock_dir, delete=False
+                ) as backup:
+                    backup.write(previous)
+                    backup.flush()
+                    os.fsync(backup.fileno())
+                directory = os.open(config.lock_dir, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                _host_edit_audit(audit, identity, event_id, target, "prepared", action)
+                return content
+
+            _replace_managed_file(target, config.lock_dir, "dhcp-reservations.lock", revision, prepare, "DHCP include")
+            _host_edit_audit(audit, identity, event_id, target, "saved", action)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))} <a href="?action=apply">Review DHCP reservations</a>.</p>', "409 Conflict")
+    except CatalogError as error:
+        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
+    except OSError:
+        return page("<p>The DHCP update could not be confirmed. Check the include and audit log before reloading DHCP.</p>", "500 Internal Server Error")
+    return Response("303 See Other", (("Location", "?action=dhcp_preview&result=applied"), ("Cache-Control", "no-store")), b"")
+
+
 def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
     retiring = action == "host_retire"
     title = "Retire host" if retiring else "Restore host"
@@ -2815,6 +2935,8 @@ def dispatch(
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in ("host_retire", "host_restore"):
         return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
+    if action in ("apply", "apply_submit") and active.enable_dhcp_apply:
+        return _dhcp_apply(action, environ, body, active, identity)
     if action == "operations":
         if "hosts_read" not in identity.capabilities:
             return _html_response("Operations", "<p>Host read access is required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
@@ -2940,6 +3062,10 @@ def dispatch(
             return _html_response(title, "<p>Host read access is required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
         catalogs, findings = _validated_catalog_snapshot(active)
         content = _dhcp_preview(active, catalogs["hosts"], findings)
+        if active.enable_dhcp_apply and "apply" in identity.capabilities:
+            if _query_value(params, "result") == "applied":
+                content = '<p role="status">DHCP reservations saved. Reload DHCP manually when ready.</p>' + content
+            content += '<p><a href="?action=apply">Review and apply DHCP reservations</a></p>'
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "preview":
         title = "Ansible inventory preview"

@@ -56,6 +56,7 @@ The following names define the application's configuration and defaults. Constan
 | `TFTP_ROOT` | `/var/lib/tftpboot/efi/` | EFI/TFTP boot root |
 | `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Main DHCP configuration, with an administrator-managed include |
 | `DHCP_HOSTS_FILE` | `/etc/dhcp/provmanager-hosts.conf` | Separate target for generated host reservations |
+| `ENABLE_DHCP_APPLY` | `False` | Allow direct, confirmed installation of the managed DHCP reservations include |
 | `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Kickstart source/generated files |
 | `ANSIBLE_ROOT` | `/data/provisioning/ansible/` | Approved Ansible content root |
 | `INVENTORY_OUTPUT_FILE` | `/data/provisioning/ansible/inventory/hosts.yml` | Generated inventory |
@@ -435,6 +436,9 @@ All pages described below shall share the presentation, authorization, error, ca
 
 ## Apply Generated Configuration — `action=apply` / `action=apply_submit`
 
+The direct DHCP apply contract extends the read-only initial milestone. It uses `ENABLE_DHCP_APPLY` and the CGI account's filesystem permissions to replace the existing, dedicated `DHCP_HOSTS_FILE`. Preview the exact replacement and confirm by POST. Recompute and validate the reservations on submit, reject changes to the proposed output or current include since confirmation, and save a backup under `LOCK_DIR` before replacing the include atomically. This flow has no staged revision. Live configuration validation and service reload are manual.
+
+The following requirements govern the complete staged apply workflow, with the same capability and confirmation requirements for direct DHCP apply.
 - Apply shall require provisioning-admin/admin permission and `ENABLE_SERVICE_RELOAD=True` if it entails service reload/restart. File installation without service reload still requires the appropriate explicit capability and confirmation.
 - The confirmation page shall show staged revision, source revision, target paths, a diff/summary, validation results, backup plan, and expected service effects.
 - Before applying, recheck current input revisions and target hashes; reject stale previews/configurations with `409 Conflict`.

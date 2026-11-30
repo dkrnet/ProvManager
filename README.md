@@ -98,6 +98,21 @@ default paths, the line is `include "/etc/dhcp/provmanager-hosts.conf";`.
 Ensure the included file exists and is readable by DHCP before activating
 that configuration. ProvManager's preview leaves both files untouched.
 
+To enable direct DHCP updates on the test host, place the managed include in a
+dedicated directory where the Apache account can create and rename files, and
+point `DHCP_HOSTS_FILE` to it. Update the include line to match. Precreate the
+include with ownership, mode, and security labeling that allow Apache to replace
+it and ISC DHCP to read it. Configure the directory so newly created files inherit
+the necessary labeling. Keep the main DHCP configuration in its administrator-owned
+directory.
+
+Set `ENABLE_DHCP_APPLY=true` in the site configuration. Configure the CSRF secret,
+writable `LOCK_DIR`, and audit log as for host editing. As a Provisioning Admin
+or Application Admin, open **DHCP preview**, choose **Review and apply DHCP
+reservations**, then confirm. The previous include is saved as a
+`dhcp-reservations-*.bak` file under `LOCK_DIR`. Validate the complete DHCP
+configuration and reload the service manually.
+
 Paths and supported settings are governed by the application requirements and optional `KEY=value` site configuration. Writable directories and privileged integration paths must be provisioned by an administrator; browser requests must not silently create arbitrary privileged directories.
 
 ## Safety and reliability

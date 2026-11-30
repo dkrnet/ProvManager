@@ -37,8 +37,9 @@ SEARCH_HISTORY_LIMIT=10
 MAX_DESCRIPTION_CHARS=65536
 MAX_TEMPLATE_BYTES=1048576
 
-# These gates remain non-operational in the read-only initial milestone even if
-# changed here. Apply, execution, service commands, and system writes are not
-# implemented until their privileged integration contracts are specified.
+# Enable direct replacement of the managed DHCP reservations include.
+ENABLE_DHCP_APPLY=false
+
+# Execution and automatic service reload are unavailable in this version.
 ENABLE_PROVISIONING_EXECUTION=false
 ENABLE_SERVICE_RELOAD=false
