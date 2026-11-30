@@ -225,9 +225,10 @@ sudo semodule -r provmanager_tftp_read
 
 ### Host editing
 
-Use **Add host** on the Hosts list to create a host. Enter its hostname,
-first interface name, and MAC address. New hosts start as `unconfigured`
-with the first NIC selected for provisioning.
+Use **Add host** below the Hosts list to create a host. Enter its hostname,
+first interface name, and MAC address. Use **Add another interface** to
+enter more NICs before saving. New hosts start as `unconfigured` and
+use the first NIC for provisioning unless you select another.
 
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
 the NIC used by host views and provisioning previews. Edit network aliases

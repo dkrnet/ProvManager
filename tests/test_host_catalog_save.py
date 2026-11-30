@@ -225,7 +225,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert saved["provisioning_interface"] == saved["network_interfaces"]["storage"] == "eno3"
     create_form = request("host_create")
     assert create_form.status == "200 OK"
-    assert b'>Add host</a>' in request("hosts").body
+    hosts_list = request("hosts").body
+    assert b'</table><div class="list-summary"><a href="?action=host_create">Add host</a><form class="pagination"' in hosts_list
+    assert b'id="add-nic-row"' in create_form.body
     new_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', create_form.body)[1].decode()
     create_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', create_form.body)[1].decode()
     create_fields = {
@@ -234,6 +236,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "",
         "network_interfaces": "provisioning=eno1", "new_nic.name": "eno1",
         "new_nic.mac_address": "02:00:00:00:00:04",
+        "new_nic.1.name": "eno2", "new_nic.1.mac_address": "02:00:00:00:00:05",
+        "new_nic.1.provisioning": "yes",
     }
     create_body = urlencode(create_fields).encode()
     assert request("host_update", "POST", create_body, record_id=new_id).status.startswith("403")
@@ -242,6 +246,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert ("Location", f"?action=host_view&id={new_id}") in result.headers
     added = _parse_catalog_document(hosts.read_bytes())["records"][-1]
     assert added["id"] == new_id and added["created_by"] == "editor"
-    assert added["provisioning_state"] == "unconfigured" and added["provisioning_interface"] == "eno1"
+    assert added["provisioning_state"] == "unconfigured" and added["provisioning_interface"] == "eno2"
+    assert list(added["interfaces"]) == ["eno1", "eno2"]
     create_events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()][-2:]
     assert [event["action"] for event in create_events] == ["host_create_submit", "host_create_submit"]
