@@ -153,7 +153,12 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'Enabled for provisioning <small>(Affects future DHCP and Ansible inventory previews)</small></label>' in form.body
     assert b"Enter an interface name and MAC address to add a NIC." not in form.body
     assert b'name="remove_nic" value="eno2"' in form.body
-    assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in request("host_view").body
+    detail = request("host_view").body
+    assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in detail
+    assert (
+        b'Interfaces</th><td><div style="overflow-wrap:anywhere">eno1=mac_address=02:00:00:00:00:01</div>'
+        b'<div style="overflow-wrap:anywhere">eno2=mac_address=02:00:00:00:00:02</div></td>'
+    ) in detail
     assert b'<option value="eno2">eno2</option>' in form.body
     assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body
     boot_options = form.body.split(b'<select id="boot_template_id"', 1)[1].split(b"</select>", 1)[0]

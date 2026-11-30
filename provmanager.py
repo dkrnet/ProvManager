@@ -1964,6 +1964,11 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
         reference = _reference_value(key, record[key], catalogs)
         if catalog_action == "hosts" and key == "provisioning_interface" and isinstance(record[key], str) and record[key]:
             rendered_value = html.escape(_host_interface_label(record, record[key]))
+        elif catalog_action == "hosts" and key == "interfaces" and isinstance(record[key], dict) and record[key]:
+            rendered_value = "".join(
+                '<div style="overflow-wrap:anywhere">{}</div>'.format(html.escape(_display_value({name: fields}, key)))
+                for name, fields in sorted(record[key].items(), key=lambda item: str(item[0]))
+            )
         elif reference is not None:
             rendered_value = reference
         else:
