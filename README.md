@@ -102,9 +102,9 @@ To enable direct DHCP updates on the test host, place the managed include in a
 dedicated directory where the Apache account can create and rename files, and
 point `DHCP_HOSTS_FILE` to it. Update the include line to match. Precreate the
 include with ownership, mode, and security labeling that allow Apache to replace
-it and ISC DHCP to read it. Configure the directory so newly created files inherit
-the necessary labeling. Keep the main DHCP configuration in its administrator-owned
-directory.
+it and ISC DHCP to read it. On SELinux systems, follow the
+[DHCP include labeling instructions](#selinux-access-to-the-managed-dhcp-include).
+Keep the main DHCP configuration in its administrator-owned directory.
 
 Set `ENABLE_DHCP_APPLY=true` in the site configuration. Configure the CSRF secret,
 writable `LOCK_DIR`, and audit log as for host editing. As a Provisioning Admin
@@ -114,6 +114,65 @@ reservations**, then confirm. The previous include is saved as a
 configuration and reload the service manually.
 
 Paths and supported settings are governed by the application requirements and optional `KEY=value` site configuration. Writable directories and privileged integration paths must be provisioned by an administrator; browser requests must not silently create arbitrary privileged directories.
+
+### SELinux access to the managed DHCP include
+
+Use a dedicated type for the managed include directory. ProvManager creates a
+temporary file in that directory and renames it over the old include. Label
+the directory and its contents so the replacement inherits the same type.
+[Red Hat file labeling documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/pdf/using_selinux/selinux-examples_getting-started-with-selinux)
+
+This example uses `/var/lib/provmanager-dhcp`, the CGI domain
+`httpd_sys_script_t`, and the ISC DHCP domain `dhcpd_t`. Confirm the domains
+on your host using `ps -eZ` or the `scontext` in an AVC denial before installing
+the policy. Save the following as `provmanager_dhcp_include.te`.
+
+```te
+module provmanager_dhcp_include 1.0;
+
+require {
+    type httpd_sys_script_t;
+    type dhcpd_t;
+    attribute file_type;
+    class dir { add_name getattr open read remove_name search write };
+    class file { create getattr open read rename setattr unlink write };
+}
+
+type provmanager_dhcp_include_t;
+typeattribute provmanager_dhcp_include_t file_type;
+
+allow httpd_sys_script_t provmanager_dhcp_include_t:dir {
+    add_name getattr open read remove_name search write
+};
+allow httpd_sys_script_t provmanager_dhcp_include_t:file {
+    create getattr open read rename setattr unlink write
+};
+allow dhcpd_t provmanager_dhcp_include_t:dir { getattr search };
+allow dhcpd_t provmanager_dhcp_include_t:file { getattr open read };
+```
+
+Build and install the policy, then label the precreated include directory.
+Use the same base name for the module and the compiler output file.
+
+```bash
+sudo dnf install checkpolicy selinux-policy-devel policycoreutils-python-utils
+checkmodule -M -m -o provmanager_dhcp_include.mod provmanager_dhcp_include.te
+semodule_package -o provmanager_dhcp_include.pp -m provmanager_dhcp_include.mod
+sudo semodule -i provmanager_dhcp_include.pp
+sudo semanage fcontext -a -t provmanager_dhcp_include_t '/var/lib/provmanager-dhcp(/.*)?'
+sudo restorecon -Rv /var/lib/provmanager-dhcp
+```
+
+Set `DHCP_HOSTS_FILE=/var/lib/provmanager-dhcp/provmanager-hosts.conf` and update
+the include line in `dhcpd.conf` to match. Keep other files, including the main
+DHCP configuration, outside this label rule. Set ordinary ownership and
+permissions separately so Apache can replace the include and DHCP can read it.
+
+After applying from the CGI, use `ls -Zd /var/lib/provmanager-dhcp
+/var/lib/provmanager-dhcp/provmanager-hosts.conf` to check both labels. Validate
+the DHCP configuration and reload it manually. If either service encounters a
+denial, inspect `sudo ausearch -m AVC,USER_AVC -ts recent -i` for its source
+domain, the target type, and the denied permission.
 
 ## Safety and reliability
 
