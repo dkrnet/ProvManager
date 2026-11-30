@@ -1912,6 +1912,73 @@ def _login(config: Config) -> Response:
 
 
 HOST_FORM_LIMIT = 1024 * 1024
+HOST_ROLE_LIMIT = 512
+
+
+def _host_role_picker(roles: List[str], available: Dict[str, str]) -> str:
+    selected = dict.fromkeys(roles)
+    order = [*selected, *(role for role in available if role not in selected)]
+    rows = []
+    for role in order:
+        checked = " checked" if role in selected else ""
+        name = available.get(role, "Unavailable")
+        rows.append(
+            '<li><label><input type="checkbox" name="role_ids" value="{}"{}> '
+            '{} (<code>{}</code>)</label> '
+            '<button type="button" data-move="up" aria-label="Move {} up" hidden>Move up</button> '
+            '<button type="button" data-move="down" aria-label="Move {} down" hidden>Move down</button></li>'.format(
+                html.escape(role, quote=True), checked, html.escape(name), html.escape(role),
+                html.escape(role, quote=True), html.escape(role, quote=True),
+            )
+        )
+    if not rows:
+        return "<fieldset><legend>Ansible roles</legend><p>No roles available.</p></fieldset>"
+    return (
+        '<fieldset><legend>Ansible roles</legend><p>Checked roles are saved in the order shown.</p>'
+        '<ul id="host-role-picker">' + "".join(rows) + '</ul></fieldset>'
+        """<script>
+        (() => {
+          const list = document.getElementById("host-role-picker");
+          const checkbox = row => row.querySelector("input");
+          const checkedRows = () => Array.from(list.children).filter(row => checkbox(row).checked);
+          const refresh = () => {
+            const checked = checkedRows();
+            for (const row of list.children) {
+              const index = checked.indexOf(row);
+              const up = row.querySelector('[data-move="up"]');
+              const down = row.querySelector('[data-move="down"]');
+              up.hidden = down.hidden = index < 0;
+              up.setAttribute("aria-disabled", String(index <= 0));
+              down.setAttribute("aria-disabled", String(index < 0 || index === checked.length - 1));
+            }
+          };
+          list.addEventListener("change", event => {
+            if (!event.target.matches('input[name="role_ids"]')) return;
+            const row = event.target.closest("li");
+            if (event.target.checked) {
+              const other = checkedRows().filter(item => item !== row);
+              if (other.length) other[other.length - 1].after(row);
+            } else {
+              list.append(row);
+            }
+            event.target.focus();
+            refresh();
+          });
+          list.addEventListener("click", event => {
+            const button = event.target.closest("button[data-move]");
+            if (!button || button.getAttribute("aria-disabled") === "true") return;
+            const row = button.closest("li");
+            const checked = checkedRows();
+            const index = checked.indexOf(row);
+            if (button.dataset.move === "up") checked[index - 1].before(row);
+            else checked[index + 1].after(row);
+            refresh();
+            button.focus();
+          });
+          refresh();
+        })();
+        </script>"""
+    )
 
 
 def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
@@ -1939,12 +2006,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         catalogs, findings = _validated_catalog_snapshot(config)
         blocked = {(finding.catalog, finding.record_id) for finding in findings if finding.severity == "error"}
-        role_options = [
-            "<li><code>{}</code> — {}</li>".format(html.escape(role["id"]), html.escape(str(role.get("name") or role["id"])))
+        role_options = {
+            role["id"]: str(role.get("name") or role["id"])
             for role in sorted(catalogs["roles"], key=lambda item: item["id"])
             if role.get("enabled", True) is not False and ("roles", role["id"]) not in blocked
-        ]
-        role_help = "<details><summary>Available Ansible roles</summary><ul>{}</ul></details>".format("".join(role_options)) if role_options else ""
+        }
         selectors = []
         for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
             selected = references.get(field) or ""
@@ -1971,12 +2037,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
             '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
             '<label for="tags">Tags (one per line)</label><textarea id="tags" name="tags">{}</textarea>'
-            '<label for="role-ids">Ansible role IDs (one per line, in order)</label><textarea id="role-ids" name="role_ids">{}</textarea>{}'
             '{}'
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
-            *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags, roles)),
-            role_help, "".join(selectors), html.escape(detail_url, quote=True),
+            *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags)),
+            _host_role_picker(roles, role_options) + "".join(selectors), html.escape(detail_url, quote=True),
         )
 
     if action == "host_edit":
@@ -1992,23 +2057,24 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         tags = host.get("tags", [])
         tag_text = "\n".join(str(tag) for tag in tags) if isinstance(tags, list) else str(tags or "")
         roles = host.get("role_ids", [])
-        role_text = "\n".join(str(role) for role in roles) if isinstance(roles, list) else str(roles or "")
+        selected_roles = [str(role) for role in roles] if isinstance(roles, list) else ([str(roles)] if roles else [])
         return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), tag_text,
-                         role_text, host, _host_catalog_revision(payload)))
+                         selected_roles, host, _host_catalog_revision(payload)))
 
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The host form is too large.</p>", "413 Payload Too Large")
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        expected_fields = {"hostname", "description", "tags", "role_ids", "revision", "csrf", *HOST_EDIT_REFERENCES}
-        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields))
-        if set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
+        expected_fields = {"hostname", "description", "tags", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT)
+        roles = fields.pop("role_ids", [])
+        if len(roles) > HOST_ROLE_LIMIT or set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
             raise ValueError
     except (ValueError, UnicodeError):
         return page("<p>The host edit form is invalid.</p>", "400 Bad Request")
-    hostname, description, tags, roles, revision, token = (
-        fields[key][0] for key in ("hostname", "description", "tags", "role_ids", "revision", "csrf")
+    hostname, description, tags, revision, token = (
+        fields[key][0] for key in ("hostname", "description", "tags", "revision", "csrf")
     )
     references = {field: fields[field][0] or None for field in HOST_EDIT_REFERENCES}
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision)):
@@ -2026,8 +2092,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
 
             def prepare(payload):
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
-                role_ids = [line.strip() for line in roles.splitlines() if line.strip()]
-                changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": role_ids, **references}
+                changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
                 updated = _prepare_host_update(config, payload, record_id, changes, identity.username)
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared")
                 return updated

@@ -226,7 +226,8 @@ sudo semodule -r provmanager_tftp_read
 ### Host editing
 
 The host editor changes hostname, description, tags, installer, templates,
-and ordered Ansible roles. Enter tags and role IDs one per line. If migrating an older host record, remove
+and ordered Ansible roles. Enter tags one per line. Check roles to assign them
+and use **Move up** and **Move down** to set their order. If migrating an older host record, remove
 `template_id` from its YAML before assigning typed templates in the editor. Generate a
 stable secret on the server with `openssl rand -hex 32`. In the
 administrator-only Apache configuration, add this directive inside the

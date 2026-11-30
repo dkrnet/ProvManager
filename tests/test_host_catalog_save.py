@@ -132,8 +132,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image",
-              "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": "updates\nbase"}
-    body = urlencode(fields).encode()
+              "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"]}
+    body = urlencode(fields, doseq=True).encode()
     assert request("host_update").status.startswith("405")
     assert request("host_update", "POST", body, replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
     assert request("host_update", "POST", urlencode({**fields, "csrf": "bad"}).encode()).status.startswith("403")
@@ -143,8 +143,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()
     assert request("host_update", "POST", unavailable).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "role_ids": "disabled-role"}).encode()).status.startswith("400")
-    assert request("host_update", "POST", urlencode({**fields, "role_ids": "base\nbase"}).encode()).status.startswith("400")
-    assert request("host_update", "POST", urlencode({**fields, "boot_template_id": "ks"}).encode()).status.startswith("400")
+    assert request("host_update", "POST", urlencode({**fields, "role_ids": ["base", "base"]}, doseq=True).encode()).status.startswith("400")
+    assert request("host_update", "POST", urlencode({**fields, "boot_template_id": "ks"}, doseq=True).encode()).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "template_id": "ks"}).encode()).status.startswith("400")
     invalid = urlencode({**fields, "hostname": "invalid host"}).encode()
     assert request("host_update", "POST", invalid).status.startswith("400")
@@ -158,9 +158,16 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     saved_host = _parse_catalog_document(hosts.read_bytes())["records"][0]
     assert saved_host["role_ids"] == ["updates", "base"]
     assert (saved_host["kickstart_template_id"], saved_host["boot_template_id"]) == ("ks", "boot")
-    assert b'<option value="image" selected>Image</option>' in request("host_edit").body
-    assert b"lab\nstorage</textarea>" in request("host_edit").body
+    saved_form = request("host_edit").body
+    assert b'<option value="image" selected>Image</option>' in saved_form
+    assert b"lab\nstorage</textarea>" in saved_form
+    assert saved_form.index(b'name="role_ids" value="updates" checked') < saved_form.index(b'name="role_ids" value="base" checked')
+    assert b'data-move="up"' in saved_form and b'data-move="down"' in saved_form
     events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
     assert [event["outcome"] for event in events] == ["prepared", "saved"]
     assert events[0]["event_id"] == events[1]["event_id"]
     assert request("host_update", "POST", body).status.startswith("409")
+    cleared = {**fields, "revision": _host_catalog_revision(hosts.read_bytes()),
+               "csrf": re.search(rb'name="csrf" value="([0-9a-f]+)"', saved_form)[1].decode(), "role_ids": []}
+    assert request("host_update", "POST", urlencode(cleared, doseq=True).encode()).status.startswith("303")
+    assert _parse_catalog_document(hosts.read_bytes())["records"][0]["role_ids"] == []
