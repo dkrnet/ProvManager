@@ -54,7 +54,8 @@ The following names define the application's configuration and defaults. Constan
 | `AUDIT_LOG_FILE` | `/var/log/provmanager/audit.log` | Persistent audit log |
 | `INSTALLER_ROOTS` | empty | Comma-separated approved roots for file-backed installer sources |
 | `TFTP_ROOT` | `/var/lib/tftpboot/efi/` | EFI/TFTP boot root |
-| `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Managed DHCP configuration target |
+| `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Main DHCP configuration, with an administrator-managed include |
+| `DHCP_HOSTS_FILE` | `/etc/dhcp/provmanager-hosts.conf` | Separate target for generated host reservations |
 | `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Kickstart source/generated files |
 | `ANSIBLE_ROOT` | `/data/provisioning/ansible/` | Approved Ansible content root |
 | `INVENTORY_OUTPUT_FILE` | `/data/provisioning/ansible/inventory/hosts.yml` | Generated inventory |
@@ -434,7 +435,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Before applying, recheck current input revisions and target hashes; reject stale previews/configurations with `409 Conflict`.
 - Back up affected files, validate the candidate with configured non-destructive validators, install atomically, and run only explicitly configured allowlisted reload commands.
 - A failed validation must prevent deployment. A failed deployment or reload shall attempt rollback and prominently report whether recovery was complete.
-- Never rewrite unrelated portions of a shared DHCP configuration; use a documented managed section or generated included file, and reject ambiguous unmanaged edits.
+- Keep generated DHCP host reservations in `DHCP_HOSTS_FILE`. An administrator adds the include at the end of `DHCP_CONFIG_FILE` once. ProvManager shall leave the main file untouched.
 - Apply must not be exposed as a GET link or executed by page refresh.
 
 ## Execute Provisioning / Ansible — `action=execute`, `action=execute_submit`

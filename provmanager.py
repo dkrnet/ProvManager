@@ -119,6 +119,7 @@ class Config:
     installer_roots: Tuple[str, ...] = ()
     tftp_root: str = "/var/lib/tftpboot/efi/"
     dhcp_config_file: str = "/etc/dhcp/dhcpd.conf"
+    dhcp_hosts_file: str = "/etc/dhcp/provmanager-hosts.conf"
     kickstart_root: str = "/data/provisioning/kickstart/"
     ansible_root: str = "/data/provisioning/ansible/"
     inventory_output_file: str = "/data/provisioning/ansible/inventory/hosts.yml"
@@ -1289,6 +1290,12 @@ def _inventory_preview(hosts: List[Dict[str, Any]], findings: List[Finding], sel
 
 
 def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Finding]) -> str:
+    target_path = config.dhcp_hosts_file
+    if (
+        not os.path.isabs(target_path) or not target_path.isprintable()
+        or os.path.normpath(target_path) == os.path.normpath(config.dhcp_config_file)
+    ):
+        return "<p>DHCP_HOSTS_FILE must be a separate, absolute reservations file path.</p>"
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
         return '<p>DHCP preview is unavailable because a catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>'
     invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
@@ -1311,11 +1318,16 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
             reservations.append(f"host {hostname.rstrip('.').lower()} {{\n    hardware ethernet {mac};\n    fixed-address {address};\n}}")
             continue
         exclusions.append(f"<li>{_record_link('hosts', host)} — {reason}</li>")
-    target = html.escape(config.dhcp_config_file)
+    target = html.escape(target_path)
+    main_file = html.escape(config.dhcp_config_file)
+    include_path = target_path.replace("\\", "\\\\").replace('"', '\\"')
+    include = html.escape(f'include "{include_path}";')
     output = html.escape("\n\n".join(reservations))
     excluded = "<ul>{}</ul>".format("".join(exclusions)) if exclusions else "<p>No hosts excluded.</p>"
     return (
-        f"<p>Read-only ISC DHCP IPv4 reservation preview. Configured target <code>{target}</code>.</p>"
+        f"<p>Read-only ISC DHCP IPv4 reservation preview. Reservations file <code>{target}</code>.</p>"
+        f"<p>One-time setup by an administrator. Add this line at the end of <code>{main_file}</code>.</p>"
+        f"<pre>{include}</pre>"
         f"<p>{len(reservations)} included, {len(exclusions)} excluded.</p>"
         f"<h2>Reservations</h2><pre>{output}</pre><h2>Excluded hosts</h2>{excluded}"
     )

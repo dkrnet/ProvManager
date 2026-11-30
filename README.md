@@ -89,7 +89,14 @@ Python 3.13 is not part of the initial supported runtime range because the stand
 | Per-user preferences | `/data/provisioning/user-config/` |
 | Audit log | `/var/log/provmanager/audit.log` |
 | EFI/TFTP root | `/var/lib/tftpboot/efi/` |
-| Managed DHCP configuration target | `/etc/dhcp/dhcpd.conf` |
+| Main DHCP configuration | `/etc/dhcp/dhcpd.conf` |
+| DHCP reservations file | `/etc/dhcp/provmanager-hosts.conf` |
+
+DHCP preview shows the reservations and the one-time include line for the
+administrator to add at the end of the main ISC DHCP configuration. With the
+default paths, the line is `include "/etc/dhcp/provmanager-hosts.conf";`.
+Ensure the included file exists and is readable by DHCP before activating
+that configuration. ProvManager's preview leaves both files untouched.
 
 Paths and supported settings are governed by the application requirements and optional `KEY=value` site configuration. Writable directories and privileged integration paths must be provisioned by an administrator; browser requests must not silently create arbitrary privileged directories.
 

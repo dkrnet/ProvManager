@@ -10,6 +10,7 @@ AUDIT_LOG_FILE=/var/log/provmanager/audit.log
 INSTALLER_ROOTS=
 TFTP_ROOT=/var/lib/tftpboot/efi/
 DHCP_CONFIG_FILE=/etc/dhcp/dhcpd.conf
+DHCP_HOSTS_FILE=/etc/dhcp/provmanager-hosts.conf
 KICKSTART_ROOT=/data/provisioning/kickstart/
 ANSIBLE_ROOT=/data/provisioning/ansible/
 INVENTORY_OUTPUT_FILE=/data/provisioning/ansible/inventory/hosts.yml

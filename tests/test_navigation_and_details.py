@@ -40,7 +40,8 @@ def test_viewer_navigation_excludes_privileged_destinations(tmp_path: Path) -> N
 def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path: Path, monkeypatch) -> None:
     target = tmp_path / "dhcpd.conf"
     target.write_text("# deployed\n", encoding="utf-8")
-    config = replace(_config(tmp_path), dhcp_config_file=str(target))
+    reservations = tmp_path / "reservations.conf"
+    config = replace(_config(tmp_path), dhcp_config_file=str(target), dhcp_hosts_file=str(reservations))
     host = {
         "id": "host", "hostname": "host.example", "provisioning_state": "ready",
         "provisioning_interface": "eno2", "interfaces": {
@@ -58,6 +59,10 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
     assert b"1 included, 1 excluded" in response.body
     assert b"The provisioning interface needs an IPv4 address and a MAC address" in response.body
     assert target.read_text(encoding="utf-8") == "# deployed\n"
+    assert not reservations.exists()
+    assert f'include &quot;{reservations}&quot;;'.encode() in response.body
+    same_target = replace(config, dhcp_hosts_file=str(target))
+    assert b"must be a separate, absolute reservations file" in _dispatch("action=dhcp_preview", viewer, same_target).body
     assert b">DHCP preview</a>" in _dispatch("action=hosts", viewer, config).body
     assert _dispatch("action=dhcp_preview", replace(viewer, capabilities=frozenset({"preview"})), config).status.startswith("403")
 
