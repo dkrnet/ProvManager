@@ -163,7 +163,7 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     assert ("Location", "?action=apply&result=applied") in result.headers
     saved_page = request("apply&result=applied")
     assert b"The managed DHCP include was successfully saved" in saved_page.body
-    assert b'href="?action=dhcp_preview">DHCP preview' in saved_page.body
+    assert b'<p><a href="?action=apply">DHCP Review</a></p>' in saved_page.body
     assert include.read_bytes() == b"host example.test {\n    hardware ethernet 02:00:00:00:00:01;\n    fixed-address 192.0.2.11;\n}\n"
     assert include.stat().st_mode & 0o777 == 0o640
     backup, = tmp_path.glob("dhcp-reservations-*.bak")
