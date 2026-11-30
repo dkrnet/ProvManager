@@ -1701,16 +1701,20 @@ def _parse_host_variables(text: str) -> dict:
     return variables
 
 
+def _template_variable_from_form_fields(name: str) -> bool:
+    return name in {
+        "hostname", "short_hostname", "ipv4_address", "mac_address", "mac_addresses", "role_ids",
+        "provisioning_interface", *INSTALLER_TEMPLATE_PATHS,
+        *(f"provisioning_{field}" for field in INTERFACE_TEMPLATE_FIELDS),
+    } or name.split(".", 1)[0] in {"interfaces", "networks"}
+
+
 def _missing_editable_template_variables(host: dict, catalogs: dict) -> List[str]:
     values = host.get("variables", {})
     if not isinstance(values, dict):
         return []
     selected = [host.get(field) for field in HOST_TEMPLATE_TYPES]
     installer = next((item for item in catalogs["installers"] if item["id"] == host.get("installer_id")), None)
-    derived = {
-        "short_hostname", "ipv4_address", "mac_address", "mac_addresses", "role_ids", "provisioning_interface",
-        *INSTALLER_TEMPLATE_PATHS, *(f"provisioning_{field}" for field in INTERFACE_TEMPLATE_FIELDS),
-    }
     missing = set()
     for template in catalogs["templates"]:
         if template["id"] not in selected:
@@ -1723,7 +1727,7 @@ def _missing_editable_template_variables(host: dict, catalogs: dict) -> List[str
         for name in required:
             if (
                 _editable_template_variable(name, values.get(name) if isinstance(name, str) else None)
-                and name not in derived and name in allowed
+                and not _template_variable_from_form_fields(name) and name in allowed
                 and _template_value(name, host, values, defaults, installer) is None
             ):
                 missing.add(name)
@@ -2193,7 +2197,10 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     required_names.update(_checked_template_chunks(source, allowed_names)[1::2])
                 except ValueError:
                     pass  # The selected template's validation findings describe source errors.
-            optional_names = allowed_names - required_names - {"interfaces", "networks"}
+            required_names = {name for name in required_names if not _template_variable_from_form_fields(name)}
+            optional_names = {
+                name for name in allowed_names - required_names if not _template_variable_from_form_fields(name)
+            }
             if required_names or optional_names:
                 label = html.escape(str(template.get("name") or template["id"]))
                 required_text = html.escape(", ".join(sorted(required_names))) or "None"
