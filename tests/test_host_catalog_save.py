@@ -80,7 +80,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     hosts = tmp_path / "hosts.yaml"
     original = (
         b"schema_version: 1\nrecords:\n"
-        b"  - id: h\n    hostname: old.example\n    provisioning_interface: eno1\n"
+        b"  - id: h\n    hostname: old.example\n    provisioning_interface: eno1\n    kickstart_template_id: ks\n"
         b"    variables: {api_token: private-value, structured: [one]}\n"
         b"    network_interfaces: {provisioning: eno1}\n    interfaces:\n"
         b"      eno1: {mac_address: '02:00:00:00:00:01'}\n"
@@ -115,7 +115,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     (tmp_path / "templates_file").write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
-        "allowed_variables: [site_name], required_variables: [site_name]}\n"
+        "allowed_variables: [site_name, mirror_count, hostname], required_variables: [site_name, mirror_count, hostname], "
+        "variable_defaults: {mirror_count: 0}}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}'}}\n",
         encoding="utf-8",
     )
@@ -132,6 +133,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     form = request("host_edit")
     assert form.status == "200 OK"
     assert b"private-value" not in form.body
+    variable_field = form.body.split(b'name="variables"', 1)[1].split(b"</textarea>", 1)[0]
+    assert b'&quot;site_name&quot;: &quot;&lt;REPLACE WITH A VALUE&gt;&quot;' in variable_field
+    assert b"mirror_count" not in variable_field and b"hostname" not in variable_field
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
@@ -163,9 +167,15 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert request("host_update", "POST", body).status.startswith("500")
     assert hosts.read_bytes() == original
     audit.touch()
+    placeholder = request("host_update", "POST", urlencode(
+        {**fields, "variables": '{"site_name": "<REPLACE WITH A VALUE>"}'}, doseq=True,
+    ).encode())
+    assert b"Replace the template variable placeholders before saving." in placeholder.body
+    assert hosts.read_bytes() == original and audit.read_bytes() == b""
     missing = request("host_update", "POST", urlencode({**fields, "variables": "{}"}, doseq=True).encode())
     assert b"Missing required template variables: site_name." in missing.body
     assert b"Required by the selected templates" in missing.body
+    assert b"&lt;REPLACE WITH A VALUE&gt;" in missing.body
     unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()
     assert request("host_update", "POST", unavailable).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "provisioning_state": "staged"}, doseq=True).encode()).status.startswith("400")

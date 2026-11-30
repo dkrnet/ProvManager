@@ -184,6 +184,12 @@ class HostCatalogConflict(Exception):
     """The catalog changed or could not be locked in time."""
 
 
+class MissingHostTemplateValues(CatalogError):
+    def __init__(self, names):
+        self.names = names
+        super().__init__("Missing required template variables: " + ", ".join(names) + ".")
+
+
 def _host_catalog_revision(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
@@ -871,6 +877,8 @@ def _prepare_host_update(
     previous_roles = {role for role in previous_roles if isinstance(role, str)} if isinstance(previous_roles, list) else set()
     record.update(changes)
     if template_variables is not None:
+        if TEMPLATE_VALUE_PLACEHOLDER in template_variables.values():
+            raise CatalogError("Replace the template variable placeholders before saving.")
         existing = record.get("variables", {})
         if not isinstance(existing, dict):
             raise CatalogError("The existing host variables are not a mapping. Correct them in the catalog first.")
@@ -916,6 +924,10 @@ def _prepare_host_update(
     record["updated_by"] = actor
     updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
     catalogs, findings = _validated_catalog_snapshot(config, updated)
+    if template_variables is not None:
+        missing = _missing_editable_template_variables(record, catalogs)
+        if missing:
+            raise MissingHostTemplateValues(missing)
     errors = [finding for finding in findings if finding.severity == "error"]
     relevant = [finding for finding in errors if not finding.catalog or (
         finding.catalog == "hosts" and finding.record_id == record_id
@@ -1659,6 +1671,9 @@ def _sensitive_key(key: str) -> bool:
     return any(fragment in normalized for fragment in ("password", "secret", "token", "credential", "private_key"))
 
 
+TEMPLATE_VALUE_PLACEHOLDER = "<REPLACE WITH A VALUE>"
+
+
 def _editable_template_variable(name: Any, value: Any) -> bool:
     return (
         isinstance(name, str) and VARIABLE_NAME_PATTERN.fullmatch(name) is not None
@@ -1684,6 +1699,35 @@ def _parse_host_variables(text: str) -> dict:
     if not isinstance(variables, dict) or any(not _editable_template_variable(name, value) for name, value in variables.items()):
         raise CatalogError("Use valid, non-sensitive variable names with text, numbers, booleans, or null.")
     return variables
+
+
+def _missing_editable_template_variables(host: dict, catalogs: dict) -> List[str]:
+    values = host.get("variables", {})
+    if not isinstance(values, dict):
+        return []
+    selected = [host.get(field) for field in HOST_TEMPLATE_TYPES]
+    installer = next((item for item in catalogs["installers"] if item["id"] == host.get("installer_id")), None)
+    derived = {
+        "short_hostname", "ipv4_address", "mac_address", "mac_addresses", "role_ids", "provisioning_interface",
+        *INSTALLER_TEMPLATE_PATHS, *(f"provisioning_{field}" for field in INTERFACE_TEMPLATE_FIELDS),
+    }
+    missing = set()
+    for template in catalogs["templates"]:
+        if template["id"] not in selected:
+            continue
+        required = template.get("required_variables", [])
+        allowed = template.get("allowed_variables", [])
+        defaults = template.get("variable_defaults", {})
+        if not isinstance(required, list) or not isinstance(allowed, list) or not isinstance(defaults, dict):
+            continue
+        for name in required:
+            if (
+                _editable_template_variable(name, values.get(name) if isinstance(name, str) else None)
+                and name not in derived and name in allowed
+                and _template_value(name, host, values, defaults, installer) is None
+            ):
+                missing.add(name)
+    return sorted(missing)
 
 
 def _display_value(value: Any, key: str = "") -> str:
@@ -2131,6 +2175,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             editable = {
                 name: value for name, value in current_variables.items() if _editable_template_variable(name, value)
             } if isinstance(current_variables, dict) else {}
+            for name in _missing_editable_template_variables(current_host, catalogs):
+                editable[name] = TEMPLATE_VALUE_PLACEHOLDER
             variables_text = json.dumps(editable, indent=2, ensure_ascii=True)
         selected_template_ids = [references.get(field) for field in HOST_TEMPLATE_TYPES]
         variable_notes = []
@@ -2372,6 +2418,10 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     except CatalogError as error:
         return page(form(hostname, description, tags, roles, aliases_text, references, revision,
                          str(error), interface_edits, new_nics, removed_nics), "400 Bad Request")
+    if TEMPLATE_VALUE_PLACEHOLDER in template_variables.values():
+        return page(form(hostname, description, tags, roles, aliases_text, references, revision,
+                         "Replace the template variable placeholders before saving.",
+                         interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     event_id = str(uuid.uuid4())
     try:
         if not os.path.isabs(config.audit_log_file):
@@ -2430,6 +2480,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 return page("<p>The host was saved, but its audit completion could not be recorded.</p>", "500 Internal Server Error")
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
+    except MissingHostTemplateValues as error:
+        template_variables.update(dict.fromkeys(error.names, TEMPLATE_VALUE_PLACEHOLDER))
+        return page(form(hostname, description, tags, roles, aliases_text, references, revision,
+                         str(error), interface_edits, new_nics, removed_nics,
+                         json.dumps(template_variables, indent=2)), "400 Bad Request")
     except CatalogError as error:
         return page(form(hostname, description, tags, roles, aliases_text, references, revision,
                          str(error), interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")

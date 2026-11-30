@@ -242,6 +242,10 @@ Supply host-scoped template values in **Template variables**, for example
 host's templates. Readiness validation checks required values before saving
 as Ready. The form preserves structured values and values whose names are
 recognized as sensitive. Manage those in `hosts.yaml`.
+The editor fills missing required values it can edit with
+`"<REPLACE WITH A VALUE>"`. Replace each marker before saving. If a newly
+selected template requires another value, the submission returns the form
+with the missing value marked.
 
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
 the NIC used by host views and provisioning previews. Edit network aliases
