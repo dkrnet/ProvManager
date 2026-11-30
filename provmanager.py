@@ -834,6 +834,8 @@ def _prepare_host_update(config: Config, payload: bytes, record_id: str, changes
     if immutable.intersection(changes):
         raise CatalogError("Host identity and audit metadata cannot be edited.")
     changed_references = [field for field in HOST_EDIT_REFERENCES if field in changes and changes[field] != record.get(field)]
+    previous_roles = record.get("role_ids", [])
+    previous_roles = {role for role in previous_roles if isinstance(role, str)} if isinstance(previous_roles, list) else set()
     record.update(changes)
     record["updated_at"] = datetime.now(timezone.utc).isoformat()
     record["updated_by"] = actor
@@ -855,6 +857,13 @@ def _prepare_host_update(config: Config, payload: bytes, record_id: str, changes
             finding.catalog == catalog and finding.record_id == reference for finding in errors
         ):
             raise CatalogError(f"Select an enabled {label.lower()} without blocking validation findings.")
+    if "role_ids" in changes:
+        added_roles = set(record["role_ids"]) - previous_roles
+        available_roles = {
+            role["id"] for role in catalogs["roles"] if role.get("enabled", True) is not False
+        } - {finding.record_id for finding in errors if finding.catalog == "roles"}
+        if added_roles - available_roles:
+            raise CatalogError("Select enabled Ansible roles without blocking validation findings.")
     other_host_errors = {
         (finding.record_id, finding.message) for finding in errors if finding.catalog == "hosts"
     }
@@ -1925,11 +1934,17 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     edit_url = "?" + urlencode({"action": "host_edit", "id": record_id})
     update_url = "?" + urlencode({"action": "host_update", "id": record_id})
 
-    def form(hostname, description, tags, references, revision, error=""):
+    def form(hostname, description, tags, roles, references, revision, error=""):
         token = _host_edit_token(secret, identity.username, record_id, revision)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         catalogs, findings = _validated_catalog_snapshot(config)
         blocked = {(finding.catalog, finding.record_id) for finding in findings if finding.severity == "error"}
+        role_options = [
+            "<li><code>{}</code> — {}</li>".format(html.escape(role["id"]), html.escape(str(role.get("name") or role["id"])))
+            for role in sorted(catalogs["roles"], key=lambda item: item["id"])
+            if role.get("enabled", True) is not False and ("roles", role["id"]) not in blocked
+        ]
+        role_help = "<details><summary>Available Ansible roles</summary><ul>{}</ul></details>".format("".join(role_options)) if role_options else ""
         selectors = []
         for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
             selected = references.get(field) or ""
@@ -1956,11 +1971,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
             '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
             '<label for="tags">Tags (one per line)</label><textarea id="tags" name="tags">{}</textarea>'
+            '<label for="role-ids">Ansible role IDs (one per line, in order)</label><textarea id="role-ids" name="role_ids">{}</textarea>{}'
             '{}'
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
-            *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags)),
-            "".join(selectors), html.escape(detail_url, quote=True),
+            *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags, roles)),
+            role_help, "".join(selectors), html.escape(detail_url, quote=True),
         )
 
     if action == "host_edit":
@@ -1975,22 +1991,24 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             return page("<p>The host was not found.</p>", "404 Not Found")
         tags = host.get("tags", [])
         tag_text = "\n".join(str(tag) for tag in tags) if isinstance(tags, list) else str(tags or "")
+        roles = host.get("role_ids", [])
+        role_text = "\n".join(str(role) for role in roles) if isinstance(roles, list) else str(roles or "")
         return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), tag_text,
-                         host, _host_catalog_revision(payload)))
+                         role_text, host, _host_catalog_revision(payload)))
 
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The host form is too large.</p>", "413 Payload Too Large")
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        expected_fields = {"hostname", "description", "tags", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        expected_fields = {"hostname", "description", "tags", "role_ids", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields))
         if set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
             raise ValueError
     except (ValueError, UnicodeError):
         return page("<p>The host edit form is invalid.</p>", "400 Bad Request")
-    hostname, description, tags, revision, token = (
-        fields[key][0] for key in ("hostname", "description", "tags", "revision", "csrf")
+    hostname, description, tags, roles, revision, token = (
+        fields[key][0] for key in ("hostname", "description", "tags", "role_ids", "revision", "csrf")
     )
     references = {field: fields[field][0] or None for field in HOST_EDIT_REFERENCES}
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision)):
@@ -2008,7 +2026,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
 
             def prepare(payload):
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
-                changes = {"hostname": hostname, "description": description, "tags": tag_list, **references}
+                role_ids = [line.strip() for line in roles.splitlines() if line.strip()]
+                changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": role_ids, **references}
                 updated = _prepare_host_update(config, payload, record_id, changes, identity.username)
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared")
                 return updated
@@ -2021,7 +2040,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except CatalogError as error:
-        return page(form(hostname, description, tags, references, revision, str(error)), "400 Bad Request")
+        return page(form(hostname, description, tags, roles, references, revision, str(error)), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")

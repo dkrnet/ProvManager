@@ -86,7 +86,14 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         path.write_text("schema_version: 1\nrecords: []\n", encoding="utf-8")
         dependencies[field] = str(path)
     audit = tmp_path / "audit.jsonl"
-    config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit), tftp_root=str(tmp_path), kickstart_root=str(tmp_path), **dependencies)
+    config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit), tftp_root=str(tmp_path), kickstart_root=str(tmp_path), ansible_root=str(tmp_path), **dependencies)
+    (tmp_path / "roles_file").write_text(
+        "schema_version: 1\nrecords:\n"
+        f"  - {{id: base, name: Base, role_path: '{tmp_path}'}}\n"
+        f"  - {{id: updates, name: Updates, role_path: '{tmp_path}'}}\n"
+        f"  - {{id: disabled-role, name: Disabled, role_path: '{tmp_path}', enabled: false}}\n",
+        encoding="utf-8",
+    )
     for filename in ("vmlinuz", "initrd.img", "boot.efi"):
         (tmp_path / filename).touch()
     (tmp_path / "installers_file").write_text(
@@ -119,12 +126,13 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
+    assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body
     boot_options = form.body.split(b'<select id="boot_template_id"', 1)[1].split(b"</select>", 1)[0]
     assert b'value="boot"' in boot_options and b'value="ks"' not in boot_options
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image",
-              "kickstart_template_id": "ks", "boot_template_id": "boot"}
+              "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": "updates\nbase"}
     body = urlencode(fields).encode()
     assert request("host_update").status.startswith("405")
     assert request("host_update", "POST", body, replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
@@ -134,6 +142,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     audit.touch()
     unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()
     assert request("host_update", "POST", unavailable).status.startswith("400")
+    assert request("host_update", "POST", urlencode({**fields, "role_ids": "disabled-role"}).encode()).status.startswith("400")
+    assert request("host_update", "POST", urlencode({**fields, "role_ids": "base\nbase"}).encode()).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "boot_template_id": "ks"}).encode()).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "template_id": "ks"}).encode()).status.startswith("400")
     invalid = urlencode({**fields, "hostname": "invalid host"}).encode()
@@ -146,6 +156,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert _parse_catalog_document(hosts.read_bytes())["records"][0]["tags"] == ["lab", "storage"]
     assert _parse_catalog_document(hosts.read_bytes())["records"][0]["installer_id"] == "image"
     saved_host = _parse_catalog_document(hosts.read_bytes())["records"][0]
+    assert saved_host["role_ids"] == ["updates", "base"]
     assert (saved_host["kickstart_template_id"], saved_host["boot_template_id"]) == ("ks", "boot")
     assert b'<option value="image" selected>Image</option>' in request("host_edit").body
     assert b"lab\nstorage</textarea>" in request("host_edit").body
