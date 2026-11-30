@@ -113,6 +113,10 @@ reservations**, then confirm. The previous include is saved as a
 `dhcp-reservations-*.bak` file under `LOCK_DIR`. Validate the complete DHCP
 configuration and reload the service manually.
 
+The review page shows the complete proposed include and summarizes additions,
+changes, and removals when the current include uses ProvManager's output format.
+If the contents already match, there is nothing to apply or back up.
+
 Paths and supported settings are governed by the application requirements and optional `KEY=value` site configuration. Writable directories and privileged integration paths must be provisioned by an administrator; browser requests must not silently create arbitrary privileged directories.
 
 ### SELinux access to the managed DHCP include

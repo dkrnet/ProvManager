@@ -167,6 +167,16 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     assert backup.read_bytes() == b"# changed externally\n"
     assert main.read_bytes() == original_main
     assert b'"capability": "apply"' in audit.read_bytes()
+    unchanged = request("apply")
+    assert b"already matches the proposed reservations" in unchanged.body
+    assert b'action="?action=apply_submit"' not in unchanged.body
+    assert list(tmp_path.glob("dhcp-reservations-*.bak")) == [backup]
+    interface["ipv4_address"] = "192.0.2.12"
+    changed = request("apply")
+    assert b"<li>Added: 0</li><li>Changed: 1 (example.test)</li><li>Removed: 0</li>" in changed.body
+    host["hostname"] = "replacement.test"
+    renamed = request("apply")
+    assert b"<li>Added: 1 (replacement.test)</li><li>Changed: 0</li><li>Removed: 1 (example.test)</li>" in renamed.body
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:

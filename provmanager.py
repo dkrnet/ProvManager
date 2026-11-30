@@ -266,6 +266,8 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
             raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
 
         updated = prepare(payload)
+        if updated == payload:
+            return expected_revision
         descriptor, temporary = tempfile.mkstemp(prefix=".provmanager-", dir=directory)
         try:
             with os.fdopen(descriptor, "wb") as output:
@@ -2290,8 +2292,38 @@ def _open_host_audit(config: Config):
     return audit
 
 
+def _dhcp_change_summary(previous: bytes, proposed: bytes) -> str:
+    reservations = []
+    for content in (previous, proposed):
+        entries = {}
+        for block in content.strip().split(b"\n\n") if content.strip() else ():
+            match = re.fullmatch(
+                rb"host ([a-z0-9.-]+) \{\n    hardware ethernet [0-9a-f:]+;\n"
+                rb"    fixed-address [0-9.]+;\n\}", block,
+            )
+            if not match or match[1] in entries:
+                return "<p>The current include could not be summarized. Review the complete replacement below.</p>"
+            entries[match[1]] = block
+        reservations.append(entries)
+    old, new = reservations
+    groups = (
+        ("Added", new.keys() - old.keys()),
+        ("Changed", {name for name in new.keys() & old.keys() if new[name] != old[name]}),
+        ("Removed", old.keys() - new.keys()),
+    )
+    rows = []
+    for label, names in groups:
+        listed = ", ".join(name.decode("ascii") for name in sorted(names)[:20])
+        if len(names) > 20:
+            listed += ", and others"
+        rows.append(f"<li>{label}: {len(names)}" + (f" ({listed})" if listed else "") + "</li>")
+    return '<h2>Reservation changes</h2><ul>' + "".join(rows) + "</ul>"
+
+
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:
     title = "Apply DHCP reservations"
+    no_changes = ('<p>The managed DHCP include already matches the proposed reservations.</p>'
+                  '<p><a href="?action=dhcp_preview">Return to DHCP preview</a>.</p>')
 
     def page(content, status="200 OK"):
         return _html_response(title, content, status, public=False, identity=identity, config=config)
@@ -2338,13 +2370,17 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
                 metadata = os.fstat(current.fileno())
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise CatalogError("The DHCP include must be an existing regular file with one link.")
-                revision = _host_catalog_revision(current.read())
+                previous = current.read()
             content = candidate()
+            if content == previous:
+                return page(no_changes)
+            revision = _host_catalog_revision(previous)
             proposed = html.escape(content.decode("utf-8")) if content else "(No reservations. The managed include will be emptied.)"
+            summary = _dhcp_change_summary(previous, content)
             return page(
                 f'<p>Replace <code>{html.escape(target)}</code> with these reservations?</p>'
                 '<p>ProvManager will back up the current include in the lock directory. Reload DHCP manually after applying.</p>'
-                f'<pre>{proposed}</pre><form method="post" action="?action=apply_submit">'
+                f'{summary}<h2>Proposed include</h2><pre>{proposed}</pre><form method="post" action="?action=apply_submit">'
                 f'<input type="hidden" name="revision" value="{revision}">'
                 f'<input type="hidden" name="csrf" value="{token_for(revision, content)}">'
                 '<button type="submit">Apply DHCP reservations</button> <a href="?action=dhcp_preview">Cancel</a></form>'
@@ -2370,6 +2406,8 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
                 content = candidate()
                 if not hmac.compare_digest(token, token_for(revision, content)):
                     raise HostCatalogConflict("The confirmation is stale or invalid. Review the reservations again.")
+                if content == previous:
+                    return previous
                 with tempfile.NamedTemporaryFile(
                     prefix="dhcp-reservations-", suffix=".bak", dir=config.lock_dir, delete=False
                 ) as backup:
@@ -2384,7 +2422,11 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
                 _host_edit_audit(audit, identity, event_id, target, "prepared", action)
                 return content
 
-            _replace_managed_file(target, config.lock_dir, "dhcp-reservations.lock", revision, prepare, "DHCP include")
+            saved_revision = _replace_managed_file(
+                target, config.lock_dir, "dhcp-reservations.lock", revision, prepare, "DHCP include"
+            )
+            if saved_revision == revision:
+                return page(no_changes)
             _host_edit_audit(audit, identity, event_id, target, "saved", action)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?action=apply">Review DHCP reservations</a>.</p>', "409 Conflict")
