@@ -2110,7 +2110,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         new_fields = []
         for field in ("name", *INTERFACE_FIELDS):
             key = f"new_nic.{field}"
-            label = "Interface name" if field == "name" else field.replace("_", " ").capitalize()
+            label = {"name": "Interface name (required)", "mac_address": "MAC address (required)"}.get(
+                field, field.replace("_", " ").capitalize()
+            )
             value = html.escape(new_nic.get(field, ""), quote=True)
             new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}">')
         checked = " checked" if new_nic.get("provisioning") else ""
@@ -2118,7 +2120,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         selectors.append(
             f'<details{open_details}><summary>Add interface</summary>{"".join(new_fields)}'
             f'<label><input type="checkbox" name="new_nic.provisioning" value="yes"{checked}> Use as provisioning interface</label>'
-            '<p>Enter an interface name and MAC address to add a NIC.</p></details>'
+            '</details>'
         )
         for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
             selected = references.get(field) or ""

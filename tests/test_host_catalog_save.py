@@ -136,6 +136,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'name="network_interfaces">provisioning=eno1</textarea>' in form.body
     assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02"' in form.body
     assert b'<summary>Add interface</summary>' in form.body
+    assert b'Interface name (required)</label>' in form.body
+    assert b'MAC address (required)</label>' in form.body
+    assert b"Enter an interface name and MAC address to add a NIC." not in form.body
     assert b'name="remove_nic" value="eno2"' in form.body
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in request("host_view").body
     assert b'<option value="eno2">eno2</option>' in form.body
