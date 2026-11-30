@@ -31,7 +31,7 @@ PROVMANAGER_VERSION = "1.0.0"
 VARIABLE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 INTERFACE_NAME_SYNTAX = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,14}"
 INTERFACE_NAME_PATTERN = re.compile(INTERFACE_NAME_SYNTAX)
-INTERFACE_FIELDS = ("mac_address", "ipv4_address", "ipv4_netmask", "ipv4_gateway")
+INTERFACE_FIELDS = ("mac_address", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
 TEMPLATE_NAME_SYNTAX = (
     r"[A-Za-z_][A-Za-z0-9_]*|interfaces\." + INTERFACE_NAME_SYNTAX
     + r"\.(?:" + "|".join(INTERFACE_FIELDS) + ")"
@@ -368,6 +368,10 @@ def _host_interface(host: dict, name: Any) -> dict:
 
 def _interface_value(interface: dict, field: str) -> Optional[str]:
     value = interface.get(field)
+    if field == "connection_name":
+        if isinstance(value, str) and value.strip() and value.isprintable():
+            return value
+        return None
     if field == "mac_address":
         return _normalize_mac(value)
     if not isinstance(value, str):

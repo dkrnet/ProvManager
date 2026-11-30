@@ -48,6 +48,11 @@ template variables for these hosts. You can omit the top-level
 `mac_addresses` and `ipv4_address` when migrating to the interface mapping.
 Each NIC requires a MAC. Static IPv4 settings require an address and netmask.
 
+Set an optional `connection_name: "Storage connection"` on a NIC to name its
+connection profile. It must be nonblank printable text. Templates can use
+`{{ interfaces.eno2.connection_name }}`, `{{ networks.storage.connection_name }}`,
+or the explicitly allowlisted `{{ provisioning_connection_name }}`.
+
 To reuse a template when NIC names vary, map logical network names to NICs in
 each host record. For example, `network_interfaces: {provisioning: eno1, storage: eno2}`
 maps storage to `eno2`. With `networks` in the template's allowlist,

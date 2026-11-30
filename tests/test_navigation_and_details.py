@@ -309,26 +309,28 @@ def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
     host_yaml = (
         "schema_version: 1\nrecords:\n"
         "  - {id: one, hostname: one.example, provisioning_interface: eno1, network_interfaces: {storage: eno1}, "
-        "interfaces: {eno1: {mac_address: '02:00:00:00:00:01', ipv4_address: 192.0.2.10, ipv4_netmask: 255.255.255.0}}}\n"
+        "interfaces: {eno1: {connection_name: 'Storage one', mac_address: '02:00:00:00:00:01', ipv4_address: 192.0.2.10, ipv4_netmask: 255.255.255.0}}}\n"
         "  - {id: two, hostname: two.example, provisioning_interface: enp5s0, network_interfaces: {storage: enp5s0}, "
-        "interfaces: {enp5s0: {mac_address: '02:00:00:00:00:02', ipv4_address: 192.0.2.11, ipv4_netmask: 255.255.255.0}}}\n"
+        "interfaces: {enp5s0: {connection_name: 'Storage two', mac_address: '02:00:00:00:00:02', ipv4_address: 192.0.2.11, ipv4_netmask: 255.255.255.0}}}\n"
     )
     hosts.write_text(host_yaml, encoding="utf-8")
     source = tmp_path / "network.txt"
-    source.write_text("{{ networks.storage.interface }} {{ networks.storage.ipv4_address }}", encoding="utf-8")
+    source.write_text("{{ networks.storage.interface }} {{ networks.storage.ipv4_address }} {{ networks.storage.connection_name }}", encoding="utf-8")
     Path(config.templates_file).write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Kickstart, template_type: kickstart, content_path: '{source}', allowed_variables: [networks]}}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}', "
-        "allowed_variables: [networks.storage.interface, networks.storage.ipv4_address]}\n",
+        "allowed_variables: [networks.storage.interface, networks.storage.ipv4_address, networks.storage.connection_name]}\n",
         encoding="utf-8",
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     for template in ("ks", "boot"):
-        for host, expected in (("one", b"eno1 192.0.2.10"), ("two", b"enp5s0 192.0.2.11")):
+        for host, expected in (("one", b"eno1 192.0.2.10 Storage one"), ("two", b"enp5s0 192.0.2.11 Storage two")):
             preview = _dispatch(f"action=template_preview&host_id={host}&template_id={template}", viewer, config)
             assert b"<pre>" + expected + b"</pre>" in preview.body
     assert b"No validation findings" in _dispatch("action=validate", viewer, config).body
+    hosts.write_text(host_yaml.replace("'Storage one'", "' '"), encoding="utf-8")
+    assert b"Interface eno1 has an invalid connection_name." in _dispatch("action=validate&host_id=one", viewer, config).body
     hosts.write_text(host_yaml.replace("storage: eno1", "storage: absent"), encoding="utf-8")
     assert b"Network storage must reference an interface defined on this host." in _dispatch(
         "action=validate&host_id=one", viewer, config,
