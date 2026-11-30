@@ -156,8 +156,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     detail = request("host_view").body
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in detail
     assert (
-        b'Interfaces</th><td><div style="overflow-wrap:anywhere">eno1=mac_address=02:00:00:00:00:01</div>'
-        b'<div style="overflow-wrap:anywhere">eno2=mac_address=02:00:00:00:00:02</div></td>'
+        b'<thead><tr><th scope="col">Interface</th><th scope="col">Mac Address</th></tr></thead><tbody>'
+        b'<tr><th scope="row">eno1</th><td>02:00:00:00:00:01</td></tr>'
+        b'<tr><th scope="row">eno2</th><td>02:00:00:00:00:02</td></tr></tbody>'
     ) in detail
     assert b'<option value="eno2">eno2</option>' in form.body
     assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body

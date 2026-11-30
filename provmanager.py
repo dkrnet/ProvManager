@@ -1958,17 +1958,36 @@ def _dependency_section(catalog_action: str, record: Dict[str, Any], catalogs: M
     return "<h2>Referenced by</h2><ul>{}</ul>".format(items)
 
 
+def _host_interfaces_table(interfaces: dict) -> Optional[str]:
+    if not interfaces or any(not isinstance(fields, dict) for fields in interfaces.values()):
+        return None
+    columns = sorted({field for fields in interfaces.values() for field in fields}, key=str)
+    headers = "".join(
+        f'<th scope="col">{html.escape(str(field).replace("_", " ").title())}</th>'
+        for field in columns
+    )
+    rows = []
+    for name, fields in sorted(interfaces.items(), key=lambda item: str(item[0])):
+        sensitive_name = _sensitive_key(str(name))
+        cells = "".join(
+            '<td>{}</td>'.format(html.escape(_display_value(fields.get(field), str(name) if sensitive_name else str(field))))
+            for field in columns
+        )
+        rows.append(f'<tr><th scope="row">{html.escape(str(name))}</th>{cells}</tr>')
+    return (
+        '<table aria-label="Interfaces" style="overflow-wrap:anywhere">'
+        f'<thead><tr><th scope="col">Interface</th>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
+    )
+
+
 def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mapping[str, List[Dict[str, Any]]]) -> str:
     rows = []
     for key in sorted(record):
         reference = _reference_value(key, record[key], catalogs)
         if catalog_action == "hosts" and key == "provisioning_interface" and isinstance(record[key], str) and record[key]:
             rendered_value = html.escape(_host_interface_label(record, record[key]))
-        elif catalog_action == "hosts" and key == "interfaces" and isinstance(record[key], dict) and record[key]:
-            rendered_value = "".join(
-                '<div style="overflow-wrap:anywhere">{}</div>'.format(html.escape(_display_value({name: fields}, key)))
-                for name, fields in sorted(record[key].items(), key=lambda item: str(item[0]))
-            )
+        elif catalog_action == "hosts" and key == "interfaces" and isinstance(record[key], dict):
+            rendered_value = _host_interfaces_table(record[key]) or html.escape(_display_value(record[key], key))
         elif reference is not None:
             rendered_value = reference
         else:
