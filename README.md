@@ -237,6 +237,12 @@ Use **Provisioning state** to move an existing host between **Unconfigured**
 and **Ready**. Saving as Ready runs the readiness checks. Other lifecycle
 states are not editable through this control.
 
+Supply host-scoped template values in **Template variables**, for example
+`{"site_name": "lab", "mirror_count": 2}`. Values are shared by the selected
+host's templates. Readiness validation checks required values before saving
+as Ready. The form preserves structured values and values whose names are
+recognized as sensitive. Manage those in `hosts.yaml`.
+
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
 the NIC used by host views and provisioning previews. Edit network aliases
 separately, one `network=NIC` mapping per line. Each NIC must be defined on the host.

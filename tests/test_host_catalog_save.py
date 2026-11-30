@@ -81,6 +81,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     original = (
         b"schema_version: 1\nrecords:\n"
         b"  - id: h\n    hostname: old.example\n    provisioning_interface: eno1\n"
+        b"    variables: {api_token: private-value, structured: [one]}\n"
         b"    network_interfaces: {provisioning: eno1}\n    interfaces:\n"
         b"      eno1: {mac_address: '02:00:00:00:00:01'}\n"
         b"      eno2: {mac_address: '02:00:00:00:00:02'}\n"
@@ -113,7 +114,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     source.write_text("# template\n", encoding="utf-8")
     (tmp_path / "templates_file").write_text(
         "schema_version: 1\nrecords:\n"
-        f"  - {{id: ks, name: Setup, template_type: kickstart, content_path: '{source}'}}\n"
+        f"  - {{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
+        "allowed_variables: [site_name], required_variables: [site_name]}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}'}}\n",
         encoding="utf-8",
     )
@@ -129,6 +131,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
 
     form = request("host_edit")
     assert form.status == "200 OK"
+    assert b"private-value" not in form.body
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
@@ -151,6 +154,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image", "enabled": "false",
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
               "provisioning_interface": "eno2", "provisioning_state": "ready", "network_interfaces": "provisioning=eno1\nstorage=eno2",
+              "variables": '{"site_name": "lab"}',
               "nic.eno2.ipv4_address": "192.0.2.20", "nic.eno2.ipv4_netmask": "255.255.255.0"}
     body = urlencode(fields, doseq=True).encode()
     assert request("host_update").status.startswith("405")
@@ -159,6 +163,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert request("host_update", "POST", body).status.startswith("500")
     assert hosts.read_bytes() == original
     audit.touch()
+    missing = request("host_update", "POST", urlencode({**fields, "variables": "{}"}, doseq=True).encode())
+    assert b"Missing required template variables: site_name." in missing.body
+    assert b"Required by the selected templates" in missing.body
     unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()
     assert request("host_update", "POST", unavailable).status.startswith("400")
     assert request("host_update", "POST", urlencode({**fields, "provisioning_state": "staged"}, doseq=True).encode()).status.startswith("400")
@@ -189,6 +196,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert saved_host["role_ids"] == ["updates", "base"]
     assert saved_host["enabled"] is False
     assert saved_host["provisioning_state"] == "ready"
+    assert saved_host["variables"] == {"site_name": "lab", "api_token": "private-value", "structured": ["one"]}
     assert saved_host["provisioning_interface"] == "eno2"
     assert b'Provisioning Interface</th><td>eno2 (storage)</td>' in request("host_view").body
     assert saved_host["network_interfaces"] == {"provisioning": "eno1", "storage": "eno2"}
@@ -239,7 +247,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     create_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', create_form.body)[1].decode()
     create_fields = {
         "revision": _host_catalog_revision(hosts.read_bytes()), "csrf": create_token,
-        "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true",
+        "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true", "variables": "{}",
         "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "", "provisioning_state": "",
         "network_interfaces": "provisioning=eno1", "new_nic.name": "eno1",
         "new_nic.mac_address": "02:00:00:00:00:04",

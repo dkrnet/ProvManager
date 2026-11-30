@@ -9,6 +9,7 @@ import hmac
 import html
 import ipaddress
 import json
+import math
 import os
 import pwd
 import re
@@ -839,7 +840,7 @@ def _prepare_host_update(
     interface_edits: Optional[Dict[str, Dict[str, str]]] = None,
     new_interfaces: Tuple[Tuple[str, Dict[str, str]], ...] = (),
     removed_interfaces: Tuple[str, ...] = (),
-    *, create: bool = False,
+    *, create: bool = False, template_variables: Optional[dict] = None,
 ) -> bytes:
     """Build and validate one update from the locked catalog contents."""
     document = _parse_catalog_document(payload)
@@ -869,6 +870,14 @@ def _prepare_host_update(
     previous_roles = record.get("role_ids", [])
     previous_roles = {role for role in previous_roles if isinstance(role, str)} if isinstance(previous_roles, list) else set()
     record.update(changes)
+    if template_variables is not None:
+        existing = record.get("variables", {})
+        if not isinstance(existing, dict):
+            raise CatalogError("The existing host variables are not a mapping. Correct them in the catalog first.")
+        protected = {name: value for name, value in existing.items() if not _editable_template_variable(name, value)}
+        if protected.keys() & template_variables.keys():
+            raise CatalogError("The form cannot replace a protected template variable.")
+        record["variables"] = {**protected, **template_variables}
     if interface_edits or new_interfaces or removed_interfaces:
         interfaces = record.get("interfaces", {})
         if not isinstance(interfaces, dict):
@@ -1650,6 +1659,33 @@ def _sensitive_key(key: str) -> bool:
     return any(fragment in normalized for fragment in ("password", "secret", "token", "credential", "private_key"))
 
 
+def _editable_template_variable(name: Any, value: Any) -> bool:
+    return (
+        isinstance(name, str) and VARIABLE_NAME_PATTERN.fullmatch(name) is not None
+        and not _sensitive_key(name) and (value is None or isinstance(value, TEMPLATE_SCALAR_TYPES))
+        and (not isinstance(value, float) or math.isfinite(value))
+        and (not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value) is None)
+    )
+
+
+def _parse_host_variables(text: str) -> dict:
+    def unique_pairs(pairs):
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise ValueError("Duplicate variable")
+            result[name] = value
+        return result
+
+    try:
+        variables = json.loads(text.strip() or "{}", object_pairs_hook=unique_pairs)
+    except (ValueError, RecursionError):
+        raise CatalogError("Enter template variables as a JSON object with unique names.") from None
+    if not isinstance(variables, dict) or any(not _editable_template_variable(name, value) for name, value in variables.items()):
+        raise CatalogError("Use valid, non-sensitive variable names with text, numbers, booleans, or null.")
+    return variables
+
+
 def _display_value(value: Any, key: str = "") -> str:
     if _sensitive_key(key):
         return "[redacted]"
@@ -2079,7 +2115,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     cancel_url = "?action=hosts" if creating else detail_url
 
     def form(hostname, description, tags, roles, aliases_text, references, revision, error="",
-             interface_edits=None, new_nics=None, removed_nics=()):
+             interface_edits=None, new_nics=None, removed_nics=(), variables_text=None):
         token = _host_edit_token(secret, identity.username, record_id, revision, submit_action)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         catalogs, findings = _validated_catalog_snapshot(config)
@@ -2090,6 +2126,24 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             if role.get("enabled", True) is not False and ("roles", role["id"]) not in blocked
         }
         current_host = next((item for item in catalogs["hosts"] if item["id"] == record_id), {})
+        if variables_text is None:
+            current_variables = current_host.get("variables", {})
+            editable = {
+                name: value for name, value in current_variables.items() if _editable_template_variable(name, value)
+            } if isinstance(current_variables, dict) else {}
+            variables_text = json.dumps(editable, indent=2, ensure_ascii=True)
+        selected_template_ids = [references.get(field) for field in HOST_TEMPLATE_TYPES]
+        variable_notes = []
+        for template in catalogs["templates"]:
+            if template["id"] not in selected_template_ids:
+                continue
+            required = template.get("required_variables", [])
+            if isinstance(required, list):
+                names = ", ".join(name for name in required if isinstance(name, str))
+                if names:
+                    label = html.escape(str(template.get("name") or template["id"]))
+                    variable_notes.append(f"<li>{label}: {html.escape(names)}</li>")
+        variable_help = "<p>Required by the selected templates</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
         interfaces = current_host.get("interfaces")
         selected_nic = references.get("provisioning_interface")
         selected_nic = selected_nic if isinstance(selected_nic, str) else ""
@@ -2232,11 +2286,14 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
             '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
             '<label for="tags">Tags <small>(one per line)</small></label><textarea id="tags" name="tags">{}</textarea>'
+            '<label for="template-variables">Template variables <small>(JSON object)</small></label>'
+            '<textarea id="template-variables" name="variables" rows="6" spellcheck="false">{}</textarea>'
+            '{}'
             '{}'
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
-            *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags)),
-            _host_role_picker(roles, role_options) + "".join(selectors), html.escape(cancel_url, quote=True),
+            *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags, variables_text)),
+            variable_help, _host_role_picker(roles, role_options) + "".join(selectors), html.escape(cancel_url, quote=True),
         )
 
     if required_method == "GET":
@@ -2265,7 +2322,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        expected_fields = {"hostname", "description", "tags", "enabled", "provisioning_state", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
+        expected_fields = {"hostname", "description", "tags", "variables", "enabled", "provisioning_state", "provisioning_interface", "network_interfaces", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
         removed_nics = tuple(fields.pop("remove_nic", []))
@@ -2307,8 +2364,14 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         references["provisioning_state"] = state
     references["provisioning_interface"] = fields["provisioning_interface"][0] or None
     aliases_text = fields["network_interfaces"][0]
+    variables_text = fields["variables"][0]
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
+    try:
+        template_variables = _parse_host_variables(variables_text)
+    except CatalogError as error:
+        return page(form(hostname, description, tags, roles, aliases_text, references, revision,
+                         str(error), interface_edits, new_nics, removed_nics), "400 Bad Request")
     event_id = str(uuid.uuid4())
     try:
         if not os.path.isabs(config.audit_log_file):
@@ -2355,6 +2418,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 updated = _prepare_host_update(
                     config, payload, record_id, changes, identity.username, interface_edits,
                     tuple(new_interfaces), removed_nics, create=creating,
+                    template_variables=template_variables,
                 )
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared", submit_action)
                 return updated
@@ -2368,7 +2432,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except CatalogError as error:
         return page(form(hostname, description, tags, roles, aliases_text, references, revision,
-                         str(error), interface_edits, new_nics, removed_nics), "400 Bad Request")
+                         str(error), interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
