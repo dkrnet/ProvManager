@@ -81,6 +81,11 @@
 # CGI location public.
 
 <Location "/cgi-bin/provmanager.cgi">
+    # To enable host editing, generate a secret with: openssl rand -hex 32
+    # Uncomment this line in the deployed config and replace the placeholder.
+    # Keep the actual secret outside Git in administrator-only configuration.
+    # SetEnv PROVMANAGER_CSRF_SECRET "paste-generated-value-here"
+
     Session On
     SessionCookieName provmanager_session path=/;httponly;secure;samesite=Strict
     SessionMaxAge 28800
