@@ -2183,13 +2183,23 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         for template in catalogs["templates"]:
             if template["id"] not in selected_template_ids:
                 continue
+            allowed = template.get("allowed_variables", [])
             required = template.get("required_variables", [])
-            if isinstance(required, list):
-                names = ", ".join(name for name in required if isinstance(name, str))
-                if names:
-                    label = html.escape(str(template.get("name") or template["id"]))
-                    variable_notes.append(f"<li>{label}: {html.escape(names)}</li>")
-        variable_help = "<p>Required by the selected templates</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
+            allowed_names = {name for name in allowed if isinstance(name, str)} if isinstance(allowed, list) else set()
+            required_names = {name for name in required if isinstance(name, str)} if isinstance(required, list) else set()
+            source = _read_template_source(template, config)
+            if source is not None:
+                try:
+                    required_names.update(_checked_template_chunks(source, allowed_names)[1::2])
+                except ValueError:
+                    pass  # The selected template's validation findings describe source errors.
+            optional_names = allowed_names - required_names - {"interfaces", "networks"}
+            if required_names or optional_names:
+                label = html.escape(str(template.get("name") or template["id"]))
+                required_text = html.escape(", ".join(sorted(required_names))) or "None"
+                optional_text = html.escape(", ".join(sorted(optional_names))) or "None"
+                variable_notes.append(f"<li>{label} <ul><li>Required: {required_text}</li><li>Optional: {optional_text}</li></ul></li>")
+        variable_help = "<p>Variables by selected template</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
         interfaces = current_host.get("interfaces")
         selected_nic = references.get("provisioning_interface")
         selected_nic = selected_nic if isinstance(selected_nic, str) else ""
