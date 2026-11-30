@@ -133,6 +133,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
     assert b'<option value="eno1" selected>eno1 (provisioning)</option>' in form.body
+    assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in request("host_view").body
     assert b'<option value="eno2">eno2</option>' in form.body
     assert b"<code>base</code>" in form.body and b"<code>disabled-role</code>" not in form.body
     boot_options = form.body.split(b'<select id="boot_template_id"', 1)[1].split(b"</select>", 1)[0]
@@ -169,6 +170,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     saved_host = _parse_catalog_document(hosts.read_bytes())["records"][0]
     assert saved_host["role_ids"] == ["updates", "base"]
     assert saved_host["provisioning_interface"] == "eno2"
+    assert b'Provisioning Interface</th><td>eno2</td>' in request("host_view").body
     assert saved_host["network_interfaces"] == {"provisioning": "eno1"}
     assert (saved_host["kickstart_template_id"], saved_host["boot_template_id"]) == ("ks", "boot")
     saved_form = request("host_edit").body

@@ -474,6 +474,14 @@ def _kickstart_publish_target(host: dict, config: Config) -> Optional[str]:
     return os.path.join(config.kickstart_root, short + ".cfg")
 
 
+def _host_interface_label(host: dict, name: str) -> str:
+    aliases = host.get("network_interfaces")
+    if not isinstance(aliases, dict):
+        return name
+    networks = sorted(alias for alias, nic in aliases.items() if isinstance(alias, str) and nic == name)
+    return f"{name} ({', '.join(networks)})" if networks else name
+
+
 def _host_interface(host: dict, name: Any) -> dict:
     interfaces = host.get("interfaces")
     if not isinstance(interfaces, dict) or not isinstance(name, str):
@@ -1799,7 +1807,9 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
     rows = []
     for key in sorted(record):
         reference = _reference_value(key, record[key], catalogs)
-        if reference is not None:
+        if catalog_action == "hosts" and key == "provisioning_interface" and isinstance(record[key], str) and record[key]:
+            rendered_value = html.escape(_host_interface_label(record, record[key]))
+        elif reference is not None:
             rendered_value = reference
         else:
             rendered_value = render_markdown(str(record[key])) if key == "description" else html.escape(_display_value(record[key], key))
@@ -2020,18 +2030,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         selectors = []
         if isinstance(interfaces, dict) and interfaces:
             nics = sorted(name for name, nic in interfaces.items() if isinstance(name, str) and isinstance(nic, dict))
-            aliases_by_nic = {}
-            aliases = current_host.get("network_interfaces")
-            if isinstance(aliases, dict):
-                for alias, nic in aliases.items():
-                    if isinstance(alias, str) and isinstance(nic, str):
-                        aliases_by_nic.setdefault(nic, []).append(alias)
             options = ['<option value="">Select an interface</option>']
             for name in nics:
                 escaped = html.escape(name, quote=True)
                 selected = " selected" if name == selected_nic else ""
-                networks = aliases_by_nic.get(name, [])
-                label = f"{name} ({', '.join(sorted(networks))})" if networks else name
+                label = _host_interface_label(current_host, name)
                 options.append(f'<option value="{escaped}"{selected}>{html.escape(label)}</option>')
             if selected_nic and selected_nic not in nics:
                 escaped = html.escape(selected_nic, quote=True)
