@@ -71,6 +71,7 @@ ACTION_CAPABILITIES = {
     "template_view": "catalogs_read",
     "operations": "operations_read",
     "preview": "preview",
+    "dhcp_preview": "preview",
     "template_preview": "preview",
     "boot_kickstart_preview": "preview",
     "validate": "preview",
@@ -1287,6 +1288,39 @@ def _inventory_preview(hosts: List[Dict[str, Any]], findings: List[Finding], sel
     )
 
 
+def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Finding]) -> str:
+    if any(not finding.catalog and finding.severity == "error" for finding in findings):
+        return '<p>DHCP preview is unavailable because a catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>'
+    invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
+    reservations = []
+    exclusions = []
+    for host in sorted(hosts, key=lambda record: (str(record.get("hostname", "")).casefold(), record["id"])):
+        hostname = host.get("hostname")
+        nic = _host_interface(host, host.get("provisioning_interface"))
+        address = _interface_value(nic, "ipv4_address")
+        mac = _interface_value(nic, "mac_address")
+        if host.get("enabled", True) is False:
+            reason = "Disabled"
+        elif host.get("provisioning_state") not in ("ready", "staged"):
+            reason = "Provisioning state must be ready or staged"
+        elif host["id"] in invalid or not _valid_hostname(hostname):
+            reason = "Has validation errors"
+        elif not address or not mac:
+            reason = "The provisioning interface needs an IPv4 address and a MAC address"
+        else:
+            reservations.append(f"host {hostname.rstrip('.').lower()} {{\n    hardware ethernet {mac};\n    fixed-address {address};\n}}")
+            continue
+        exclusions.append(f"<li>{_record_link('hosts', host)} — {reason}</li>")
+    target = html.escape(config.dhcp_config_file)
+    output = html.escape("\n\n".join(reservations))
+    excluded = "<ul>{}</ul>".format("".join(exclusions)) if exclusions else "<p>No hosts excluded.</p>"
+    return (
+        f"<p>Read-only ISC DHCP IPv4 reservation preview. Configured target <code>{target}</code>.</p>"
+        f"<p>{len(reservations)} included, {len(exclusions)} excluded.</p>"
+        f"<h2>Reservations</h2><pre>{output}</pre><h2>Excluded hosts</h2>{excluded}"
+    )
+
+
 def _navigation(identity: Identity) -> str:
     links = []
     for capability, label, action in (
@@ -1722,6 +1756,8 @@ def dispatch(
                 if finding.catalog == action:
                     finding_counts[finding.record_id] = finding_counts.get(finding.record_id, 0) + 1
         content = _catalog_table(action, records, params, active, finding_counts)
+        if action == "hosts" and can_validate:
+            content = '<p><a href="?action=dhcp_preview">DHCP preview</a></p>' + content
         if action == "roles" and {"preview", "hosts_read"}.issubset(identity.capabilities):
             content = '<p><a href="?action=preview">Inventory preview</a></p>' + content
         return _html_response(
@@ -1795,6 +1831,13 @@ def dispatch(
             identity=identity,
             config=active,
         )
+    if action == "dhcp_preview":
+        title = "DHCP preview"
+        if "hosts_read" not in identity.capabilities:
+            return _html_response(title, "<p>Host read access is required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
+        catalogs, findings = _validated_catalog_snapshot(active)
+        content = _dhcp_preview(active, catalogs["hosts"], findings)
+        return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "preview":
         title = "Ansible inventory preview"
         if "hosts_read" not in identity.capabilities:

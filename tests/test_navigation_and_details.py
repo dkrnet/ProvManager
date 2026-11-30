@@ -37,6 +37,31 @@ def test_viewer_navigation_excludes_privileged_destinations(tmp_path: Path) -> N
     assert b">Audit Log</a>" not in response.body
 
 
+def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / "dhcpd.conf"
+    target.write_text("# deployed\n", encoding="utf-8")
+    config = replace(_config(tmp_path), dhcp_config_file=str(target))
+    host = {
+        "id": "host", "hostname": "host.example", "provisioning_state": "ready",
+        "provisioning_interface": "eno2", "interfaces": {
+            "eno1": {"mac_address": "02:00:00:00:00:01", "ipv4_address": "198.51.100.10"},
+            "eno2": {"mac_address": "02:00:00:00:00:02", "ipv4_address": "192.0.2.10"},
+        },
+    }
+    legacy = {"id": "legacy", "hostname": "legacy.example", "provisioning_state": "staged"}
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda config: ({"hosts": [host, legacy]}, []))
+    viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "preview"}))
+    response = _dispatch("action=dhcp_preview", viewer, config)
+    assert response.status == "200 OK"
+    assert b"host host.example {\n    hardware ethernet 02:00:00:00:00:02;\n    fixed-address 192.0.2.10;\n}" in response.body
+    assert b"198.51.100.10" not in response.body
+    assert b"1 included, 1 excluded" in response.body
+    assert b"The provisioning interface needs an IPv4 address and a MAC address" in response.body
+    assert target.read_text(encoding="utf-8") == "# deployed\n"
+    assert b">DHCP preview</a>" in _dispatch("action=hosts", viewer, config).body
+    assert _dispatch("action=dhcp_preview", replace(viewer, capabilities=frozenset({"preview"})), config).status.startswith("403")
+
+
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
     config = _config(tmp_path)
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
