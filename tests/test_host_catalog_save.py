@@ -180,7 +180,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<option value="image" selected>Image</option>' in saved_form
     assert b"lab\nstorage</textarea>" in saved_form
     assert saved_form.index(b'name="role_ids" value="updates" checked') < saved_form.index(b'name="role_ids" value="base" checked')
-    assert b'data-move="up"' in saved_form and b'data-move="down"' in saved_form
+    role_row = saved_form.split(b'name="role_ids" value="updates" checked', 1)[1].split(b"</li>", 1)[0]
+    assert role_row.index("↑".encode()) < role_row.index("↓".encode()) < role_row.index(b"Updates (<code>")
+    assert b'aria-label="Move updates up"' in role_row and b'aria-label="Move updates down"' in role_row
     events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
     assert [event["outcome"] for event in events] == ["prepared", "saved"]
     assert events[0]["event_id"] == events[1]["event_id"]

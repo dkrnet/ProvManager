@@ -1931,16 +1931,17 @@ def _host_role_picker(roles: List[str], available: Dict[str, str]) -> str:
     selected = dict.fromkeys(roles)
     order = [*selected, *(role for role in available if role not in selected)]
     rows = []
-    for role in order:
+    for index, role in enumerate(order):
         checked = " checked" if role in selected else ""
         name = available.get(role, "Unavailable")
         rows.append(
-            '<li><label><input type="checkbox" name="role_ids" value="{}"{}> '
-            '{} (<code>{}</code>)</label> '
-            '<button type="button" data-move="up" aria-label="Move {} up" hidden>Move up</button> '
-            '<button type="button" data-move="down" aria-label="Move {} down" hidden>Move down</button></li>'.format(
-                html.escape(role, quote=True), checked, html.escape(name), html.escape(role),
+            '<li><input id="host-role-{}" type="checkbox" name="role_ids" value="{}"{}> '
+            '<button type="button" data-move="up" aria-label="Move {} up" hidden>↑</button> '
+            '<button type="button" data-move="down" aria-label="Move {} down" hidden>↓</button> '
+            '<label for="host-role-{}" style="display:inline">{} (<code>{}</code>)</label></li>'.format(
+                index, html.escape(role, quote=True), checked,
                 html.escape(role, quote=True), html.escape(role, quote=True),
+                index, html.escape(name), html.escape(role),
             )
         )
     if not rows:
