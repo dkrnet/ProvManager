@@ -289,6 +289,7 @@ Each template record shall support `id`, `name`, `description`, `template_type`,
 - Before changing active boot/DHCP/Kickstart files, create timestamped backups with bounded retention and a manifest identifying the originating user, record IDs, and configuration revisions.
 - Reject stale concurrent edits with a visible conflict message and an opportunity to reload; do not use last-writer-wins for administrative changes.
 - Lock acquisition shall use a documented timeout; timeouts shall produce a clear retryable error, not indefinite CGI hangs.
+- Host catalog saves use `LOCK_DIR/hosts.yaml.lock` with a two-second timeout and a revision derived from the exact catalog bytes. The lock directory must already exist and be writable by the application account.
 - A read-only request shall not create or mutate application data merely by viewing it.
 
 # Pages, Forms, and Actions

@@ -2,13 +2,17 @@
 """Core request and configuration support for ProvManager."""
 
 import base64
+import fcntl
 import grp
+import hashlib
 import html
 import ipaddress
 import os
 import pwd
 import re
 import stat
+import tempfile
+import time
 from collections import Counter
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
@@ -160,6 +164,77 @@ class Identity:
 
 class CatalogError(Exception):
     """A safe, browser-displayable catalog loading failure."""
+
+
+class HostCatalogConflict(Exception):
+    """The catalog changed or could not be locked in time."""
+
+
+def _host_catalog_revision(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _save_host_catalog(
+    config: Config, expected_revision: str, prepare: Callable[[bytes], bytes], *, lock_timeout: float = 2.0
+) -> str:
+    """Commit prepared host YAML. The caller authenticates and validates the edit."""
+    target = config.hosts_file
+    directory, filename = os.path.split(target)
+    if not os.path.isabs(target) or not filename or not os.path.isabs(config.lock_dir):
+        raise CatalogError("The host catalog and lock directory must use absolute paths.")
+    lock_path = os.path.join(config.lock_dir, "hosts.yaml.lock")
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    if os.path.realpath(lock_path) == os.path.realpath(target):
+        raise CatalogError("The host catalog and its lock must be separate files.")
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | flags, 0o600), "r+b") as lock:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise CatalogError("The host catalog lock must be a regular file.")
+        deadline = time.monotonic() + lock_timeout
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HostCatalogConflict("The host catalog is busy. Retry the edit.")
+                time.sleep(min(0.05, remaining))
+
+        with os.fdopen(os.open(target, os.O_RDONLY | flags), "rb") as current:
+            original = os.fstat(current.fileno())
+            if not stat.S_ISREG(original.st_mode):
+                raise CatalogError("The host catalog must be a regular file.")
+            payload = current.read()
+        if _host_catalog_revision(payload) != expected_revision:
+            raise HostCatalogConflict("The host catalog changed. Reload before saving.")
+
+        updated = prepare(payload)
+        descriptor, temporary = tempfile.mkstemp(prefix=".provmanager-hosts-", dir=directory)
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                metadata = os.fstat(output.fileno())
+                if (metadata.st_uid, metadata.st_gid) != (original.st_uid, original.st_gid):
+                    os.fchown(output.fileno(), original.st_uid, original.st_gid)
+                os.fchmod(output.fileno(), stat.S_IMODE(original.st_mode))
+                output.write(updated)
+                output.flush()
+                os.fsync(output.fileno())
+            latest = os.stat(target, follow_symlinks=False)
+            if (latest.st_dev, latest.st_ino, latest.st_ctime_ns) != (
+                original.st_dev, original.st_ino, original.st_ctime_ns
+            ):
+                raise HostCatalogConflict("The host catalog changed. Reload before saving.")
+            os.replace(temporary, target)
+            temporary = None
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            if temporary is not None:
+                os.unlink(temporary)
+        return _host_catalog_revision(updated)
 
 
 @dataclass(frozen=True)
