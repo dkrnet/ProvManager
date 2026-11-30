@@ -925,7 +925,7 @@ def _prepare_host_update(
     updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
     catalogs, findings = _validated_catalog_snapshot(config, updated)
     if template_variables is not None:
-        missing = _missing_editable_template_variables(record, catalogs)
+        missing = _missing_editable_template_variables(record, catalogs, config)
         if missing:
             raise MissingHostTemplateValues(missing)
     errors = [finding for finding in findings if finding.severity == "error"]
@@ -1709,7 +1709,19 @@ def _template_variable_from_form_fields(name: str) -> bool:
     } or name.split(".", 1)[0] in {"interfaces", "networks"}
 
 
-def _missing_editable_template_variables(host: dict, catalogs: dict) -> List[str]:
+def _required_template_names(template: dict, allowed_names: set, config: Config) -> set:
+    required = template.get("required_variables", [])
+    names = {name for name in required if isinstance(name, str)} if isinstance(required, list) else set()
+    source = _read_template_source(template, config)
+    if source is not None:
+        try:
+            names.update(_checked_template_chunks(source, allowed_names)[1::2])
+        except ValueError:
+            pass  # Catalog validation reports invalid template source.
+    return names
+
+
+def _missing_editable_template_variables(host: dict, catalogs: dict, config: Config) -> List[str]:
     values = host.get("variables", {})
     if not isinstance(values, dict):
         return []
@@ -1719,15 +1731,15 @@ def _missing_editable_template_variables(host: dict, catalogs: dict) -> List[str
     for template in catalogs["templates"]:
         if template["id"] not in selected:
             continue
-        required = template.get("required_variables", [])
         allowed = template.get("allowed_variables", [])
         defaults = template.get("variable_defaults", {})
-        if not isinstance(required, list) or not isinstance(allowed, list) or not isinstance(defaults, dict):
+        if not isinstance(allowed, list) or not isinstance(defaults, dict):
             continue
-        for name in required:
+        allowed_names = {name for name in allowed if isinstance(name, str)}
+        for name in _required_template_names(template, allowed_names, config) & allowed_names:
             if (
-                _editable_template_variable(name, values.get(name) if isinstance(name, str) else None)
-                and not _template_variable_from_form_fields(name) and name in allowed
+                _editable_template_variable(name, values.get(name))
+                and not _template_variable_from_form_fields(name)
                 and _template_value(name, host, values, defaults, installer) is None
             ):
                 missing.add(name)
@@ -2179,7 +2191,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             editable = {
                 name: value for name, value in current_variables.items() if _editable_template_variable(name, value)
             } if isinstance(current_variables, dict) else {}
-            for name in _missing_editable_template_variables(current_host, catalogs):
+            for name in _missing_editable_template_variables(current_host, catalogs, config):
                 editable[name] = TEMPLATE_VALUE_PLACEHOLDER
             variables_text = json.dumps(editable, indent=2, ensure_ascii=True)
         selected_template_ids = [references.get(field) for field in HOST_TEMPLATE_TYPES]
@@ -2188,9 +2200,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             if template["id"] not in selected_template_ids:
                 continue
             allowed = template.get("allowed_variables", [])
-            required = template.get("required_variables", [])
             allowed_names = {name for name in allowed if isinstance(name, str)} if isinstance(allowed, list) else set()
-            required_names = {name for name in required if isinstance(name, str)} if isinstance(required, list) else set()
+            required_names = _required_template_names(template, allowed_names, config)
             editable_names = {name for name in allowed_names if not _template_variable_from_form_fields(name)}
             defaults = template.get("variable_defaults", {})
             defaulted_names = {

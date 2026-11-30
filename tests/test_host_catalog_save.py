@@ -118,7 +118,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
         "allowed_variables: [site_name, mirror_count, hostname, notes, networks, interfaces.eno1.ipv4_address, "
-        "installer_kernel_path, role_ids], required_variables: [site_name, mirror_count, hostname], "
+        "installer_kernel_path, role_ids, extra], required_variables: [site_name, mirror_count, hostname], "
         "variable_defaults: {mirror_count: 0}}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{boot_source}'}}\n",
         encoding="utf-8",
@@ -139,7 +139,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     variable_field = form.body.split(b'name="variables"', 1)[1].split(b"</textarea>", 1)[0]
     assert b'&quot;site_name&quot;: &quot;&lt;REPLACE WITH A VALUE&gt;&quot;' in variable_field
     assert b"mirror_count" not in variable_field and b"hostname" not in variable_field
-    assert b"notes" not in variable_field
+    assert b'&quot;notes&quot;: &quot;&lt;REPLACE WITH A VALUE&gt;&quot;' in variable_field
+    assert b"extra" not in variable_field
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
     assert b'name="template_id"' not in form.body
@@ -177,10 +178,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b"Replace the template variable placeholders before saving." in placeholder.body
     assert hosts.read_bytes() == original and audit.read_bytes() == b""
     missing = request("host_update", "POST", urlencode({**fields, "variables": "{}"}, doseq=True).encode())
-    assert b"Missing required template variables: site_name." in missing.body
-    assert b"Value required: site_name</li>" in missing.body
+    assert b"Missing required template variables: notes, site_name." in missing.body
+    assert b"Value required: notes, site_name</li>" in missing.body
     assert b"Has a default: mirror_count</li>" in missing.body
-    assert b"Optional: notes</li>" in missing.body
+    assert b"Optional: extra</li>" in missing.body
     assert b"&lt;REPLACE WITH A VALUE&gt;" in missing.body
     unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()
     assert request("host_update", "POST", unavailable).status.startswith("400")
