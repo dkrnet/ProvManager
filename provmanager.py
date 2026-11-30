@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, fields, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -258,28 +258,33 @@ def _source_position(mark):
 
 
 def load_catalog(path: str, locations: Optional[dict] = None) -> List[Dict[str, Any]]:
-    """Read a version-1 catalog using PyYAML's non-constructing safe loader."""
+    """Read the records in a version-1 catalog."""
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            return _parse_catalog_document(stream, locations)["records"]
+    except FileNotFoundError:
+        raise CatalogError("The catalog file is not available.") from None
+    except OSError:
+        raise CatalogError("The catalog file could not be read.") from None
+
+
+def _parse_catalog_document(source, locations: Optional[dict] = None) -> dict:
     if yaml is None:
         raise CatalogError("YAML support is unavailable; install the documented PyYAML dependency.")
     try:
-        with open(path, "r", encoding="utf-8") as stream:
-            loader = yaml.SafeLoader(stream)
-            try:
-                node = loader.get_single_node()
-                document = loader.construct_document(node) if node is not None else None
-            finally:
-                loader.dispose()
-    except FileNotFoundError:
-        raise CatalogError("The catalog file is not available.")
-    except OSError:
-        raise CatalogError("The catalog file could not be read.")
-    except yaml.YAMLError as error:
+        loader = yaml.SafeLoader(source)
+        try:
+            node = loader.get_single_node()
+            document = loader.construct_document(node) if node is not None else None
+        finally:
+            loader.dispose()
+    except (yaml.YAMLError, UnicodeError) as error:
         message = "The catalog contains invalid YAML and was not loaded."
-        # Parser messages can quote catalog data. Show only the location.
         mark = getattr(error, "problem_mark", None)
         if mark is not None:
             message += f" The parser stopped at line {mark.line + 1}, column {mark.column + 1}."
         raise CatalogError(message) from None
+
     def schema_error(message, source):
         return CatalogError(f"{message} ({_source_position(source.start_mark)})" if source is not None else message)
 
@@ -309,7 +314,7 @@ def load_catalog(path: str, locations: Optional[dict] = None) -> List[Dict[str, 
         for identifier, record_node in zip(identifiers, records_node.value):
             locations[identifier] = {key: value.start_mark for key, value in _yaml_fields(record_node).items()}
             locations[identifier][None] = record_node.start_mark
-    return records
+    return document
 
 
 def _template_content_root(template_type: Any, config: Config) -> Optional[str]:
@@ -787,7 +792,41 @@ def validate_catalogs(config: Config) -> List[Finding]:
     return _validated_catalog_snapshot(config)[1]
 
 
-def _validated_catalog_snapshot(config: Config) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Finding]]:
+def _prepare_host_update(config: Config, payload: bytes, record_id: str, changes: dict, actor: str) -> bytes:
+    """Build and validate one update from the locked catalog contents."""
+    document = _parse_catalog_document(payload)
+    record = next((item for item in document["records"] if item["id"] == record_id), None)
+    if record is None:
+        raise CatalogError("The host record no longer exists.")
+    immutable = {"id", "created_at", "created_by", "updated_at", "updated_by"}
+    if immutable.intersection(changes):
+        raise CatalogError("Host identity and audit metadata cannot be edited.")
+    record.update(changes)
+    record["updated_at"] = datetime.now(timezone.utc).isoformat()
+    record["updated_by"] = actor
+    updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
+    _, findings = _validated_catalog_snapshot(config, updated)
+    errors = [finding for finding in findings if finding.severity == "error"]
+    relevant = [finding for finding in errors if not finding.catalog or (
+        finding.catalog == "hosts" and finding.record_id == record_id
+    )]
+    if relevant:
+        raise CatalogError(relevant[0].message)
+    other_host_errors = {
+        (finding.record_id, finding.message) for finding in errors if finding.catalog == "hosts"
+    }
+    if other_host_errors:
+        _, previous = _validated_catalog_snapshot(config, payload)
+        previous_errors = {
+            (finding.record_id, finding.message) for finding in previous
+            if finding.catalog == "hosts" and finding.severity == "error"
+        }
+        if other_host_errors - previous_errors:
+            raise CatalogError("This edit introduces a validation error on another host.")
+    return updated
+
+
+def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Finding]]:
     """Return the catalog records and the findings for those exact records."""
     catalogs = {}
     locations = {}
@@ -807,7 +846,10 @@ def _validated_catalog_snapshot(config: Config) -> Tuple[Dict[str, List[Dict[str
     for action, (title, path_field, _sort, _columns) in CATALOG_ACTIONS.items():
         locations[action] = {}
         try:
-            catalogs[action] = load_catalog(getattr(config, path_field), locations[action])
+            if action == "hosts" and host_payload is not None:
+                catalogs[action] = _parse_catalog_document(host_payload, locations[action])["records"]
+            else:
+                catalogs[action] = load_catalog(getattr(config, path_field), locations[action])
         except CatalogError as error:
             catalogs[action] = []
             findings.append(Finding("error", title, str(error)))
