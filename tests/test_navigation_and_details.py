@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from provmanager import Config, Finding, Identity, dispatch, load_catalog
+from provmanager import Config, Finding, Identity, ROLE_CAPABILITIES, dispatch, load_catalog
 
 
 def _config(tmp_path: Path) -> Config:
@@ -35,6 +35,39 @@ def test_viewer_navigation_excludes_privileged_destinations(tmp_path: Path) -> N
     assert b">Inventory preview</a>" not in response.body
     assert b">Settings</a>" not in response.body
     assert b">Audit Log</a>" not in response.body
+
+
+def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    hosts = [
+        {"id": "a", "provisioning_state": "ready"},
+        {"id": "b", "provisioning_state": "staged"},
+        {"id": "c", "provisioning_state": "ready", "enabled": False},
+        {"id": "d", "provisioning_state": "staged"},
+    ]
+    findings = [
+        Finding("error", "d", message, catalog="hosts", record_id="d")
+        for message in ("Invalid address", "Missing installer")
+    ]
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda config: ({"hosts": hosts}, findings))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    user = Identity("user", "User", frozenset(), ROLE_CAPABILITIES["provisioning_user"])
+    viewer = Identity("viewer", "Viewer", frozenset(), ROLE_CAPABILITIES["provisioning_viewer"])
+    response = _dispatch("action=operations", admin, config)
+    assert response.status == "200 OK"
+    for label, value in (("Total hosts", 4), ("Enabled and ready", 1), ("Enabled and staged", 1), ("Hosts with validation errors", 1)):
+        assert f'{label}</th><td>{value}</td>'.encode() in response.body
+    assert all(f"<strong>{stage}</strong>".encode() in response.body for stage in ("Generate", "Apply", "Execute"))
+    user_page = _dispatch("action=operations", user, config)
+    assert user_page.status == "200 OK" and b"DHCP reservations" in user_page.body
+    assert b"<strong>Generate</strong>" not in user_page.body
+    assert _dispatch("action=operations", viewer, config).status == "403 Forbidden"
+    post = dispatch({"QUERY_STRING": "action=operations", "REMOTE_USER": admin.username, "REQUEST_METHOD": "POST"},
+                    config=config, identity_resolver=lambda username, active: admin)
+    assert post.status == "405 Method Not Allowed"
+    findings.append(Finding("error", "Hosts", "Invalid YAML"))
+    unavailable = _dispatch("action=operations", admin, config).body
+    assert b"Host readiness is unavailable" in unavailable and b"Total hosts" not in unavailable
 
 
 def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path: Path, monkeypatch) -> None:

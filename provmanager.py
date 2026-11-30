@@ -1634,6 +1634,46 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
     )
 
 
+def _operations_dashboard(config: Config, identity: Identity) -> str:
+    catalogs, findings = _validated_catalog_snapshot(config)
+    can_preview = "preview" in identity.capabilities
+    validation_link = ' <a href="?action=validate">Open Validation</a>.' if can_preview else ""
+    if any(not finding.catalog and finding.severity == "error" for finding in findings):
+        readiness = f"<p>Host readiness is unavailable because a catalog could not be loaded.{validation_link}</p>"
+    else:
+        hosts = catalogs["hosts"]
+        invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
+        eligible_states = Counter(
+            host.get("provisioning_state") for host in hosts
+            if host["id"] not in invalid and host.get("enabled", True) is not False
+        )
+        rows = "".join(
+            f'<tr><th scope="row">{label}</th><td>{count}</td></tr>'
+            for label, count in (
+                ("Total hosts", len(hosts)),
+                ("Enabled and ready", eligible_states["ready"]),
+                ("Enabled and staged", eligible_states["staged"]),
+                ("Hosts with validation errors", len(invalid)),
+            )
+        )
+        readiness = f'<table aria-label="Host readiness"><tbody>{rows}</tbody></table>'
+    stages = []
+    if can_preview:
+        stages.extend((
+            '<li><a href="?action=validate">Validate catalogs</a></li>',
+            '<li>Preview <a href="?action=dhcp_preview">DHCP reservations</a> or '
+            '<a href="?action=preview">Ansible inventory</a></li>',
+        ))
+    for capability, label, status in (
+        ("generate", "Generate", "Staged revisions and generation history are unavailable."),
+        ("apply", "Apply", "Deployment history and stale artifact status are unavailable."),
+        ("execute", "Execute", "Job tracking is unavailable."),
+    ):
+        if capability in identity.capabilities:
+            stages.append(f"<li><strong>{label}</strong> <small>{status}</small></li>")
+    return f'<h2>Host readiness</h2>{readiness}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
+
+
 def _navigation(identity: Identity) -> str:
     links = []
     for capability, label, action in (
@@ -2775,6 +2815,13 @@ def dispatch(
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in ("host_retire", "host_restore"):
         return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
+    if action == "operations":
+        if "hosts_read" not in identity.capabilities:
+            return _html_response("Operations", "<p>Host read access is required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
+        if environ.get("REQUEST_METHOD", "GET") != "GET":
+            response = _html_response("Operations", "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
+            return replace(response, headers=response.headers + (("Allow", "GET"),))
+        return _html_response("Operations", _operations_dashboard(active, identity), public=False, identity=identity, config=active)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
         can_validate = "preview" in identity.capabilities

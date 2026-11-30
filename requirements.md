@@ -399,6 +399,7 @@ All pages described below shall share the presentation, authorization, error, ca
 
 - Provisioning Admin and Application Admin shall have a dashboard summarizing invalid/ready/staged hosts, stale generated outputs, last successful generation/apply, and recent job statuses.
 - A Provisioning User may view non-sensitive previews and readiness information but shall not see privileged execution controls.
+- The initial read-only dashboard shall count total hosts, enabled ready and staged hosts without blocking host findings, and distinct hosts with validation errors. If a catalog could not be loaded, report readiness as unavailable. Until operational records are implemented, show unavailable status for the stages an administrator may access.
 - Display operations as separate `Validate`, `Preview`, `Generate`, `Apply`, and `Execute` stages, never as one ambiguous button.
 - Each operation shall identify affected hosts, target artifacts, last-change time, requesting user, and result.
 
