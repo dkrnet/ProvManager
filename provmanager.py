@@ -2332,6 +2332,14 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     if environ.get("REQUEST_METHOD", "GET") != method:
         response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
         return replace(response, headers=response.headers + (("Allow", method),))
+    if action == "apply" and _query_value(parse_qs(environ.get("QUERY_STRING", "")), "result") == "applied":
+        return _html_response(
+            "DHCP reservations saved",
+            '<p role="status">The managed DHCP include was successfully saved. Validate the DHCP configuration and reload the service manually.</p>'
+            '<p><a href="?action=hosts">Hosts</a> · <a href="?action=dhcp_preview">DHCP preview</a> · '
+            '<a href="?action=operations">Operations</a></p>',
+            public=False, identity=identity, config=config,
+        )
     secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
     if len(secret) < 32:
         return page("<p>Applying DHCP reservations requires a configured CSRF secret.</p>", "503 Service Unavailable")
@@ -2434,7 +2442,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
         return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
     except OSError:
         return page("<p>The DHCP update could not be confirmed. Check the include and audit log before reloading DHCP.</p>", "500 Internal Server Error")
-    return Response("303 See Other", (("Location", "?action=dhcp_preview&result=applied"), ("Cache-Control", "no-store")), b"")
+    return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")
 
 
 def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
@@ -2853,9 +2861,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                          "Replace the template variable placeholders before saving.",
                          interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     event_id = str(uuid.uuid4())
+    dhcp_changed = False
     try:
         with _open_host_audit(config) as audit:
             def prepare(payload):
+                nonlocal dhcp_changed
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
                 changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
                 aliases = {}
@@ -2915,6 +2925,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     tuple(new_interfaces), removed_nics, create=creating,
                     template_variables=template_variables,
                 )
+                if config.enable_dhcp_apply and action == "host_update":
+                    previous_catalogs, previous_findings = _validated_catalog_snapshot(config, payload)
+                    current_catalogs, current_findings = _validated_catalog_snapshot(config, updated)
+                    before, _, _ = _dhcp_reservations(previous_catalogs["hosts"], previous_findings)
+                    after, _, _ = _dhcp_reservations(current_catalogs["hosts"], current_findings)
+                    dhcp_changed = before != after
                 _host_edit_audit(audit, identity, event_id, target_id, "prepared", submit_action)
                 return updated
 
@@ -2935,7 +2951,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                          str(error), interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
-    return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
+    location = f"{detail_url}&result=dhcp_update" if dhcp_changed else detail_url
+    return Response("303 See Other", (("Location", location), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
 
 
 def dispatch(
@@ -3046,6 +3063,22 @@ def dispatch(
         if record is None:
             return _html_response("Not found", "<p>The requested record was not found.</p>", "404 Not Found", public=False, identity=identity, config=active)
         display_name = record.get("hostname") or record.get("name") or record["id"]
+        if (
+            catalog_action == "hosts" and active.enable_dhcp_apply and "hosts_write" in identity.capabilities
+            and _query_value(params, "result") == "dhcp_update"
+        ):
+            detail_query = html.escape(urlencode({"action": "host_view", "id": record_id}), quote=True)
+            dhcp_link = (
+                '<a href="?action=apply">Review and apply DHCP reservations</a> · '
+                if "apply" in identity.capabilities else
+                '<a href="?action=dhcp_preview">DHCP preview</a> · ' if can_validate else ""
+            )
+            return _html_response(
+                "Host saved",
+                '<p role="status">The host was saved. Its changes affect the generated DHCP reservations.</p>'
+                f'<p>{dhcp_link}<a href="?{detail_query}">View host details</a></p>',
+                public=False, identity=identity, config=active,
+            )
         detail = _record_detail(catalog_action, record, catalogs)
         if catalog_action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
             edit_query = urlencode({"action": "host_edit", "id": record_id})
@@ -3105,8 +3138,6 @@ def dispatch(
         catalogs, findings = _validated_catalog_snapshot(active)
         content = _dhcp_preview(active, catalogs["hosts"], findings)
         if active.enable_dhcp_apply and "apply" in identity.capabilities:
-            if _query_value(params, "result") == "applied":
-                content = '<p role="status">DHCP reservations saved. Reload DHCP manually when ready.</p>' + content
             content += '<p><a href="?action=apply">Review and apply DHCP reservations</a></p>'
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "preview":

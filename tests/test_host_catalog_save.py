@@ -93,7 +93,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         path.write_text("schema_version: 1\nrecords: []\n", encoding="utf-8")
         dependencies[field] = str(path)
     audit = tmp_path / "audit.jsonl"
-    config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit), tftp_root=str(tmp_path), kickstart_root=str(tmp_path), ansible_root=str(tmp_path), **dependencies)
+    config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit),
+                     tftp_root=str(tmp_path), kickstart_root=str(tmp_path), ansible_root=str(tmp_path),
+                     enable_dhcp_apply=True, **dependencies)
     (tmp_path / "roles_file").write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: base, name: Base, role_path: '{tmp_path}'}}\n"
@@ -125,9 +127,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     )
     editor = Identity("editor", "Editor", frozenset({"provisioning_user"}), frozenset({"hosts_read", "hosts_write"}))
 
-    def request(action, method="GET", body=b"", identity=editor, record_id="h"):
+    def request(action, method="GET", body=b"", identity=editor, record_id="h", **params):
         return dispatch(
-            {"QUERY_STRING": urlencode({"action": action, "id": record_id}), "REMOTE_USER": identity.username,
+            {"QUERY_STRING": urlencode({"action": action, "id": record_id, **params}), "REMOTE_USER": identity.username,
              "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
              "PROVMANAGER_CSRF_SECRET": "test-secret-only" * 3},
             body, config, lambda username, active: identity,
@@ -341,6 +343,28 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         ("host_clone_submit", "prepared", [clone["id"]]),
         ("host_clone_submit", "saved", [clone["id"]]),
     ]
+    admin = replace(editor, capabilities=editor.capabilities | {"apply", "preview"})
+    edit = request("host_edit", identity=admin).body
+    ready_fields = {
+        **cleared,
+        "revision": _host_catalog_revision(hosts.read_bytes()),
+        "csrf": re.search(rb'name="csrf" value="([0-9a-f]+)"', edit)[1].decode(),
+        "enabled": "true", "provisioning_interface": "eno3",
+        "nic.eno3.ipv4_address": "192.0.2.21", "nic.eno3.ipv4_netmask": "255.255.255.0",
+        "nic.eno3.network_names": "storage",
+    }
+    for field in ("nic.eno2.ipv4_address", "nic.eno2.ipv4_netmask", "nic.eno2.network_names"):
+        del ready_fields[field]
+    result = request("host_update", "POST", urlencode(ready_fields, doseq=True).encode(), identity=admin)
+    assert ("Location", "?action=host_view&id=h&result=dhcp_update") in result.headers
+    notice = request("host_view", identity=admin, result="dhcp_update").body
+    assert b"The host was saved" in notice
+    assert b'href="?action=apply">Review and apply DHCP reservations' in notice
+    assert b'href="?action=host_view&amp;id=h">View host details' in notice
+    restricted_notice = request("host_view", identity=replace(editor, capabilities=editor.capabilities | {"preview"}),
+                                result="dhcp_update").body
+    assert b'href="?action=dhcp_preview">DHCP preview' in restricted_notice
+    assert b'href="?action=apply"' not in restricted_notice
 
 
 def test_host_retirement_and_restoration(tmp_path):
