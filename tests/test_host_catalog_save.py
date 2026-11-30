@@ -86,7 +86,16 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         path.write_text("schema_version: 1\nrecords: []\n", encoding="utf-8")
         dependencies[field] = str(path)
     audit = tmp_path / "audit.jsonl"
-    config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit), **dependencies)
+    config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit), tftp_root=str(tmp_path), **dependencies)
+    for filename in ("vmlinuz", "initrd.img", "boot.efi"):
+        (tmp_path / filename).touch()
+    (tmp_path / "installers_file").write_text(
+        "schema_version: 1\nrecords:\n"
+        "  - {id: image, name: Image, source_type: network, source_path: 'https://install.example/os/', "
+        "architecture: x86_64, boot_modes: [uefi], kernel_path: vmlinuz, initrd_path: initrd.img, efi_path: boot.efi}\n"
+        "  - {id: disabled, name: Disabled, enabled: false}\n",
+        encoding="utf-8",
+    )
     editor = Identity("editor", "Editor", frozenset({"provisioning_user"}), frozenset({"hosts_read", "hosts_write"}))
 
     def request(action, method="GET", body=b"", identity=editor):
@@ -99,8 +108,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
 
     form = request("host_edit")
     assert form.status == "200 OK"
+    assert b'<option value="image">Image</option>' in form.body
+    assert b'<option value="disabled"' not in form.body
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
-    fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example", "description": "Updated", "tags": " lab \r\n\r\nstorage"}
+    fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example", "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image"}
     body = urlencode(fields).encode()
     assert request("host_update").status.startswith("405")
     assert request("host_update", "POST", body, replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
@@ -108,6 +119,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert request("host_update", "POST", body).status.startswith("500")
     assert hosts.read_bytes() == original
     audit.touch()
+    unavailable = urlencode({**fields, "installer_id": "disabled"}).encode()
+    assert request("host_update", "POST", unavailable).status.startswith("400")
     invalid = urlencode({**fields, "hostname": "invalid host"}).encode()
     assert request("host_update", "POST", invalid).status.startswith("400")
     assert hosts.read_bytes() == original
@@ -116,6 +129,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert ("Location", "?action=host_view&id=h") in response.headers
     assert _parse_catalog_document(hosts.read_bytes())["records"][0]["hostname"] == "new.example"
     assert _parse_catalog_document(hosts.read_bytes())["records"][0]["tags"] == ["lab", "storage"]
+    assert _parse_catalog_document(hosts.read_bytes())["records"][0]["installer_id"] == "image"
+    assert b'<option value="image" selected>Image</option>' in request("host_edit").body
     assert b"lab\nstorage</textarea>" in request("host_edit").body
     events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
     assert [event["outcome"] for event in events] == ["prepared", "saved"]

@@ -225,7 +225,7 @@ sudo semodule -r provmanager_tftp_read
 
 ### Host editing
 
-The host editor changes hostname, description, and tags. Enter one tag per
+The host editor changes hostname, description, tags, and installer selection. Enter one tag per
 line. Generate a
 stable secret on the server with `openssl rand -hex 32`. In the
 administrator-only Apache configuration, add this directive inside the
