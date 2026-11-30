@@ -225,7 +225,8 @@ sudo semodule -r provmanager_tftp_read
 
 ### Host editing
 
-The initial host editor changes hostname and description. Generate a
+The host editor changes hostname, description, and tags. Enter one tag per
+line. Generate a
 stable secret on the server with `openssl rand -hex 32`. In the
 administrator-only Apache configuration, add this directive inside the
 existing `<Location>` block that covers the ProvManager CGI URL:
@@ -240,7 +241,14 @@ with `sudo systemctl reload httpd` on systems using the `httpd` service.
 Open Host Detail as a user with host-write permission to check for **Edit host**.
 
 Provision a separate writable `AUDIT_LOG_FILE`, a writable `LOCK_DIR`, and
-permission to replace `HOSTS_FILE` in its containing directory. Host saves
+write and search access to the directory containing `HOSTS_FILE`. The CGI
+account must be able to preserve the catalog's owner and group on a new file.
+For an unprivileged CGI running as `apache`, use `apache:apache` ownership on
+`hosts.yaml`. The audit file can be `root:apache` with mode `0660`. Keep
+`hosts.yaml.lock` writable by the CGI account and in place across saves.
+Named ACL entries on the old catalog are not copied during replacement.
+Use a directory default ACL if additional administrators require access.
+Host saves
 preserve record data and reserialize the YAML. Comments and formatting
 are discarded.
 

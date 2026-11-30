@@ -100,7 +100,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     form = request("host_edit")
     assert form.status == "200 OK"
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
-    fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example", "description": "Updated"}
+    fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example", "description": "Updated", "tags": " lab \r\n\r\nstorage"}
     body = urlencode(fields).encode()
     assert request("host_update").status.startswith("405")
     assert request("host_update", "POST", body, replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
@@ -115,6 +115,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert response.status == "303 See Other"
     assert ("Location", "?action=host_view&id=h") in response.headers
     assert _parse_catalog_document(hosts.read_bytes())["records"][0]["hostname"] == "new.example"
+    assert _parse_catalog_document(hosts.read_bytes())["records"][0]["tags"] == ["lab", "storage"]
+    assert b"lab\nstorage</textarea>" in request("host_edit").body
     events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
     assert [event["outcome"] for event in events] == ["prepared", "saved"]
     assert events[0]["event_id"] == events[1]["event_id"]

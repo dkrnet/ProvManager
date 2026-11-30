@@ -190,7 +190,7 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
         "actor": identity.username, "roles": sorted(identity.roles), "capability": "hosts_write",
         "action": "host_update", "target_ids": [record_id], "outcome": outcome,
-        "summary": "Host hostname and description edit",
+        "summary": "Host hostname, description, and tags edit",
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -1909,7 +1909,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     edit_url = "?" + urlencode({"action": "host_edit", "id": record_id})
     update_url = "?" + urlencode({"action": "host_update", "id": record_id})
 
-    def form(hostname, description, revision, error=""):
+    def form(hostname, description, tags, revision, error=""):
         token = _host_edit_token(secret, identity.username, record_id, revision)
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         return message + (
@@ -1917,8 +1917,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<input type="hidden" name="revision" value="{}"><input type="hidden" name="csrf" value="{}">'
             '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
             '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
+            '<label for="tags">Tags (one per line)</label><textarea id="tags" name="tags">{}</textarea>'
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
-        ).format(*(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, detail_url)))
+        ).format(*(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags, detail_url)))
 
     if action == "host_edit":
         try:
@@ -1930,19 +1931,21 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         host = next((record for record in records if record["id"] == record_id), None)
         if host is None:
             return page("<p>The host was not found.</p>", "404 Not Found")
-        return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), _host_catalog_revision(payload)))
+        tags = host.get("tags", [])
+        tag_text = "\n".join(str(tag) for tag in tags) if isinstance(tags, list) else str(tags or "")
+        return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), tag_text, _host_catalog_revision(payload)))
 
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The host form is too large.</p>", "413 Payload Too Large")
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
     try:
-        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=4)
-        if set(fields) != {"hostname", "description", "revision", "csrf"} or any(len(items) != 1 for items in fields.values()):
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=5)
+        if set(fields) != {"hostname", "description", "tags", "revision", "csrf"} or any(len(items) != 1 for items in fields.values()):
             raise ValueError
     except (ValueError, UnicodeError):
         return page("<p>The host edit form is invalid.</p>", "400 Bad Request")
-    hostname, description, revision, token = (fields[key][0] for key in ("hostname", "description", "revision", "csrf"))
+    hostname, description, tags, revision, token = (fields[key][0] for key in ("hostname", "description", "tags", "revision", "csrf"))
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     event_id = str(uuid.uuid4())
@@ -1957,7 +1960,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 raise OSError("Audit log must be a separate regular file")
 
             def prepare(payload):
-                updated = _prepare_host_update(config, payload, record_id, {"hostname": hostname, "description": description}, identity.username)
+                tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
+                changes = {"hostname": hostname, "description": description, "tags": tag_list}
+                updated = _prepare_host_update(config, payload, record_id, changes, identity.username)
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared")
                 return updated
 
@@ -1969,7 +1974,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except CatalogError as error:
-        return page(form(hostname, description, revision, str(error)), "400 Bad Request")
+        return page(form(hostname, description, tags, revision, str(error)), "400 Bad Request")
     except OSError:
         return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
