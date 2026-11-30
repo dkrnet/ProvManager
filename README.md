@@ -223,6 +223,16 @@ To remove the local policy module:
 sudo semodule -r provmanager_tftp_read
 ```
 
+### Host editing
+
+The initial host editor changes hostname and description. To enable it,
+provide a stable, randomly generated secret of at least 32 characters to
+the CGI environment as `PROVMANAGER_CSRF_SECRET`. Provision a separate
+writable `AUDIT_LOG_FILE`, a writable `LOCK_DIR`, and permission to replace
+`HOSTS_FILE` in its containing directory. Keep the secret in administrator-only
+configuration. Host saves reserialize YAML and preserve record data, but do
+not preserve comments or formatting.
+
 ### Build output
 
 Run `./build.sh` for a development version such as `1.0.0-dev.N+GITID`, or `./build.sh --release` for `1.0.0+GITID`. Output is written to `build/` by default. Set `PROVMANAGER_BUILD_DIR` to select another application-owned output directory. The script stamps only the copied output and leaves the source version unchanged.

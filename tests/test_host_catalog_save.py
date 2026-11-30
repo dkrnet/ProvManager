@@ -2,12 +2,15 @@
 """Host catalog save and concurrency checks using temporary files."""
 
 import fcntl
+import json
+import re
 import stat
 from dataclasses import replace
+from urllib.parse import urlencode
 
 import pytest
 
-from provmanager import CatalogError, Config, HostCatalogConflict, _host_catalog_revision, _parse_catalog_document, _prepare_host_update, _save_host_catalog
+from provmanager import CatalogError, Config, HostCatalogConflict, Identity, _host_catalog_revision, _parse_catalog_document, _prepare_host_update, _save_host_catalog, dispatch
 
 
 def test_host_catalog_save_preserves_mode_and_rejects_stale_revision(tmp_path):
@@ -71,3 +74,48 @@ def test_validated_update_preserves_metadata_and_rejects_conflicts(tmp_path):
     assert document["custom"] == "preserved"
     record = document["records"][0]
     assert (record["created_by"], record["updated_by"], record["description"]) == ("original", "editor", "Updated")
+
+
+def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
+    hosts = tmp_path / "hosts.yaml"
+    original = b"schema_version: 1\nrecords: [{id: h, hostname: old.example, mac_addresses: ['02:00:00:00:00:01']}]\n"
+    hosts.write_bytes(original)
+    dependencies = {}
+    for field in ("installers_file", "roles_file", "templates_file"):
+        path = tmp_path / field
+        path.write_text("schema_version: 1\nrecords: []\n", encoding="utf-8")
+        dependencies[field] = str(path)
+    audit = tmp_path / "audit.jsonl"
+    config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit), **dependencies)
+    editor = Identity("editor", "Editor", frozenset({"provisioning_user"}), frozenset({"hosts_read", "hosts_write"}))
+
+    def request(action, method="GET", body=b"", identity=editor):
+        return dispatch(
+            {"QUERY_STRING": f"action={action}&id=h", "REMOTE_USER": identity.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret-only" * 3},
+            body, config, lambda username, active: identity,
+        )
+
+    form = request("host_edit")
+    assert form.status == "200 OK"
+    token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
+    fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example", "description": "Updated"}
+    body = urlencode(fields).encode()
+    assert request("host_update").status.startswith("405")
+    assert request("host_update", "POST", body, replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
+    assert request("host_update", "POST", urlencode({**fields, "csrf": "bad"}).encode()).status.startswith("403")
+    assert request("host_update", "POST", body).status.startswith("500")
+    assert hosts.read_bytes() == original
+    audit.touch()
+    invalid = urlencode({**fields, "hostname": "invalid host"}).encode()
+    assert request("host_update", "POST", invalid).status.startswith("400")
+    assert hosts.read_bytes() == original
+    response = request("host_update", "POST", body)
+    assert response.status == "303 See Other"
+    assert ("Location", "?action=host_view&id=h") in response.headers
+    assert _parse_catalog_document(hosts.read_bytes())["records"][0]["hostname"] == "new.example"
+    events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    assert [event["outcome"] for event in events] == ["prepared", "saved"]
+    assert events[0]["event_id"] == events[1]["event_id"]
+    assert request("host_update", "POST", body).status.startswith("409")

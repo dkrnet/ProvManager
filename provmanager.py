@@ -5,14 +5,18 @@ import base64
 import fcntl
 import grp
 import hashlib
+import hmac
 import html
 import ipaddress
+import json
 import os
 import pwd
 import re
 import stat
+import sys
 import tempfile
 import time
+import uuid
 from collections import Counter
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
@@ -68,6 +72,8 @@ ROLE_CAPABILITIES = {
 ACTION_CAPABILITIES = {
     "hosts": "hosts_read",
     "host_view": "hosts_read",
+    "host_edit": "hosts_write",
+    "host_update": "hosts_write",
     "installers": "catalogs_read",
     "installer_view": "catalogs_read",
     "roles": "catalogs_read",
@@ -172,6 +178,27 @@ class HostCatalogConflict(Exception):
 
 def _host_catalog_revision(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+
+def _host_edit_token(secret: str, actor: str, record_id: str, revision: str) -> str:
+    data = json.dumps(["host_update", actor, record_id, revision]).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), data, hashlib.sha256).hexdigest()
+
+
+def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str) -> None:
+    event = {
+        "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
+        "actor": identity.username, "roles": sorted(identity.roles), "capability": "hosts_write",
+        "action": "host_update", "target_ids": [record_id], "outcome": outcome,
+        "summary": "Host hostname and description edit",
+    }
+    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        stream.write(json.dumps(event) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    finally:
+        fcntl.flock(stream, fcntl.LOCK_UN)
 
 
 def _save_host_catalog(
@@ -1859,14 +1886,102 @@ def _login(config: Config) -> Response:
     return _html_response("Login", content)
 
 
+HOST_FORM_LIMIT = 1024 * 1024
+
+
+def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
+    title = "Edit host"
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    method = environ.get("REQUEST_METHOD", "GET")
+    required_method = "GET" if action == "host_edit" else "POST"
+    if method != required_method:
+        response = page(f"<p>This action requires {required_method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", required_method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Host editing requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if not record_id:
+        return page("<p>A host record ID is required.</p>", "400 Bad Request")
+    detail_url = "?" + urlencode({"action": "host_view", "id": record_id})
+    edit_url = "?" + urlencode({"action": "host_edit", "id": record_id})
+    update_url = "?" + urlencode({"action": "host_update", "id": record_id})
+
+    def form(hostname, description, revision, error=""):
+        token = _host_edit_token(secret, identity.username, record_id, revision)
+        message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
+        return message + (
+            '<form method="post" action="{}">'
+            '<input type="hidden" name="revision" value="{}"><input type="hidden" name="csrf" value="{}">'
+            '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
+            '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
+            '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
+        ).format(*(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, detail_url)))
+
+    if action == "host_edit":
+        try:
+            with open(config.hosts_file, "rb") as stream:
+                payload = stream.read()
+            records = _parse_catalog_document(payload)["records"]
+        except (OSError, CatalogError):
+            return page("<p>The host catalog could not be read. See Validation.</p>", "500 Internal Server Error")
+        host = next((record for record in records if record["id"] == record_id), None)
+        if host is None:
+            return page("<p>The host was not found.</p>", "404 Not Found")
+        return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), _host_catalog_revision(payload)))
+
+    if len(body) > HOST_FORM_LIMIT:
+        return page("<p>The host form is too large.</p>", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("<p>Submit the URL-encoded host edit form.</p>", "415 Unsupported Media Type")
+    try:
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=4)
+        if set(fields) != {"hostname", "description", "revision", "csrf"} or any(len(items) != 1 for items in fields.values()):
+            raise ValueError
+    except (ValueError, UnicodeError):
+        return page("<p>The host edit form is invalid.</p>", "400 Bad Request")
+    hostname, description, revision, token = (fields[key][0] for key in ("hostname", "description", "revision", "csrf"))
+    if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision)):
+        return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
+    event_id = str(uuid.uuid4())
+    try:
+        if not os.path.isabs(config.audit_log_file):
+            raise OSError("Audit path must be absolute")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(config.audit_log_file, flags), "a", encoding="utf-8") as audit:
+            audit_stat = os.fstat(audit.fileno())
+            host_stat = os.stat(config.hosts_file, follow_symlinks=False)
+            if not stat.S_ISREG(audit_stat.st_mode) or os.path.samestat(audit_stat, host_stat):
+                raise OSError("Audit log must be a separate regular file")
+
+            def prepare(payload):
+                updated = _prepare_host_update(config, payload, record_id, {"hostname": hostname, "description": description}, identity.username)
+                _host_edit_audit(audit, identity, event_id, record_id, "prepared")
+                return updated
+
+            _save_host_catalog(config, revision, prepare)
+            try:
+                _host_edit_audit(audit, identity, event_id, record_id, "saved")
+            except OSError:
+                return page("<p>The host was saved, but its audit completion could not be recorded.</p>", "500 Internal Server Error")
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
+    except CatalogError as error:
+        return page(form(hostname, description, revision, str(error)), "400 Bad Request")
+    except OSError:
+        return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
+    return Response("303 See Other", (("Location", detail_url), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
+
+
 def dispatch(
     environ: Mapping[str, str],
     body: bytes = b"",
     config: Optional[Config] = None,
     identity_resolver: Callable[[str, Config], Optional[Identity]] = resolve_identity,
 ) -> Response:
-    """Dispatch one side-effect-free milestone-one request."""
-    del body
+    """Dispatch an authenticated CGI request."""
     active = config or Config()
     params: Dict[str, list] = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
     action = params.get("action", [""])[0]
@@ -1895,6 +2010,8 @@ def dispatch(
     required = ACTION_CAPABILITIES.get(action)
     if required is not None and required not in identity.capabilities:
         return _html_response("Forbidden", "<p>You do not have permission to perform this action.</p>", "403 Forbidden", public=False, identity=identity, config=active)
+    if action in ("host_edit", "host_update"):
+        return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
         can_validate = "preview" in identity.capabilities
@@ -1955,6 +2072,9 @@ def dispatch(
             return _html_response("Not found", "<p>The requested record was not found.</p>", "404 Not Found", public=False, identity=identity, config=active)
         display_name = record.get("hostname") or record.get("name") or record["id"]
         detail = _record_detail(catalog_action, record, catalogs)
+        if catalog_action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+            edit_query = urlencode({"action": "host_edit", "id": record_id})
+            detail = '<p><a href="?{}">Edit host</a></p>'.format(html.escape(edit_query, quote=True)) + detail
         if can_validate:
             if catalog_action == "hosts" and "catalogs_read" in identity.capabilities:
                 if all(isinstance(record.get(field), str) and record[field] for field in ("boot_template_id", "kickstart_template_id")):
@@ -2138,7 +2258,12 @@ def dispatch(
 def run_cgi(environ: Optional[Mapping[str, str]] = None) -> bytes:
     source = os.environ if environ is None else environ
     config, _diagnostics = load_config(source.get("PROVMANAGER_CONFIG"))
-    return dispatch(source, config=config).to_cgi()
+    body = b""
+    if environ is None and source.get("REQUEST_METHOD") == "POST":
+        length = source.get("CONTENT_LENGTH", "")
+        if length.isdecimal() and len(length) <= 8:
+            body = sys.stdin.buffer.read(min(int(length), HOST_FORM_LIMIT + 1))
+    return dispatch(source, body=body, config=config).to_cgi()
 
 
 # Keep the embedded image after executable source; production icons can be much larger.
