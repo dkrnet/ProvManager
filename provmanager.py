@@ -3114,7 +3114,7 @@ def dispatch(
             and _query_value(params, "result") == "dhcp_update"
         ):
             detail_query = html.escape(urlencode({"action": "host_view", "id": record_id}), quote=True)
-            dhcp_link = ' · <a href="?action=apply">DHCP Review &amp; Apply</a>' if "apply" in identity.capabilities else ""
+            dhcp_link = ' · <a href="?action=apply">Apply DHCP reservations</a>' if "apply" in identity.capabilities else ""
             return _html_response(
                 "Host saved",
                 '<p role="status">The host was saved. Its changes affect the generated DHCP reservations.</p>'
