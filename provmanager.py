@@ -14,6 +14,7 @@ import os
 import pwd
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -143,6 +144,7 @@ class Config:
     tftp_root: str = "/var/lib/tftpboot/efi/"
     dhcp_config_file: str = "/etc/dhcp/dhcpd.conf"
     dhcp_hosts_file: str = "/etc/dhcp/provmanager-hosts.conf"
+    dhcp_validator_file: str = ""
     kickstart_root: str = "/data/provisioning/kickstart/"
     ansible_root: str = "/data/provisioning/ansible/"
     inventory_output_file: str = "/data/provisioning/ansible/inventory/hosts.yml"
@@ -2320,6 +2322,50 @@ def _dhcp_change_summary(previous: bytes, proposed: bytes) -> str:
     return '<h2>Reservation changes</h2><ul>' + "".join(rows) + "</ul>"
 
 
+def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
+    if not os.path.isabs(config.dhcp_validator_file):
+        raise CatalogError("Configure DHCP_VALIDATOR_FILE with the absolute path to the ISC dhcpd executable.")
+    if not os.path.isabs(config.dhcp_config_file):
+        raise CatalogError("DHCP_CONFIG_FILE must be an absolute path.")
+    try:
+        with open(config.dhcp_config_file, "rb") as main:
+            configuration = main.read(4 * 1024 * 1024 + 1)
+        if len(configuration) > 4 * 1024 * 1024:
+            raise CatalogError("The main DHCP configuration exceeds the 4 MiB validation limit.")
+        include_path = config.dhcp_hosts_file.replace("\\", "\\\\").replace('"', '\\"').encode("utf-8")
+        include = rb'(?im)^([ \t]*include[ \t]+")' + re.escape(include_path) + rb'("[ \t]*;[ \t]*(?:#[^\r\n]*)?\r?$)'
+        with tempfile.TemporaryDirectory(prefix="dhcp-validation-", dir=config.lock_dir) as directory:
+            alternate_include = os.path.join(directory, "reservations.conf")
+            alternate_main = os.path.join(directory, "dhcpd.conf")
+            temporary_path = alternate_include.replace("\\", "\\\\").replace('"', '\\"').encode("utf-8")
+            shadow, count = re.subn(include, lambda match: match[1] + temporary_path + match[2], configuration)
+            if count != 1:
+                raise CatalogError("The main DHCP configuration must contain exactly one standalone include line for DHCP_HOSTS_FILE.")
+            with open(alternate_include, "wb") as stream:
+                stream.write(content)
+            with open(alternate_main, "wb") as stream:
+                stream.write(shadow)
+            with tempfile.TemporaryFile(dir=directory) as diagnostics:
+                result = subprocess.run(
+                    [config.dhcp_validator_file, "-t", "-cf", alternate_main],
+                    cwd=os.path.dirname(config.dhcp_config_file), env={"LC_ALL": "C"},
+                    stdin=subprocess.DEVNULL, stdout=diagnostics, stderr=subprocess.STDOUT, timeout=10,
+                )
+                if result.returncode:
+                    diagnostics.seek(0)
+                    output = diagnostics.read(8192)
+                    locations = []
+                    for path, label in ((alternate_main, "main configuration"), (alternate_include, "proposed reservations")):
+                        lines = re.findall(re.escape(os.fsencode(path)) + rb" line ([0-9]{1,8}):", output)
+                        locations.extend(f"{label} line {line.decode('ascii')}" for line in dict.fromkeys(lines))
+                    detail = " (" + ", ".join(locations[:5]) + ")" if locations else ""
+                    raise CatalogError(f"ISC DHCP rejected the proposed configuration{detail}. Check the DHCP configuration and validator permissions.")
+    except subprocess.TimeoutExpired as error:
+        raise CatalogError("ISC DHCP validation timed out. The managed include was not changed.") from error
+    except OSError as error:
+        raise CatalogError("ISC DHCP validation could not run. Check the configured paths and CGI permissions.") from error
+
+
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:
     title = "Apply DHCP reservations"
     no_changes = ('<p>The managed DHCP include already matches the proposed reservations.</p>'
@@ -2335,7 +2381,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     if action == "apply" and _query_value(parse_qs(environ.get("QUERY_STRING", "")), "result") == "applied":
         return _html_response(
             "DHCP reservations saved",
-            '<p role="status">The managed DHCP include was successfully saved. Validate the DHCP configuration and reload the service manually.</p>'
+            '<p role="status">The managed DHCP include was successfully saved. Reload the DHCP service manually.</p>'
             '<p><a href="?action=dhcp_preview">DHCP preview</a></p>',
             public=False, identity=identity, config=config,
         )
@@ -2386,7 +2432,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
             summary = _dhcp_change_summary(previous, content)
             return page(
                 f'<p>Replace <code>{html.escape(target)}</code> with these reservations?</p>'
-                '<p>ProvManager will back up the current include in the lock directory. Reload DHCP manually after applying.</p>'
+                '<p>ProvManager will validate the complete DHCP configuration and back up the current include before replacing it. Reload DHCP manually after applying.</p>'
                 f'{summary}<h2>Proposed include</h2><pre>{proposed}</pre><form method="post" action="?action=apply_submit">'
                 f'<input type="hidden" name="revision" value="{revision}">'
                 f'<input type="hidden" name="csrf" value="{token_for(revision, content)}">'
@@ -2415,6 +2461,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
                     raise HostCatalogConflict("The confirmation is stale or invalid. Review the reservations again.")
                 if content == previous:
                     return previous
+                _validate_dhcp_candidate(config, content)
                 with tempfile.NamedTemporaryFile(
                     prefix="dhcp-reservations-", suffix=".bak", dir=config.lock_dir, delete=False
                 ) as backup:
@@ -2438,7 +2485,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?action=apply">Review DHCP reservations</a>.</p>', "409 Conflict")
     except CatalogError as error:
-        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
+        return page(f'<p role="alert">{html.escape(str(error))}</p><p><a href="?action=apply">Review DHCP reservations</a></p>', "400 Bad Request")
     except OSError:
         return page("<p>The DHCP update could not be confirmed. Check the include and audit log before reloading DHCP.</p>", "500 Internal Server Error")
     return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")

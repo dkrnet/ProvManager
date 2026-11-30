@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Role-aware navigation and read-only record detail tests."""
 
+import re
 from dataclasses import replace
 from pathlib import Path
-import re
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import pytest
@@ -127,11 +128,29 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     include.chmod(0o640)
     audit.touch()
     config = replace(_config(tmp_path), dhcp_config_file=str(main), dhcp_hosts_file=str(include),
-                     audit_log_file=str(audit), lock_dir=str(tmp_path), enable_dhcp_apply=True)
+                     dhcp_validator_file=str(tmp_path / "dhcpd"), audit_log_file=str(audit),
+                     lock_dir=str(tmp_path), enable_dhcp_apply=True)
     interface = {"mac_address": "02:00:00:00:00:01", "ipv4_address": "192.0.2.10"}
     host = {"id": "host", "hostname": "example.test", "provisioning_state": "ready",
             "provisioning_interface": "eno1", "interfaces": {"eno1": interface}}
     monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: ({"hosts": [host]}, []))
+    reject_candidate = True
+    validations = []
+
+    def validate(argv, **options):
+        executable, test_flag, config_flag, shadow_file = argv
+        assert [executable, test_flag, config_flag] == [config.dhcp_validator_file, "-t", "-cf"]
+        assert options["timeout"] == 10 and options["cwd"] == str(tmp_path)
+        assert options["env"] == {"LC_ALL": "C"}
+        shadow = Path(shadow_file).read_bytes()
+        candidate_file = Path(re.fullmatch(rb'include "([^"]+)";\n', shadow)[1].decode())
+        assert candidate_file != include and Path(shadow_file) != main
+        validations.append(candidate_file.read_bytes())
+        if reject_candidate:
+            options["stdout"].write(f"{candidate_file} line 2: bad syntax\nprivate configuration excerpt".encode())
+        return SimpleNamespace(returncode=1 if reject_candidate else 0)
+
+    monkeypatch.setattr("provmanager.subprocess.run", validate)
     admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
     viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
 
@@ -159,12 +178,23 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     include.write_bytes(b"# changed externally\n")
     assert request("apply_submit", "POST", stale).status.startswith("409")
     assert not list(tmp_path.glob("dhcp-reservations-*.bak")) and not audit.read_bytes()
+    assert not validations
+    blocked = request("apply_submit", "POST", confirmation())
+    assert blocked.status == "400 Bad Request"
+    assert b"proposed reservations line 2" in blocked.body and b"private configuration excerpt" not in blocked.body
+    assert include.read_bytes() == b"# changed externally\n"
+    assert main.read_bytes() == original_main
+    assert not list(tmp_path.glob("dhcp-reservations-*.bak")) and not audit.read_bytes()
+    assert not list(tmp_path.glob("dhcp-validation-*"))
+    reject_candidate = False
     result = request("apply_submit", "POST", confirmation())
     assert ("Location", "?action=apply&result=applied") in result.headers
     saved_page = request("apply&result=applied")
     assert b"The managed DHCP include was successfully saved" in saved_page.body
     assert b'<p><a href="?action=dhcp_preview">DHCP preview</a></p>' in saved_page.body
     assert include.read_bytes() == b"host example.test {\n    hardware ethernet 02:00:00:00:00:01;\n    fixed-address 192.0.2.11;\n}\n"
+    assert validations == [include.read_bytes()] * 2
+    assert not list(tmp_path.glob("dhcp-validation-*"))
     assert include.stat().st_mode & 0o777 == 0o640
     backup, = tmp_path.glob("dhcp-reservations-*.bak")
     assert backup.read_bytes() == b"# changed externally\n"

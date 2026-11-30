@@ -106,12 +106,22 @@ it and ISC DHCP to read it. On SELinux systems, follow the
 [DHCP include labeling instructions](#selinux-access-to-the-managed-dhcp-include).
 Keep the main DHCP configuration in its administrator-owned directory.
 
-Set `ENABLE_DHCP_APPLY=true` in the site configuration. Configure the CSRF secret,
-writable `LOCK_DIR`, and audit log as for host editing. As a Provisioning Admin
-or Application Admin, open **DHCP preview**, choose **Review and apply DHCP
-reservations**, then confirm. The previous include is saved as a
-`dhcp-reservations-*.bak` file under `LOCK_DIR`. Validate the complete DHCP
-configuration and reload the service manually.
+Set `ENABLE_DHCP_APPLY=true` and set `DHCP_VALIDATOR_FILE` to the absolute
+path of the installed ISC `dhcpd` executable. Configure the CSRF secret,
+writable `LOCK_DIR`, and audit log as for host editing. The CGI account needs
+permission to execute the validator and read the main DHCP configuration and
+any other include files. On SELinux systems, check the CGI domain for AVC
+denials if validation cannot run.
+
+As a Provisioning Admin or Application Admin, open **DHCP preview**, choose
+**Review and apply DHCP reservations**, then confirm. ProvManager tests a
+temporary copy of the full configuration with `dhcpd -t -cf`, substituting
+the proposed reservations for the single standalone `DHCP_HOSTS_FILE` include
+line. Use absolute paths for other includes so the test and service resolve
+them consistently. If validation fails or times out, the managed include
+stays in place. On success the previous include is backed up as
+`dhcp-reservations-*.bak` under `LOCK_DIR`. Reload the service manually.
+[ISC DHCP configuration test documentation](https://kb.isc.org/docs/isc-dhcp-44-manual-pages-dhcpd)
 
 The review page shows the complete proposed include and summarizes additions,
 changes, and removals when the current include uses ProvManager's output format.
@@ -173,8 +183,8 @@ DHCP configuration, outside this label rule. Set ordinary ownership and
 permissions separately so Apache can replace the include and DHCP can read it.
 
 After applying from the CGI, use `ls -Zd /var/lib/provmanager-dhcp
-/var/lib/provmanager-dhcp/provmanager-hosts.conf` to check both labels. Validate
-the DHCP configuration and reload it manually. If either service encounters a
+/var/lib/provmanager-dhcp/provmanager-hosts.conf` to check both labels. Reload
+DHCP manually. If either service encounters a
 denial, inspect `sudo ausearch -m AVC,USER_AVC -ts recent -i` for its source
 domain, the target type, and the denied permission.
 
