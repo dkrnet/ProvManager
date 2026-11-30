@@ -1301,6 +1301,7 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
         return '<p>DHCP preview is unavailable because a catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>'
     invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
     reservations = []
+    included = []
     exclusions = []
     candidates = []
 
@@ -1343,6 +1344,8 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
             reason = "Has validation errors"
         else:
             reservations.append(f"host {name} {{\n    hardware ethernet {mac};\n    fixed-address {address};\n}}")
+            nic_name = html.escape(host["provisioning_interface"])
+            included.append(f"<li>{_record_link('hosts', host)} — {nic_name}, {mac}, {address}</li>")
             continue
         exclude(host, reason)
     target = html.escape(target_path)
@@ -1350,13 +1353,15 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
     include_path = target_path.replace("\\", "\\\\").replace('"', '\\"')
     include = html.escape(f'include "{include_path}";')
     output = html.escape("\n\n".join(reservations))
+    included_summary = "<ul>{}</ul>".format("".join(included)) if included else "<p>No hosts included.</p>"
     excluded = "<ul>{}</ul>".format("".join(exclusions)) if exclusions else "<p>No hosts excluded.</p>"
     return (
         f"<p>Read-only ISC DHCP IPv4 reservation preview. Reservations file <code>{target}</code>.</p>"
         f"<p>One-time setup by an administrator. Add this line at the end of <code>{main_file}</code>.</p>"
         f"<pre>{include}</pre>"
         f"<p>{len(reservations)} included, {len(exclusions)} excluded.</p>"
-        f"<h2>Reservations</h2><pre>{output}</pre><h2>Excluded hosts</h2>{excluded}"
+        f"<h2>Included hosts</h2>{included_summary}<h2>Excluded hosts</h2>{excluded}"
+        f"<h2>Reservations</h2><pre>{output}</pre>"
     )
 
 

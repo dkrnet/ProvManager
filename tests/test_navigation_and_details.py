@@ -59,6 +59,10 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
     assert b"host host.example {\n    hardware ethernet 02:00:00:00:00:02;\n    fixed-address 192.0.2.10;\n}" in response.body
     assert b"198.51.100.10" not in response.body
     assert b"1 included, 1 excluded" in response.body
+    inclusion = response.body.split(b"<h2>Included hosts</h2>", 1)[1].split(b"<h2>Excluded hosts</h2>", 1)[0]
+    assert b'href="?action=host_view&amp;id=host">host.example</a>' in inclusion
+    assert b"eno2, 02:00:00:00:00:02, 192.0.2.10" in inclusion
+    assert b"legacy.example" not in inclusion
     assert b"The provisioning interface needs an IPv4 address and a MAC address" in response.body
     assert target.read_text(encoding="utf-8") == "# deployed\n"
     assert not reservations.exists()
@@ -71,6 +75,7 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
     findings.append(Finding("error", "Other", "Duplicate", catalog="hosts", record_id="other"))
     conflicting = _dispatch("action=dhcp_preview", viewer, config).body
     assert b"0 included, 3 excluded" in conflicting
+    assert b"No hosts included." in conflicting
     assert conflicting.count(b"Conflicting reservation values: hostname, MAC address, IPv4 address") == 2
     assert b'href="?action=validate&amp;host_id=other&amp;severity=error">View validation errors</a>' in conflicting
     assert conflicting.count(b">View validation errors</a>") == 1
