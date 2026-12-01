@@ -416,6 +416,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - For users with Apply permission, Operations shall compare the managed DHCP include with the exact proposed Apply output and report whether the file is current, needs apply, or could not be checked. This check is read-only and does not query the running service.
 - For users with Apply permission, Operations shall compare the published Ansible inventory with the complete proposed inventory and report whether the file is current, needs publishing, or could not be checked. This check is read-only.
 - Each operation shall identify affected hosts, target artifacts, last-change time, requesting user, and result.
+- Deployment history shall let users with Apply permission browse recorded staged and applied revisions, filter by status, and reopen a revision after leaving its review page.
 
 ## Validate — `action=validate` / `action=validate_submit`
 

@@ -112,6 +112,7 @@ ACTION_CAPABILITIES = {
     "template_source_update": "catalogs_write",
     "operations": "operations_read",
     "deployment_review": "apply",
+    "deployment_history": "apply",
     "deployment_stage": "generate",
     "deployment_apply": "apply",
     "deployment_apply_submit": "apply",
@@ -1824,7 +1825,7 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
             '<a href="?action=preview">Ansible inventory</a></li>',
         ))
     for capability, label, status in (
-        ("generate", "Generate", "Staged revisions and generation history are unavailable."),
+        ("generate", "Generate", "Stage files from the coordinated deployment review."),
         ("apply", "Apply", "Direct publishing is available from host previews when enabled."),
         ("execute", "Execute", "Job tracking is unavailable."),
     ):
@@ -1843,6 +1844,7 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
         if config.enable_inventory_publish:
             stages.append('<li><a href="?action=inventory_publish">Publish Ansible inventory</a></li>')
         stages.append('<li><a href="?action=deployment_review">Review a coordinated deployment</a></li>')
+        stages.append('<li><a href="?action=deployment_history">Deployment history</a></li>')
     return f'<h2>Host readiness</h2>{readiness}{published}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
 
 
@@ -3126,6 +3128,106 @@ def _inventory_status(config, catalogs, findings) -> str:
         status, explanation = "Unable to check", "The published inventory could not be read."
     detail = f" {html.escape(explanation)}" if explanation else ""
     return f"<h2>Ansible inventory</h2><p><strong>{status}</strong>.{detail}</p>"
+
+
+def _deployment_history(config, params):
+    selected = _query_value(params, "status")
+    choices = {"": "All", "staged": "Staged", "applied": "Applied", "unavailable": "Unable to check"}
+    if selected not in choices:
+        return "<p>Choose a valid deployment status.</p>", "400 Bad Request"
+    root = config.generated_output_dir
+    revisions = []
+    skipped = 0
+    try:
+        if not os.path.isabs(root):
+            raise OSError
+        with os.scandir(root) as entries:
+            for entry in entries:
+                match = re.fullmatch(r"deployment-([0-9a-f]{32})", entry.name)
+                if not match or not entry.is_dir(follow_symlinks=False):
+                    continue
+                revision = match[1]
+                try:
+                    manifest = json.loads(_read_managed_output(
+                        os.path.join(entry.path, "manifest.json"), "deployment manifest", 32768,
+                    ))
+                    if (
+                        not isinstance(manifest, dict) or manifest.get("revision") != revision
+                        or any(not isinstance(manifest.get(key), str) or not manifest[key].isprintable()
+                               for key in ("host_id", "created_by", "created_at"))
+                        or not _is_utc_timestamp(manifest["created_at"])
+                    ):
+                        raise ValueError
+                except (CatalogError, OSError, ValueError, RecursionError):
+                    skipped += 1
+                    continue
+                status = "staged"
+                applied = None
+                try:
+                    applied = json.loads(_read_managed_output(
+                        os.path.join(entry.path, "applied.json"), "deployment result", 8192,
+                    ))
+                    if (
+                        not isinstance(applied, dict) or applied.get("revision") != revision
+                        or any(not isinstance(applied.get(key), str) or not applied[key].isprintable()
+                               for key in ("actor", "timestamp"))
+                        or not _is_utc_timestamp(applied["timestamp"])
+                    ):
+                        raise ValueError
+                    status = "applied"
+                except FileNotFoundError:
+                    pass
+                except (CatalogError, OSError, ValueError, RecursionError):
+                    status = "unavailable"
+                    applied = None
+                if not selected or status == selected:
+                    created_at = datetime.fromisoformat(manifest["created_at"].replace("Z", "+00:00"))
+                    revisions.append((created_at, revision, manifest, status, applied))
+    except OSError:
+        return "<p>Deployment history could not be read. Check GENERATED_OUTPUT_DIR and CGI read access.</p>", "503 Service Unavailable"
+
+    try:
+        hosts = {host["id"]: host for host in load_catalog(config.hosts_file)}
+    except CatalogError:
+        hosts = {}
+    revisions.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    size = config.list_page_size
+    pages = max(1, (len(revisions) + size - 1) // size)
+    page = _page_number(_query_value(params, "page"), pages)
+    pagination = _pagination_controls("deployment_history", page, pages, {"status": selected})
+    options = "".join(
+        f'<option value="{key}"{" selected" if key == selected else ""}>{label}</option>'
+        for key, label in choices.items()
+    )
+    controls = (
+        '<form class="status-filter" method="get"><input type="hidden" name="action" value="deployment_history">'
+        f'<label for="deployment-status">Status</label><select id="deployment-status" name="status">{options}</select>'
+        '<button type="submit">Filter</button></form>'
+    )
+    rows = []
+    for created, revision, manifest, status, applied in revisions[(page - 1) * size:page * size]:
+        host_id = manifest["host_id"]
+        host = _record_link("hosts", hosts[host_id]) if host_id in hosts else html.escape(host_id)
+        revision_text = f"<code>{revision}</code>"
+        if status != "unavailable":
+            revision_text = f'<a href="?action=deployment_apply&amp;revision={revision}">{revision_text}</a>'
+        staged = html.escape(f'{created.isoformat()} · {manifest["created_by"]}')
+        applied_text = html.escape(f'{applied["timestamp"]} · {applied["actor"]}') if applied else "—"
+        rows.append(
+            f'<tr><th scope="row">{revision_text}</th><td>{host}</td><td>{choices[status]}</td>'
+            f'<td>{staged}</td><td>{applied_text}</td></tr>'
+        )
+    if not rows:
+        rows.append('<tr><td colspan="5">No deployment revisions match.</td></tr>')
+    notice = f"<p>{skipped} unreadable or invalid revision manifests were skipped.</p>" if skipped else ""
+    headings = "".join(
+        f'<th scope="col">{label}</th>' for label in ("Revision", "Host", "Status", "Staged (UTC)", "Applied (UTC)")
+    )
+    return (
+        controls + notice + _matching_count(len(revisions), "revision(s)", pagination)
+        + f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>' + pagination,
+        "200 OK",
+    )
 
 
 def _deployment_target_revision(target: str, label: str) -> dict:
@@ -5083,6 +5185,15 @@ def dispatch(
             active, _query_value(params, "host_id"), identity,
             environ.get("PROVMANAGER_CSRF_SECRET", ""), _query_value(params, "revision"),
         )
+        return _html_response(title, content, status, public=False, identity=identity, config=active)
+    if action == "deployment_history":
+        title = "Deployment history"
+        if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
+            return _html_response(title, "<p>Host and catalog read access are required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
+        if environ.get("REQUEST_METHOD", "GET") != "GET":
+            response = _html_response(title, "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
+            return replace(response, headers=response.headers + (("Allow", "GET"),))
+        content, status = _deployment_history(active, params)
         return _html_response(title, content, status, public=False, identity=identity, config=active)
     if action == "deployment_stage":
         return _stage_deployment(active, _query_value(params, "host_id"), environ, body, identity)

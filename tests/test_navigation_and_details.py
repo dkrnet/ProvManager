@@ -845,6 +845,17 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     revision = manifest["revision"]
     review = f"action=deployment_apply&revision={revision}"
     apply = f"action=deployment_apply_submit&revision={revision}"
+    history = "action=deployment_history"
+    Path(config.hosts_file).write_text(
+        "schema_version: 1\nrecords: [{id: h, hostname: build.example}]\n", encoding="utf-8"
+    )
+    index = request(history)
+    assert index.status == "200 OK"
+    assert b"build.example</a></td><td>Staged</td>" in index.body
+    assert f'action=deployment_apply&amp;revision={revision}'.encode() in index.body
+    assert b"0 matching revision(s)" in request(history + "&status=applied").body
+    assert request(history, identity=viewer).status == "403 Forbidden"
+    assert request(history, "POST").status == "405 Method Not Allowed"
     confirm = request(review)
     assert confirm.status == "200 OK" and b"Apply deployment" in confirm.body
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', confirm.body)[1].decode()
@@ -893,6 +904,10 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert b"applied successfully" in request(review).body
     assert request(apply, "POST", apply_body).status.startswith("409")
     assert (revision_dir / "applied.json").is_file()
+    index = request(history + "&status=applied")
+    assert b"build.example</a></td><td>Applied</td>" in index.body
+    assert index.body.count(b'<input type="hidden" name="status" value="applied">') == 2
+    assert b"0 matching revision(s)" in request(history + "&status=staged").body
     assert b"<td>Current</td>" in request("action=operations").body
 
 

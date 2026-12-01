@@ -273,6 +273,11 @@ during Apply, it attempts to restore the previous files and reports any
 destinations that could not be restored. Reload DHCP manually after a
 successful reservation change.
 
+Use **Operations → Deployment history** to find a staged or applied revision,
+see when it was staged or applied and by whom, and reopen its review later.
+The CGI account needs read access to the revision directories under
+`GENERATED_OUTPUT_DIR`.
+
 ### Browse the audit log
 
 Application Admins and Application Auditors can open **Audit Log** to see
