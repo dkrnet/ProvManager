@@ -2478,7 +2478,7 @@ def _catalog_view_controls(config, identity, action, params, secret):
     return params, (
         f'{notice}<form method="post" action="?action=save_catalog_view">{hidden}'
         '<p><button type="submit">Save this view</button> '
-        '<a href="?action=search_history">Manage search history</a></p></form>'
+        '<noscript><a href="?action=search_history">Manage search history</a></noscript></p></form>'
     ), search
 
 
@@ -2585,7 +2585,9 @@ def _manage_search_history(config, identity, environ, body, action):
         catalog = _query_value(original, "action")
         if catalog in CATALOG_ACTIONS and ACTION_CAPABILITIES[catalog] in identity.capabilities:
             current = _clean_catalog_view(catalog, {key: _query_value(original, key) for key in _catalog_view_keys(catalog)})
-            destination = {"action": catalog, "q": "", **current, "history_open": "1"}
+            if term is not None and current.get("q", "").casefold() == term.casefold():
+                current.pop("q")
+            destination = {"action": catalog, "q": "", **current}
             if page_number := _query_value(original, "page"):
                 destination["page"] = page_number
     return Response("303 See Other", (("Location", "?" + urlencode(destination)), ("Cache-Control", "no-store")), b"")
@@ -2682,7 +2684,7 @@ def _hidden_query_inputs(values):
 
 
 def _clear_history_button():
-    return '<button type="submit" style="background:none;border:0;text-decoration:underline;color:#00e;cursor:pointer">Clear all search history</button>'
+    return '<button type="submit">Clear search history</button>'
 
 
 def _catalog_search_controls(action: str, params: Mapping[str, List[str]], token: str = "", history=(),
@@ -2693,8 +2695,8 @@ def _catalog_search_controls(action: str, params: Mapping[str, List[str]], token
     filters.update({key: _query_value(params, key) for key in ("sort", "direction")})
     attributes = 'method="post" action="?action=record_catalog_search"' if token else 'method="get"'
     target = {"catalog": action, "csrf": token} if token else {"action": action}
-    popup = bool(history and history_authorization)
-    history_attributes = ' autocomplete="off" aria-controls="catalog-search-history" aria-expanded="false"' if popup else ""
+    popup = history_authorization is not None
+    history_attributes = ' autocomplete="off" style="padding-left:2rem"' if popup else ""
     form = (
         f'<form class="catalog-search" {attributes}>{_hidden_query_inputs({**target, **filters})}'
         '<label class="visually-hidden" for="catalog-search">Search</label>'
@@ -2710,43 +2712,48 @@ def _catalog_search_controls(action: str, params: Mapping[str, List[str]], token
     for term in history:
         label = html.escape(term, quote=True)
         rows.append(
-            '<li data-history-row style="display:flex;align-items:center;justify-content:space-between;gap:.4rem">'
-            f'<button type="button" data-history-term="{label}" style="text-align:left;overflow-wrap:anywhere">{label}</button>'
+            '<li style="display:flex;align-items:stretch;gap:.35rem;padding:.15rem .25rem">'
+            f'<button type="button" class="search-history-term" data-history-term="{label}">{label}</button>'
             '<form method="post" action="?action=search_history_update">'
             f'{_hidden_query_inputs({**authorization, "operation": "remove", "term": term})}'
-            f'<button type="submit" aria-label="Remove {label}" title="Remove from search history">×</button></form></li>'
+            f'<button class="search-history-delete" type="submit" aria-label="Remove {label}" title="Remove search term">&#128465;</button></form></li>'
         )
-    reopen = ' data-reopen="true"' if _query_value(params, "history_open") == "1" else ""
-    panel = (
-        f'<div id="catalog-search-history" hidden{reopen} '
-        'style="position:absolute;right:0;top:100%;z-index:2;min-width:100%;max-width:min(26rem,85vw);'
-        'max-height:18rem;overflow:auto;background:white;border:1px solid #aaa;padding:.4rem">'
-        f'<ul aria-label="Recent searches" style="list-style:none;margin:0;padding:0">{"".join(rows)}</ul>'
-        '<form method="post" action="?action=search_history_update">'
-        f'{_hidden_query_inputs({**authorization, "operation": "clear"})}{_clear_history_button()}</form></div>'
+    entries = (
+        f'<ul aria-label="Recent searches" style="list-style:none;margin:0;padding:.25rem 0">{"".join(rows)}</ul>'
+        if rows else '<p style="margin:0;padding:.5rem;color:#666">No previous searches.</p>'
     )
+    panel = (
+        '<div id="catalog-search-history" hidden '
+        'style="position:absolute;right:0;top:calc(100% + .25rem);z-index:2;min-width:100%;max-width:min(26rem,85vw);'
+        'max-height:18rem;overflow:auto;background:white;border:1px solid #bbb;box-shadow:0 .2rem .6rem #0002">'
+        f'{entries}<form method="post" action="?action=search_history_update" '
+        'style="border-top:1px solid #ddd;padding:.4rem;text-align:center">'
+        f'{_hidden_query_inputs({**authorization, "operation": "clear"})}'
+        f'{_clear_history_button() if rows else ""}</form></div>'
+    )
+    trigger = (
+        '<button id="search-history-toggle" type="button" aria-label="Search history" title="Search history" '
+        'aria-controls="catalog-search-history" aria-expanded="false" '
+        'style="position:absolute;left:.3rem;top:50%;transform:translateY(-50%);border:0;background:transparent;'
+        'padding:.1rem .25rem;cursor:pointer">&#128269;</button>'
+    )
+    styles = """<style>
+    .search-history-term {flex:1;overflow-wrap:anywhere;border:0;background:transparent;padding:.25rem .35rem;text-align:left;font:inherit}
+    .search-history-term:hover,.search-history-term:focus {background:#f4f4f4}
+    .search-history-delete {border:0;background:transparent;color:#333;padding:.25rem .35rem;font-size:1.05rem;cursor:pointer}
+    </style>"""
     script = """<script>
     (() => {
       const input = document.getElementById("catalog-search");
+      const trigger = document.getElementById("search-history-toggle");
       const panel = document.getElementById("catalog-search-history");
       const wrapper = panel.parentElement;
-      const rows = Array.from(panel.querySelectorAll("[data-history-row]"));
-      const suggestions = () => rows.filter(row => !row.hidden).map(row => row.firstElementChild);
+      const buttons = Array.from(panel.querySelectorAll("[data-history-term]"));
       const toggle = open => {
         panel.hidden = !open;
-        input.setAttribute("aria-expanded", String(open));
+        trigger.setAttribute("aria-expanded", String(open));
       };
-      const show = (term = "") => {
-        for (const row of rows) {
-          const matches = row.firstElementChild.dataset.historyTerm.toLowerCase().includes(term.toLowerCase());
-          row.hidden = !matches;
-          row.style.display = matches ? "flex" : "none";
-        }
-        toggle(suggestions().length > 0);
-      };
-      input.addEventListener("focus", () => show());
-      input.addEventListener("click", () => { if (panel.hidden) show(); });
-      input.addEventListener("input", () => show(input.value));
+      trigger.addEventListener("click", () => toggle(panel.hidden));
       wrapper.addEventListener("focusout", event => {
         if (!wrapper.contains(event.relatedTarget)) toggle(false);
       });
@@ -2755,13 +2762,12 @@ def _catalog_search_controls(action: str, params: Mapping[str, List[str]], token
       });
       wrapper.addEventListener("keydown", event => {
         if (event.key === "Escape" && !panel.hidden) {
-          input.focus();
+          trigger.focus();
           toggle(false);
           event.preventDefault();
         }
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        if (panel.hidden) show();
-        const buttons = suggestions();
+        if (panel.hidden) return;
         if (!buttons.length) return;
         const index = buttons.indexOf(document.activeElement);
         const next = event.key === "ArrowDown" ? (index + 1) % buttons.length
@@ -2775,10 +2781,9 @@ def _catalog_search_controls(action: str, params: Mapping[str, List[str]], token
         input.value = button.dataset.historyTerm;
         input.form.requestSubmit();
       });
-      if (panel.dataset.reopen) input.focus();
     })();
     </script>"""
-    return f'<div style="position:relative">{form}{panel}{script}</div>'
+    return f'<div style="position:relative">{trigger}{form}{panel}{styles}{script}</div>'
 
 
 def _host_filter_selects(params, catalogs):

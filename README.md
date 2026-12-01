@@ -521,9 +521,11 @@ the CGI account write access to private `PER_USER_CONFIG_DIR` and to
 With the preferences directory configured, the catalog search box suggests
 your recent searches. Each search you submit moves to the top of the list.
 `SEARCH_HISTORY_LIMIT` controls how many distinct terms are remembered.
-Use **×** beside a suggestion to remove it, or **Clear all search history**
-at the bottom of the suggestions. **Manage search history** below the list
-provides the same controls without JavaScript.
+Use the magnifying glass inside the search box to open recent searches.
+Select a term to search for it, use its trash icon to remove it, or choose
+**Clear search history** at the bottom. Removing the active term clears
+the search. **Manage search history** provides the same controls when
+JavaScript is disabled.
 
 Use **Add host** below the Hosts list to create a host. Enter its hostname,
 first interface name, and MAC address. Use **Add another interface** to

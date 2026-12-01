@@ -256,12 +256,14 @@ def test_catalog_views_are_saved_explicitly_and_isolated_by_account(tmp_path: Pa
     history = request("action=hosts").body
     assert b'aria-controls="catalog-search-history"' in history
     assert history.index(b'data-history-term="FIRST"') < history.index(b'data-history-term="second &quot;&lt;tag&gt;&quot;"')
-    assert b'aria-label="Remove FIRST"' in history and b"Clear all search history" in history
-    assert b'id="catalog-search-history"' not in request("action=hosts", other).body
+    assert b'id="search-history-toggle"' in history and b'id="catalog-search-history" hidden' in history
+    assert b'aria-label="Remove FIRST"' in history and b"&#128465;" in history and b"Clear search history" in history
+    empty_history = request("action=hosts", other).body
+    assert b"No previous searches." in empty_history and b'data-history-term="FIRST"' not in empty_history
     fresh_view = view_form(query)
     assert request("action=save_catalog_view", method="POST", body=fresh_view).status == "303 See Other"
     assert json.loads(preference.read_bytes())["search_history"] == ["FIRST", 'second "<tag>"']
-    popup = request("action=hosts&provisioning_state=staged&q=beta").body
+    popup = request("action=hosts&provisioning_state=staged&q=FIRST").body
     remove_form = popup.split(b'action="?action=search_history_update">', 1)[1].split(b"</form>", 1)[0]
     remove = urlencode({
         key.decode(): html.unescape(value.decode())
@@ -272,7 +274,7 @@ def test_catalog_views_are_saved_explicitly_and_isolated_by_account(tmp_path: Pa
     removed = request("action=search_history_update", method="POST", body=remove)
     assert removed.status == "303 See Other"
     returned = dict(removed.headers)["Location"]
-    assert "provisioning_state=staged" in returned and "q=beta" in returned and "history_open=1" in returned
+    assert "provisioning_state=staged" in returned and "q=&" in returned and "FIRST" not in returned
     assert json.loads(preference.read_bytes())["search_history"] == ['second "<tag>"']
     assert request("action=search_history_update", method="POST", body=remove).status == "409 Conflict"
     manage = request("action=search_history").body
