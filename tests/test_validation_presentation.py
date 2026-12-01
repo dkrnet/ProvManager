@@ -76,7 +76,7 @@ def test_validation_filters_by_severity_and_resource(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     no_warnings = _request(config, "severity=warning")
-    assert b"0 matching finding(s)" in no_warnings.body
+    assert b'<div class="list-summary"><span>0 matching finding(s)</span></div><table>' in no_warnings.body
     assert b"No validation findings match" in no_warnings.body
     matching = _request(config, "severity=error&resource=bad_name")
     assert b"matching finding(s)" in matching.body

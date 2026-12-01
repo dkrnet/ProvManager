@@ -68,6 +68,8 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert b"&lt;editor&gt;" in result.body
     assert b"<td><editor></td>" not in result.body and b"invalid log data" not in result.body
     assert b"1 unreadable or unsupported log entries" in result.body
+    assert b'<div class="list-summary"><span>3 matching audit event(s)</span><form class="pagination"' in result.body
+    assert b'</form></div><table>' in result.body
     page_two = _dispatch("action=audit&page=2", auditor, config)
     assert b"revision-a" in page_two.body and b"secret details" not in page_two.body
     assert page_two.body.count(b'<option value="2" selected>2</option>') == 2

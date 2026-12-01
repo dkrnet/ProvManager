@@ -1993,6 +1993,10 @@ def _page_number(raw_value: str, page_count: int) -> int:
     return min(max(requested, 1), max(page_count, 1))
 
 
+def _matching_count(count: int, label: str, pagination: str = "") -> str:
+    return f'<div class="list-summary"><span>{count} matching {label}</span>{pagination}</div>'
+
+
 def _pagination_controls(action, page, page_count, filters):
     preserved = {key: value for key, value in filters.items() if value}
     links = []
@@ -2122,11 +2126,10 @@ def _audit_page(config, params):
         columns = (timestamp.isoformat(), actor, action, f"{resource} {', '.join(targets)}", AUDIT_OUTCOMES[outcome], summary)
         rows.append("<tr>" + "".join(f"<td>{html.escape(value)}</td>" for value in columns) + "</tr>")
     headings = "".join(f'<th scope="col">{label}</th>' for label in ("Timestamp (UTC)", "Actor", "Action", "Resource", "Outcome", "Description"))
-    result = f'<div class="list-summary"><span>{len(matches)} matching audit event(s).</span>{pagination}</div>'
-    if skipped:
-        result += f'<p>{skipped} unreadable or unsupported log entries were skipped.</p>'
+    notice = f'<p>{skipped} unreadable or unsupported log entries were skipped.</p>' if skipped else ""
+    result = _matching_count(len(matches), "audit event(s)", pagination)
     return (
-        "".join(controls) + result
+        "".join(controls) + notice + result
         + f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>' + pagination,
         "200 OK",
     )
@@ -2241,7 +2244,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
     page_controls = _pagination_controls(
         action, page, page_count, {"sort": selected_sort, "direction": direction, "q": query, "enabled": enabled_filter}
     )
-    summary = '<div class="list-summary"><span>{} matching record(s)</span>{}</div>'.format(len(sorted_records), page_controls)
+    summary = _matching_count(len(sorted_records), "record(s)", page_controls)
     footer = page_controls
     if can_add_record and action in CATALOG_ADD_LINKS:
         create_action, label = CATALOG_ADD_LINKS[action]
@@ -2454,8 +2457,8 @@ def _findings_table(findings: List[Finding], params: Mapping[str, List[str]], ca
     )
     if not rows:
         rows = '<tr><td colspan="3">No validation findings match the selected filters.</td></tr>'
-    return '<p>Read-only validation; no files were changed.</p>{}{}<p>{} matching finding(s)</p><table><thead><tr><th scope="col">Severity</th><th scope="col">Resource</th><th scope="col">Finding</th></tr></thead><tbody>{}</tbody></table>'.format(
-        summary, controls, len(filtered), rows
+    return '<p>Read-only validation; no files were changed.</p>{}{}{}<table><thead><tr><th scope="col">Severity</th><th scope="col">Resource</th><th scope="col">Finding</th></tr></thead><tbody>{}</tbody></table>'.format(
+        summary, controls, _matching_count(len(filtered), "finding(s)"), rows
     )
 
 
