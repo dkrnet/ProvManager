@@ -123,8 +123,8 @@ stays in place. On success the previous include is backed up as
 `dhcp-reservations-*.bak` under `LOCK_DIR`. Reload the service manually.
 [ISC DHCP configuration test documentation](https://kb.isc.org/docs/isc-dhcp-44-manual-pages-dhcpd)
 
-For temporary troubleshooting, set `DHCP_VALIDATOR_VERBOSE=true` in the site
-configuration and retry Apply. The error page shows up to 8 KiB of combined
+`DHCP_VALIDATOR_VERBOSE` defaults to `false`. To troubleshoot a validation
+failure, set it to `true` in the site configuration and retry Apply. The error page shows up to 8 KiB of combined
 validator output and the command to rerun the test. A rejected configuration
 and its proposed reservations are kept in a private `dhcp-validation-*`
 directory under `LOCK_DIR`. They may contain configuration text. Remove

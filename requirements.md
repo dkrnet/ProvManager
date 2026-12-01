@@ -57,7 +57,7 @@ The following names define the application's configuration and defaults. Constan
 | `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Main DHCP configuration, with an administrator-managed include |
 | `DHCP_HOSTS_FILE` | `/etc/dhcp/provmanager-hosts.conf` | Separate target for generated host reservations |
 | `DHCP_VALIDATOR_FILE` | empty | Absolute path to the ISC DHCP executable used for configuration testing |
-| `DHCP_VALIDATOR_VERBOSE` | `False` | Temporary troubleshooting option to show bounded validator output to authorized DHCP Apply users |
+| `DHCP_VALIDATOR_VERBOSE` | `False` | Show bounded validator output to authorized DHCP Apply users and retain rejected candidates for troubleshooting |
 | `ENABLE_DHCP_APPLY` | `False` | Allow direct, confirmed installation of the managed DHCP reservations include |
 | `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Kickstart source/generated files |
 | `ANSIBLE_ROOT` | `/data/provisioning/ansible/` | Approved Ansible content root |
