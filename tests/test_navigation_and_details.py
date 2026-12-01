@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 import pytest
 
 import provmanager
-from provmanager import Config, Finding, Identity, ROLE_CAPABILITIES, dispatch, load_catalog
+from provmanager import Config, Finding, Identity, ROLE_CAPABILITIES, dispatch, load_catalog, load_config
 
 
 def _config(tmp_path: Path) -> Config:
@@ -42,6 +42,37 @@ def test_viewer_navigation_excludes_privileged_destinations(tmp_path: Path) -> N
     assert b">Inventory preview</a>" not in response.body
     assert b">Settings</a>" not in response.body
     assert b">Audit Log</a>" not in response.body
+
+
+def test_settings_shows_effective_values_and_limits_sensitive_details(tmp_path: Path) -> None:
+    conf = tmp_path / "site.conf"
+    conf.write_text(
+        "LIST_PAGE_SIZE=50\nMAX_TEMPLATE_BYTES=bad\nDHCP_VALIDATOR_FILE=/test/dhcpd\n"
+        "AUTH_FORM_ACTION=/internal-<login>\nHOSTS_FILE=/test/hosts.yaml\n",
+        encoding="utf-8",
+    )
+    overrides = set()
+    config, _ = load_config(str(conf), overridden=overrides)
+
+    def request(role, method="GET"):
+        identity = Identity("test", "Test", frozenset({role}), ROLE_CAPABILITIES[role])
+        return dispatch({"QUERY_STRING": "action=settings", "REMOTE_USER": "test", "REQUEST_METHOD": method},
+                        config=config, identity_resolver=lambda username, active: identity,
+                        config_overrides=frozenset(overrides))
+
+    admin = request("application_admin")
+    assert admin.status == "200 OK"
+    assert b"LIST_PAGE_SIZE</code></th><td><code>50</code></td><td>Site configuration</td>" in admin.body
+    assert b"MAX_TEMPLATE_BYTES</code></th><td><code>1048576</code></td><td>Default</td>" in admin.body
+    assert b"/test/dhcpd" in admin.body and b"/internal-&lt;login&gt;" in admin.body
+    for role in ("application_auditor", "provisioning_admin"):
+        response = request(role)
+        assert b"/test/hosts.yaml" in response.body
+        assert b"/test/dhcpd" not in response.body and b"/internal-" not in response.body
+    user = request("provisioning_user")
+    assert b"LIST_PAGE_SIZE" in user.body and b"HOSTS_FILE" not in user.body
+    assert request("provisioning_viewer").status == "403 Forbidden"
+    assert request("application_admin", "POST").status == "405 Method Not Allowed"
 
 
 def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:

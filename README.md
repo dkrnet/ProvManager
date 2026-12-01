@@ -280,6 +280,13 @@ events newest first. Filter by UTC dates, actor, action, resource, or
 outcome. The CGI account needs read permission on `AUDIT_LOG_FILE` for this
 page. Rotate the log as part of regular administration.
 
+### View effective settings
+
+Open **Settings** to see effective values, their descriptions, and whether
+they came from the site configuration or built-in defaults. The page uses
+your role to determine which settings to display. To change a value, edit
+the site configuration file.
+
 ## Safety and reliability
 
 The design requires:

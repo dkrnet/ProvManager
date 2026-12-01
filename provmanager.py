@@ -1551,7 +1551,8 @@ def _unquote(value: str) -> str:
     return value.split(" #", 1)[0].strip()
 
 
-def load_config(path: Optional[str] = None, defaults: Optional[Config] = None) -> Tuple[Config, Tuple[str, ...]]:
+def load_config(path: Optional[str] = None, defaults: Optional[Config] = None, *,
+                overridden: Optional[set] = None) -> Tuple[Config, Tuple[str, ...]]:
     """Load supported KEY=value settings without evaluating file content."""
     config = defaults or Config()
     config_path = path if path is not None else config.site_config_file
@@ -1604,6 +1605,8 @@ def load_config(path: Optional[str] = None, defaults: Optional[Config] = None) -
             diagnostics.append("Ignored invalid value for {}.".format(key.strip()))
             continue
         updates[field_name] = parsed
+    if overridden is not None:
+        overridden.update(updates)
     return replace(config, **updates), tuple(diagnostics)
 
 
@@ -2151,6 +2154,81 @@ def _audit_page(config, params):
         "".join(controls) + notice + result
         + f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>' + pagination,
         "200 OK",
+    )
+
+
+def _settings_page(config: Config, identity: Identity, overridden: Optional[FrozenSet[str]]) -> str:
+    descriptions = {
+        "list_page_size": "Default number of records displayed per page.",
+        "search_history_limit": "Configured limit for saved searches.",
+        "max_description_chars": "Maximum length of a catalog description.",
+        "max_template_bytes": "Maximum size of a template source or rendered file.",
+        "enable_dhcp_apply": "Allows authorized users to apply DHCP reservations.",
+        "enable_kickstart_publish": "Allows authorized users to publish Kickstart files.",
+        "enable_boot_publish": "Allows authorized users to publish UEFI boot files.",
+        "enable_inventory_publish": "Allows authorized users to publish the full Ansible inventory.",
+        "enable_service_reload": "Reserved setting. Service reload is manual in this release.",
+        "enable_provisioning_execution": "Reserved setting. Ansible execution is manual in this release.",
+        "publish_verbose": "Shows file-save diagnostics to authorized users.",
+        "site_config_file": "Default site configuration path.",
+        "hosts_file": "Canonical host catalog.",
+        "installers_file": "Installer catalog.",
+        "roles_file": "Ansible role catalog.",
+        "templates_file": "Template catalog.",
+        "audit_log_file": "Append-only operational audit log.",
+        "installer_roots": "Approved roots for installer trees and ISO images.",
+        "tftp_root": "UEFI boot assets and published GRUB configurations.",
+        "dhcp_config_file": "Administrator-managed ISC DHCP configuration.",
+        "dhcp_hosts_file": "Managed include for DHCP reservations.",
+        "dhcp_validator_file": "ISC DHCP executable for checking candidate configurations.",
+        "kickstart_root": "Kickstart sources and published host files.",
+        "ansible_root": "Approved root for Ansible roles and inventory.",
+        "inventory_output_file": "Destination for the published Ansible inventory.",
+        "generated_output_dir": "Private destination for staged deployments.",
+        "lock_dir": "Stable locks and publication records.",
+        "backup_dir": "Private recovery copies of managed files.",
+        "per_user_config_dir": "Configured directory for user preferences.",
+        "pm_admins_group": "Group for Application Admins.",
+        "pm_auditors_group": "Group for Application Auditors.",
+        "pm_prvadmins_group": "Group for Provisioning Admins.",
+        "pm_prvusers_group": "Group for Provisioning Users.",
+        "pm_viewers_group": "Group for Provisioning Viewers.",
+        "banner_file": "Optional site banner image.",
+        "banner_dimensions": "Optional banner dimensions.",
+        "favicon_mime_type": "Media type of the embedded favicon.",
+        "auth_form_action": "Apache sign-in form destination.",
+        "auth_form_username_field": "Apache sign-in username field.",
+        "auth_form_password_field": "Apache sign-in password field name.",
+        "auth_form_location_field": "Apache sign-in return-location field.",
+        "auth_form_default_location": "Default destination after sign-in.",
+        "logout_url": "Apache sign-out destination.",
+    }
+    can_administer = "settings_write" in identity.capabilities
+    can_inspect = bool(identity.capabilities & {"settings_write", "audit_read", "apply"})
+    defaults = Config()
+    rows = []
+    for name, description in descriptions.items():
+        if not can_inspect and name not in _INT_FIELDS | _BOOL_FIELDS:
+            continue
+        if not can_administer and (name == "dhcp_validator_file" or name.startswith("auth_form_")):
+            continue
+        value = getattr(config, name)
+        customized = value != getattr(defaults, name) if overridden is None else name in overridden
+        source = "Site configuration" if customized else "Default"
+        if isinstance(value, bool):
+            display = str(value).lower()
+        elif isinstance(value, tuple):
+            display = ", ".join(value) or "—"
+        else:
+            display = str(value) if value != "" else "—"
+        rows.append(
+            f'<tr><th scope="row"><code>{name.upper()}</code></th><td><code>{html.escape(display)}</code></td>'
+            f'<td>{source}</td><td>{html.escape(description)}</td></tr>'
+        )
+    return (
+        '<table><thead><tr><th scope="col">Setting</th><th scope="col">Effective value</th>'
+        '<th scope="col">Source</th><th scope="col">Description</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>'
     )
 
 
@@ -4763,6 +4841,8 @@ def dispatch(
     body: bytes = b"",
     config: Optional[Config] = None,
     identity_resolver: Callable[[str, Config], Optional[Identity]] = resolve_identity,
+    *,
+    config_overrides: Optional[FrozenSet[str]] = None,
 ) -> Response:
     """Dispatch an authenticated CGI request."""
     active = config or Config()
@@ -4828,6 +4908,13 @@ def dispatch(
             return replace(response, headers=response.headers + (("Allow", "GET"),))
         content, status = _audit_page(active, params)
         return _html_response("Audit Log", content, status, public=False, identity=identity, config=active)
+    if action == "settings":
+        if environ.get("REQUEST_METHOD", "GET") != "GET":
+            response = _html_response("Settings", "<p>This action requires GET.</p>", "405 Method Not Allowed",
+                                      public=False, identity=identity, config=active)
+            return replace(response, headers=response.headers + (("Allow", "GET"),))
+        return _html_response("Settings", _settings_page(active, identity, config_overrides),
+                              public=False, identity=identity, config=active)
     if action == "deployment_review":
         title = "Coordinated deployment review"
         if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
@@ -5156,7 +5243,8 @@ def dispatch(
 
 def run_cgi(environ: Optional[Mapping[str, str]] = None) -> bytes:
     source = os.environ if environ is None else environ
-    config, _diagnostics = load_config(source.get("PROVMANAGER_CONFIG"))
+    overridden = set()
+    config, _diagnostics = load_config(source.get("PROVMANAGER_CONFIG"), overridden=overridden)
     body = b""
     if environ is None and source.get("REQUEST_METHOD") == "POST":
         length = source.get("CONTENT_LENGTH", "")
@@ -5164,7 +5252,7 @@ def run_cgi(environ: Optional[Mapping[str, str]] = None) -> bytes:
             action = _query_value(parse_qs(source.get("QUERY_STRING", "")), "action")
             limit = _template_source_form_limit(config) if action == "template_source_update" else HOST_FORM_LIMIT
             body = sys.stdin.buffer.read(min(int(length), limit + 1))
-    return dispatch(source, body=body, config=config).to_cgi()
+    return dispatch(source, body=body, config=config, config_overrides=frozenset(overridden)).to_cgi()
 
 
 # Keep the embedded image after executable source; production icons can be much larger.
