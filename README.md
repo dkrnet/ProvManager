@@ -139,37 +139,14 @@ the directory and its contents so the replacement inherits the same type.
 This example uses `/var/lib/provmanager-dhcp`, the CGI domain
 `httpd_sys_script_t`, and the ISC DHCP domain `dhcpd_t`. Confirm the domains
 on your host using `ps -eZ` or the `scontext` in an AVC denial before installing
-the policy. Save the following as `provmanager_dhcp_include.te`.
-
-```te
-module provmanager_dhcp_include 1.0;
-
-require {
-    type httpd_sys_script_t;
-    type dhcpd_t;
-    attribute file_type;
-    class dir { add_name getattr open read remove_name search write };
-    class file { create getattr open read rename setattr unlink write };
-}
-
-type provmanager_dhcp_include_t;
-typeattribute provmanager_dhcp_include_t file_type;
-
-allow httpd_sys_script_t provmanager_dhcp_include_t:dir {
-    add_name getattr open read remove_name search write
-};
-allow httpd_sys_script_t provmanager_dhcp_include_t:file {
-    create getattr open read rename setattr unlink write
-};
-allow dhcpd_t provmanager_dhcp_include_t:dir { getattr search };
-allow dhcpd_t provmanager_dhcp_include_t:file { getattr open read };
-```
+the [example policy](provmanager-dhcp-include.te.example).
 
 Build and install the policy, then label the precreated include directory.
 Use the same base name for the module and the compiler output file.
 
 ```bash
 sudo dnf install checkpolicy selinux-policy-devel policycoreutils-python-utils
+cp provmanager-dhcp-include.te.example provmanager_dhcp_include.te
 checkmodule -M -m -o provmanager_dhcp_include.mod provmanager_dhcp_include.te
 semodule_package -o provmanager_dhcp_include.pp -m provmanager_dhcp_include.mod
 sudo semodule -i provmanager_dhcp_include.pp

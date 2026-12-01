@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+module provmanager_dhcp_include 1.0;
+
+require {
+    type httpd_sys_script_t;
+    type dhcpd_t;
+    type dhcp_etc_t;
+    attribute file_type;
+    class dir { add_name getattr open read remove_name search write };
+    class file { create getattr open read ioctl rename setattr unlink write };
+}
+
+type provmanager_dhcp_include_t;
+typeattribute provmanager_dhcp_include_t file_type;
+
+allow httpd_sys_script_t provmanager_dhcp_include_t:dir {
+    add_name getattr open read remove_name search write
+};
+
+allow httpd_sys_script_t provmanager_dhcp_include_t:file {
+    create getattr open read ioctl rename setattr unlink write
+};
+
+allow httpd_sys_script_t dhcp_etc_t:dir {
+    getattr open read search
+};
+
+allow httpd_sys_script_t dhcp_etc_t:file {
+    getattr open read
+};
+
+allow dhcpd_t provmanager_dhcp_include_t:dir { getattr search };
+allow dhcpd_t provmanager_dhcp_include_t:file { getattr open read };

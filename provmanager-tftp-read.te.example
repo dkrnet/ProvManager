@@ -12,7 +12,7 @@ require {
     type tftpdir_rw_t;
 
     class dir { getattr open read search };
-    class file { getattr open read };
+    class file { getattr open read ioctl };
     class lnk_file { getattr read };
 }
 
@@ -21,7 +21,7 @@ allow httpd_sys_script_t tftpdir_rw_t:dir {
 };
 
 allow httpd_sys_script_t tftpdir_rw_t:file {
-    getattr open read
+    getattr open read ioctl
 };
 
 allow httpd_sys_script_t tftpdir_rw_t:lnk_file {
