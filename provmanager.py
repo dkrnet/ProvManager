@@ -1551,6 +1551,18 @@ _TRUE = frozenset({"true", "yes", "1", "on"})
 _FALSE = frozenset({"false", "no", "0", "off"})
 
 
+def _valid_banner_url(value: str) -> bool:
+    if not value or "\\" in value or any(character.isspace() or not character.isprintable() for character in value):
+        return False
+    try:
+        url = urlsplit(value)
+        if url.scheme:
+            return url.scheme in {"https", "http"} and bool(url.hostname) and url.username is None and url.password is None
+        return value.startswith("/") and not value.startswith("//")
+    except ValueError:
+        return False
+
+
 def _unquote(value: str) -> str:
     value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
@@ -1609,6 +1621,10 @@ def _config_updates(lines):
                     raise ValueError
             elif field_name == "banner_dimensions":
                 if value and not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", value):
+                    raise ValueError
+                parsed = value
+            elif field_name == "banner_file":
+                if value and not _valid_banner_url(value):
                     raise ValueError
                 parsed = value
             elif field_name in _PATH_FIELDS and value and not os.path.isabs(value):
@@ -1873,6 +1889,16 @@ def _html_page(title: str, content: str, public: bool = True, identity: Optional
     footer = "" if public else '<footer>ProvManager {}</footer>'.format(html.escape(PROVMANAGER_VERSION))
     welcome = ""
     navigation = ""
+    banner = "<header>ProvManager</header>"
+    if config is not None and _valid_banner_url(config.banner_file):
+        dimensions = re.fullmatch(r"([1-9][0-9]*)x([1-9][0-9]*)", config.banner_dimensions)
+        size = f' width="{dimensions[1]}" height="{dimensions[2]}"' if dimensions else ""
+        aspect = f";aspect-ratio:{dimensions[1]}/{dimensions[2]}" if dimensions else ""
+        banner = (
+            '<header style="height:auto;background:none;padding:0">'
+            f'<img src="{html.escape(config.banner_file, quote=True)}" alt="ProvManager"{size} '
+            f'style="display:block;max-width:100%;height:auto{aspect}"></header>'
+        )
     if identity is not None:
         logout_url = config.logout_url if config is not None else Config().logout_url
         welcome = '<p class="welcome">Welcome, <strong>{}</strong> (<a href="{}">Logout</a>)</p>'.format(
@@ -1883,8 +1909,8 @@ def _html_page(title: str, content: str, public: bool = True, identity: Optional
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{0} · ProvManager</title><link rel="icon" href="?action=favicon">
 <style>body{{font-family:system-ui,sans-serif;margin:2rem;line-height:1.45}}header{{height:35px;background:linear-gradient(90deg,#E6E9EF,transparent);color:#7b8290;padding:.5rem 1rem}}main{{max-width:70rem;margin:1.5rem auto}}.utility-row{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.welcome{{margin:.5rem 0}}.catalog-search{{display:flex;justify-content:flex-end;align-items:center;font-size:.9rem}}.visually-hidden{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}}.status-filter label,.validation-filter label{{display:inline;margin:0}}.status-filter,.validation-filter{{display:flex;justify-content:flex-start;align-items:center;gap:.4rem;font-size:.9rem;margin-bottom:.6rem}}nav{{display:flex;gap:.8rem;flex-wrap:wrap}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}th,td{{padding:.4rem;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}}.list-summary{{display:flex;justify-content:space-between;align-items:center;gap:1rem;font-size:.82rem}}.pagination{{font-size:.82rem;text-align:right;margin:.5rem 0}}.pagination select{{font-size:inherit;padding:.1rem .25rem}}.finding-summary{{display:flex;gap:.75rem;flex-wrap:wrap;margin:.75rem 0}}.severity{{display:inline-block;padding:.1rem .4rem;border-radius:.25rem;font-size:.78rem;font-weight:600}}.severity-error{{background:#f8d7da;color:#842029}}.severity-warning{{background:#fff3cd;color:#664d03}}.severity-information{{background:#cff4fc;color:#055160}}label{{display:block;margin-top:.8rem}}input{{padding:.4rem}}footer{{text-align:center;color:#667;margin-top:3rem}}</style></head>
-<body><header>ProvManager</header><main><div class="utility-row">{3}{5}</div>{4}<h1>{0}</h1>{1}</main>{2}</body></html>""".format(
-        html.escape(title), content, footer, welcome, navigation, top_controls
+<body>{6}<main><div class="utility-row">{3}{5}</div>{4}<h1>{0}</h1>{1}</main>{2}</body></html>""".format(
+        html.escape(title), content, footer, welcome, navigation, top_controls, banner
     )
     return document.encode("utf-8")
 
@@ -3161,7 +3187,7 @@ def _login(config: Config) -> Response:
         location=html.escape(config.auth_form_location_field, quote=True),
         destination=html.escape(config.auth_form_default_location, quote=True),
     )
-    return _html_response("Login", content)
+    return _html_response("Login", content, config=config)
 
 
 HOST_FORM_LIMIT = 1024 * 1024
@@ -5638,7 +5664,7 @@ def dispatch(
     if action in messages:
         title, message, show_login_link = messages[action]
         login_link = ' <a href="?action=login">Return to login</a>.' if show_login_link else ""
-        return _html_response(title, "<p>{}{}</p>".format(html.escape(message), login_link))
+        return _html_response(title, "<p>{}{}</p>".format(html.escape(message), login_link), config=active)
     if not user:
         location = "?action=login"
         return Response("303 See Other", (("Location", location), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Authentication required.\n")

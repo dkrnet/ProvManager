@@ -89,6 +89,11 @@ Python 3.13 is not part of the initial supported runtime range because the stand
 | Per-user preferences | `/data/provisioning/user-config/` |
 | Audit log | `/var/log/provmanager/audit.log` |
 | EFI/TFTP root | `/var/lib/tftpboot/efi/` |
+
+To use a custom banner, set `BANNER_FILE` to the image's browser URL, such as
+`/images/provmanager-banner.png` on the same Apache site or a full HTTPS URL.
+Set `BANNER_DIMENSIONS=750x50` for a 750 × 50 image. The custom image replaces
+the default gradient and title in the banner area.
 | Main DHCP configuration | `/etc/dhcp/dhcpd.conf` |
 | DHCP reservations file | `/etc/dhcp/provmanager-hosts.conf` |
 

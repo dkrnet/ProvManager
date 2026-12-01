@@ -46,6 +46,23 @@ def test_configuration_rejects_relative_installer_root(tmp_path: Path) -> None:
     assert diagnostics == ("Ignored invalid value for INSTALLER_ROOTS.",)
 
 
+def test_banner_accepts_web_paths_and_replaces_fallback(tmp_path: Path) -> None:
+    path = tmp_path / "provmanager.conf"
+    for url in ("/images/banner.png", "https://example.test/banner.png"):
+        path.write_text(f"BANNER_FILE={url}\nBANNER_DIMENSIONS=750x50\n", encoding="utf-8")
+        config, diagnostics = load_config(str(path))
+        assert not diagnostics
+        for query in ("action=login", "action=login_failed"):
+            response = dispatch({"QUERY_STRING": query}, config=config)
+            assert f'<img src="{url}" alt="ProvManager" width="750" height="50"'.encode() in response.body
+            assert b'<header style="height:auto;background:none;padding:0">' in response.body
+            assert b"<header>ProvManager</header>" not in response.body
+    path.write_text("BANNER_FILE=javascript:alert(1)\n", encoding="utf-8")
+    config, diagnostics = load_config(str(path))
+    assert diagnostics == ("Ignored invalid value for BANNER_FILE.",)
+    assert b"<header>ProvManager</header>" in dispatch({"QUERY_STRING": "action=login"}, config=config).body
+
+
 def test_default_request_without_user_shows_login() -> None:
     response = dispatch({"QUERY_STRING": ""})
     assert response.status == "200 OK"
