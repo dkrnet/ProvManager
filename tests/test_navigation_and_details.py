@@ -41,6 +41,66 @@ def test_viewer_navigation_excludes_privileged_destinations(tmp_path: Path) -> N
     assert b">Audit Log</a>" not in response.body
 
 
+def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path) -> None:
+    tftp = tmp_path / "tftp"
+    tftp.mkdir()
+    for name in ("vmlinuz", "initrd.img", "boot.efi"):
+        (tftp / name).touch()
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    config = replace(_config(tmp_path), tftp_root=str(tftp), lock_dir=str(tmp_path), audit_log_file=str(audit))
+    catalog = Path(config.installers_file)
+    original = catalog.read_bytes()
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+
+    def request(action, method="GET", record_id="", data=None, identity=admin):
+        return dispatch(
+            {"QUERY_STRING": urlencode({"action": action, "id": record_id}), "REMOTE_USER": identity.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            urlencode(data or {}).encode(), config, lambda username, active: identity,
+        )
+
+    def confirmation(response):
+        assert response.status == "200 OK"
+        return {
+            field: re.search(fr'name="{field}" value="([0-9a-f]+)"'.encode(), response.body)[1].decode()
+            for field in ("revision", "csrf")
+        }
+
+    assert b"Add installer" in request("installers").body
+    assert request("installer_create", identity=viewer).status.startswith("403")
+    create = request("installer_create")
+    record_id = re.search(rb'action=installer_create_submit&amp;id=([0-9a-f-]+)', create.body)[1].decode()
+    fields = {
+        **confirmation(create), "name": "Network installer", "description": "", "os_family": "Rocky",
+        "os_version": "9", "source_type": "network", "source_path": "https://example.test/os/",
+        "iso_path": "", "kernel_path": "vmlinuz", "initrd_path": "initrd.img", "efi_path": "boot.efi",
+        "kickstart_path": "", "stage2_path": "",
+    }
+    assert request("installer_create_submit", record_id=record_id).status.startswith("405")
+    assert request("installer_create_submit", "POST", record_id, {**fields, "csrf": "0" * 64}).status.startswith("403")
+    invalid = request("installer_create_submit", "POST", record_id, {**fields, "kernel_path": "/vmlinuz"})
+    assert invalid.status.startswith("400") and b"kernel path must be relative" in invalid.body
+    assert catalog.read_bytes() == original and not audit.read_bytes()
+    created = request("installer_create_submit", "POST", record_id, fields)
+    assert ("Location", f"?action=installer_view&id={record_id}") in created.headers
+    first, = load_catalog(str(catalog))
+    assert first["id"] == record_id and first["created_by"] == "admin"
+    assert first["boot_modes"] == ["uefi"] and first["architecture"] == "x86_64"
+    assert b"Edit installer" in request("installer_view", record_id=record_id).body
+    edit = request("installer_edit", record_id=record_id)
+    assert b'value="Network installer"' in edit.body
+    edit_fields = {**fields, **confirmation(edit), "name": "Renamed installer"}
+    assert request("installer_update", "POST", record_id, edit_fields).status.startswith("303")
+    updated, = load_catalog(str(catalog))
+    assert updated["name"] == "Renamed installer"
+    assert updated["id"] == first["id"] and updated["created_at"] == first["created_at"]
+    assert request("installer_update", "POST", record_id, edit_fields).status.startswith("409")
+    assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 4
+
+
 def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_path: Path, monkeypatch) -> None:
     config = _config(tmp_path)
     hosts = [

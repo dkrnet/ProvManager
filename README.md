@@ -389,6 +389,19 @@ sudo semodule -r provmanager_tftp_read
 
 Use `sudo semodule -r provmanager_tftp` to remove the publishing module.
 
+### Installer editing
+
+Provisioning Admins and Application Admins can use **Installers → Add
+installer** or open an installer and select **Edit installer**. For a Tree
+or Network source, enter the path or URL in **Tree path or network URL**.
+For an ISO source, use **ISO path**. Enter the kernel, initrd, and EFI paths
+relative to `TFTP_ROOT`. The editor saves x86_64 and UEFI settings and
+validates the record before writing it.
+
+The CGI account needs permission to replace the existing `INSTALLERS_FILE`
+in its parent directory and to write to `LOCK_DIR` and the audit log.
+Installer editing uses the same CSRF secret as host editing.
+
 ### Host editing
 
 Use **Add host** below the Hosts list to create a host. Enter its hostname,

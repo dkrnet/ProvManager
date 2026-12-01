@@ -91,6 +91,10 @@ ACTION_CAPABILITIES = {
     "host_restore": "hosts_write",
     "installers": "catalogs_read",
     "installer_view": "catalogs_read",
+    "installer_create": "catalogs_write",
+    "installer_create_submit": "catalogs_write",
+    "installer_edit": "catalogs_write",
+    "installer_update": "catalogs_write",
     "roles": "catalogs_read",
     "role_view": "catalogs_read",
     "templates": "catalogs_read",
@@ -239,6 +243,8 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "kickstart_publish_submit": "Kickstart publish",
             "boot_publish_submit": "UEFI boot configuration publish",
             "inventory_publish_submit": "Ansible inventory publish",
+            "installer_create_submit": "Installer creation",
+            "installer_update": "Installer edit",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1046,7 +1052,8 @@ def _prepare_host_update(
     return updated
 
 
-def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Finding]]:
+def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = None, *,
+                                installer_payload: Optional[bytes] = None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Finding]]:
     """Return the catalog records and the findings for those exact records."""
     catalogs = {}
     locations = {}
@@ -1063,11 +1070,12 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
         findings.append(finding)
 
     findings = []
+    overrides = {"hosts": host_payload, "installers": installer_payload}
     for action, (title, path_field, _sort, _columns) in CATALOG_ACTIONS.items():
         locations[action] = {}
         try:
-            if action == "hosts" and host_payload is not None:
-                catalogs[action] = _parse_catalog_document(host_payload, locations[action])["records"]
+            if overrides.get(action) is not None:
+                catalogs[action] = _parse_catalog_document(overrides[action], locations[action])["records"]
             else:
                 catalogs[action] = load_catalog(getattr(config, path_field), locations[action])
         except CatalogError as error:
@@ -2358,15 +2366,15 @@ def _host_role_picker(roles: List[str], available: Dict[str, str]) -> str:
     )
 
 
-def _open_host_audit(config: Config):
+def _open_host_audit(config: Config, catalog_file: Optional[str] = None):
     if not os.path.isabs(config.audit_log_file):
         raise OSError("Audit path must be absolute")
     flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
     audit = os.fdopen(os.open(config.audit_log_file, flags), "a", encoding="utf-8")
     try:
         audit_stat = os.fstat(audit.fileno())
-        host_stat = os.stat(config.hosts_file, follow_symlinks=False)
-        if not stat.S_ISREG(audit_stat.st_mode) or os.path.samestat(audit_stat, host_stat):
+        catalog_stat = os.stat(catalog_file or config.hosts_file, follow_symlinks=False)
+        if not stat.S_ISREG(audit_stat.st_mode) or os.path.samestat(audit_stat, catalog_stat):
             raise OSError("Audit log must be a separate regular file")
     except OSError:
         audit.close()
@@ -3102,6 +3110,160 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
         raise
 
 
+def _installer_editor(action, environ, body, record_id, config, identity):
+    creating = action in ("installer_create", "installer_create_submit")
+    submit = "installer_create_submit" if creating else "installer_update"
+    title = "Add installer" if creating else "Edit installer"
+    labels = {
+        "name": "Name", "description": "Description", "os_family": "OS family", "os_version": "OS version",
+        "source_type": "Source type", "source_path": "Tree path or network URL", "iso_path": "ISO path",
+        "kernel_path": "Kernel path", "initrd_path": "Initrd path", "efi_path": "EFI executable path",
+        "kickstart_path": "Kickstart retrieval location", "stage2_path": "Rescue stage2 location",
+    }
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    method = "POST" if action == submit else "GET"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Installer editing requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if action == "installer_create":
+        record_id = str(uuid.uuid4())
+    if not record_id:
+        return page("<p>An installer record ID is required.</p>", "400 Bad Request")
+    if creating:
+        try:
+            if str(uuid.UUID(record_id)) != record_id:
+                raise ValueError
+        except ValueError:
+            return page("<p>The installer record ID is invalid.</p>", "400 Bad Request")
+    target = config.installers_file
+    other_files = (config.hosts_file, config.roles_file, config.templates_file, config.site_config_file,
+                   config.audit_log_file, config.dhcp_config_file, config.dhcp_hosts_file, config.inventory_output_file)
+    if not os.path.isabs(target) or any(os.path.realpath(target) == os.path.realpath(path) for path in other_files if path):
+        return page("<p>INSTALLERS_FILE must be a separate, absolute catalog path.</p>", "400 Bad Request")
+    detail_url = "?" + urlencode({"action": "installer_view", "id": record_id})
+    submit_url = html.escape("?" + urlencode({"action": submit, "id": record_id}), quote=True)
+    reload_url = "?action=installer_create" if creating else "?" + urlencode({"action": "installer_edit", "id": record_id})
+    cancel_url = "?action=installers" if creating else detail_url
+
+    def form(values, revision, error=""):
+        token = _host_edit_token(secret, identity.username, record_id, revision, submit)
+        fields = []
+        for name, label in labels.items():
+            raw = values.get(name)
+            value = html.escape(raw, quote=True) if isinstance(raw, str) else ""
+            fields.append(f'<label for="{name}">{label}</label>')
+            if name == "description":
+                fields.append(f'<textarea id="{name}" name="{name}">{value}</textarea>')
+            elif name == "source_type":
+                options = "".join(
+                    f'<option value="{choice}"{" selected" if raw == choice else ""}>{text}</option>'
+                    for choice, text in (("", "Select a source type"), ("tree", "Tree"), ("iso", "ISO"), ("network", "Network"))
+                )
+                fields.append(f'<select id="{name}" name="{name}" required>{options}</select>')
+            else:
+                required = " required" if name in {"name", "kernel_path", "initrd_path", "efi_path"} else ""
+                fields.append(f'<input id="{name}" name="{name}" value="{value}"{required}>')
+        message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
+        return (
+            f'{message}<p>Architecture: x86_64. Boot mode: UEFI. Boot paths are relative to the TFTP root.</p>'
+            f'<form method="post" action="{submit_url}">'
+            f'<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="csrf" value="{token}">'
+            f'{"".join(fields)}<p><button type="submit">Save installer</button> '
+            f'<a href="{html.escape(cancel_url, quote=True)}">Cancel</a></p></form>'
+        )
+
+    if method == "GET":
+        try:
+            _, payload = _managed_file_snapshot(target, "installer catalog", create=True)
+            if payload is None:
+                raise CatalogError("The installer catalog must already exist.")
+            records = _parse_catalog_document(payload)["records"]
+        except (CatalogError, OSError):
+            return page("<p>The installer catalog could not be read. See Validation.</p>", "500 Internal Server Error")
+        record = {} if creating else next((item for item in records if item["id"] == record_id), None)
+        if record is None:
+            return page("<p>The installer was not found.</p>", "404 Not Found")
+        return page(form(record, _host_catalog_revision(payload)))
+
+    if len(body) > HOST_FORM_LIMIT:
+        return page("<p>The form is too large.</p>", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("<p>Submit the URL-encoded installer form.</p>", "415 Unsupported Media Type")
+    try:
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True,
+                          errors="strict", max_num_fields=len(labels) + 2)
+        if set(fields) != {*labels, "revision", "csrf"} or any(len(values) != 1 for values in fields.values()):
+            raise ValueError
+        revision, token = fields["revision"][0], fields["csrf"][0]
+        if not re.fullmatch(r"[0-9a-f]{64}", revision) or not re.fullmatch(r"[0-9a-f]{64}", token):
+            raise ValueError
+    except (ValueError, UnicodeError):
+        return page("<p>The installer form is invalid.</p>", "400 Bad Request")
+    if not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit)):
+        return page("<p>The installer form could not be verified.</p>", "403 Forbidden")
+    values = {name: fields[name][0].strip() if name != "description" else fields[name][0] for name in labels}
+    event_id = str(uuid.uuid4())
+    try:
+        with _open_host_audit(config, target) as audit:
+            def prepare(payload):
+                if os.stat(target, follow_symlinks=False).st_nlink != 1:
+                    raise CatalogError("The installer catalog must have only one link.")
+                document = _parse_catalog_document(payload)
+                records = document["records"]
+                record = next((item for item in records if item["id"] == record_id), None)
+                timestamp = datetime.now(timezone.utc).isoformat()
+                if creating:
+                    if record is not None:
+                        raise HostCatalogConflict("This installer already exists.")
+                    record = {"id": record_id, "enabled": True, "created_at": timestamp, "created_by": identity.username}
+                    records.append(record)
+                elif record is None:
+                    raise HostCatalogConflict("The installer no longer exists.")
+                if any(item["id"] != record_id and isinstance(item.get("name"), str)
+                       and item["name"].strip().casefold() == values["name"].casefold() for item in records):
+                    raise CatalogError("The name duplicates another installer.")
+                for name, value in values.items():
+                    if value:
+                        record[name] = value
+                    else:
+                        record.pop(name, None)
+                record.update(architecture="x86_64", boot_modes=["uefi"], updated_at=timestamp, updated_by=identity.username)
+                updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
+                _, findings = _validated_catalog_snapshot(config, installer_payload=updated)
+                errors = [item for item in findings if item.severity == "error"]
+                for item in errors:
+                    if not item.catalog or (item.catalog == "installers" and item.record_id == record_id):
+                        raise CatalogError(item.message)
+                downstream = {
+                    (item.catalog, item.record_id, item.message) for item in errors if item.catalog in {"hosts", "templates"}
+                }
+                if downstream:
+                    _, before = _validated_catalog_snapshot(config, installer_payload=payload)
+                    previous = {
+                        (item.catalog, item.record_id, item.message) for item in before if item.severity == "error"
+                    }
+                    if downstream - previous:
+                        raise CatalogError("This edit introduces validation errors on a dependent host or template.")
+                _host_edit_audit(audit, identity, event_id, record_id, "prepared", submit)
+                return updated
+
+            _replace_managed_file(target, config.lock_dir, "installers.yaml.lock", revision, prepare, "installer catalog")
+            _host_edit_audit(audit, identity, event_id, record_id, "saved", submit)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))} <a href="{html.escape(reload_url, quote=True)}">Reload form</a>.</p>', "409 Conflict")
+    except CatalogError as error:
+        return page(form(values, revision, str(error)), "400 Bad Request")
+    except OSError:
+        return page("<p>The save could not be confirmed. Check the installer catalog and audit log before retrying.</p>", "500 Internal Server Error")
+    return Response("303 See Other", (("Location", detail_url), ("Cache-Control", "no-store")), b"")
+
+
 def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
     retiring = action == "host_retire"
     title = "Retire host" if retiring else "Restore host"
@@ -3651,6 +3813,8 @@ def dispatch(
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in ("host_retire", "host_restore"):
         return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
+    if action in ("installer_create", "installer_create_submit", "installer_edit", "installer_update"):
+        return _installer_editor(action, environ, body, _query_value(params, "id"), active, identity)
     if action in ("apply", "apply_submit") and active.enable_dhcp_apply:
         return _dhcp_apply(action, environ, body, active, identity)
     if action in ("inventory_publish", "inventory_publish_submit") and active.enable_inventory_publish:
@@ -3690,6 +3854,8 @@ def dispatch(
                     finding_counts[finding.record_id] = finding_counts.get(finding.record_id, 0) + 1
         can_add_host = action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32
         content = _catalog_table(action, records, params, active, finding_counts, can_add_host)
+        if action == "installers" and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+            content += '<p><a href="?action=installer_create">Add installer</a></p>'
         if action == "hosts" and can_validate:
             content = '<p><a href="?action=dhcp_preview">DHCP preview</a></p>' + content
         if action == "roles" and {"preview", "hosts_read"}.issubset(identity.capabilities):
@@ -3740,6 +3906,9 @@ def dispatch(
                 public=False, identity=identity, config=active,
             )
         detail = _record_detail(catalog_action, record, catalogs)
+        if catalog_action == "installers" and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+            edit_query = html.escape(urlencode({"action": "installer_edit", "id": record_id}), quote=True)
+            detail = f'<p><a href="?{edit_query}">Edit installer</a></p>' + detail
         if (
             catalog_action == "hosts" and active.enable_kickstart_publish and "apply" in identity.capabilities
             and _query_value(params, "result") == "kickstart_published"
