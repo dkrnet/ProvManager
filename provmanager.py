@@ -103,6 +103,10 @@ ACTION_CAPABILITIES = {
     "role_update": "catalogs_write",
     "templates": "catalogs_read",
     "template_view": "catalogs_read",
+    "template_create": "catalogs_write",
+    "template_create_submit": "catalogs_write",
+    "template_edit": "catalogs_write",
+    "template_update": "catalogs_write",
     "operations": "operations_read",
     "preview": "preview",
     "dhcp_preview": "preview",
@@ -144,6 +148,7 @@ CATALOG_ADD_LINKS = {
     "hosts": ("host_create", "Add host"),
     "installers": ("installer_create", "Add installer"),
     "roles": ("role_create", "Add role"),
+    "templates": ("template_create", "Add template"),
 }
 
 SEARCH_FIELDS = {
@@ -257,6 +262,8 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "installer_update": "Installer edit",
             "role_create_submit": "Ansible role creation",
             "role_update": "Ansible role edit",
+            "template_create_submit": "Template creation",
+            "template_update": "Template edit",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1846,16 +1853,16 @@ def _sensitive_key(key: str) -> bool:
 TEMPLATE_VALUE_PLACEHOLDER = "<REPLACE WITH A VALUE>"
 
 
-def _editable_template_variable(name: Any, value: Any) -> bool:
+def _editable_template_variable(name: Any, value: Any, *, allow_dotted: bool = False) -> bool:
     return (
-        isinstance(name, str) and VARIABLE_NAME_PATTERN.fullmatch(name) is not None
+        isinstance(name, str) and (TEMPLATE_NAME_PATTERN if allow_dotted else VARIABLE_NAME_PATTERN).fullmatch(name) is not None
         and not _sensitive_key(name) and (value is None or isinstance(value, TEMPLATE_SCALAR_TYPES))
         and (not isinstance(value, float) or math.isfinite(value))
         and (not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value) is None)
     )
 
 
-def _parse_host_variables(text: str) -> dict:
+def _parse_template_variables(text: str, *, allow_dotted: bool = False) -> dict:
     def unique_pairs(pairs):
         result = {}
         for name, value in pairs:
@@ -1868,7 +1875,9 @@ def _parse_host_variables(text: str) -> dict:
         variables = json.loads(text.strip() or "{}", object_pairs_hook=unique_pairs)
     except (ValueError, RecursionError):
         raise CatalogError("Enter template variables as a JSON object with unique names.") from None
-    if not isinstance(variables, dict) or any(not _editable_template_variable(name, value) for name, value in variables.items()):
+    if not isinstance(variables, dict) or any(
+        not _editable_template_variable(name, value, allow_dotted=allow_dotted) for name, value in variables.items()
+    ):
         raise CatalogError("Use valid, non-sensitive variable names with text, numbers, booleans, or null.")
     return variables
 
@@ -3130,6 +3139,8 @@ def _ready_catalog_dependents(catalog, record_id, catalogs):
     ready = [host for host in catalogs["hosts"] if host.get("provisioning_state") in ("ready", "staged")]
     if catalog == "installers":
         return any(host.get("installer_id") == record_id for host in ready)
+    if catalog == "templates":
+        return any(any(host.get(field) == record_id for field in HOST_TEMPLATE_TYPES) for host in ready)
     templates_using_role = {
         template["id"] for template in catalogs["templates"]
         if isinstance(template.get("role_ids"), list) and record_id in template["role_ids"]
@@ -3145,6 +3156,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
     kind = action.partition("_")[0]
     catalog = f"{kind}s"
     installer = kind == "installer"
+    template = kind == "template"
     creating = action in (f"{kind}_create", f"{kind}_create_submit")
     submit = f"{kind}_create_submit" if creating else f"{kind}_update"
     title = f"{'Add' if creating else 'Edit'} {kind}"
@@ -3155,6 +3167,12 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
             "source_type": "Source type", "source_path": "Tree path or network URL", "iso_path": "ISO path",
             "kernel_path": "Kernel path", "initrd_path": "Initrd path", "efi_path": "EFI executable path",
             "kickstart_path": "Kickstart retrieval location", "stage2_path": "Rescue stage2 location",
+        })
+    elif template:
+        labels.update({
+            "template_type": "Template type", "content_path": "Template source path", "installer_id": "Installer",
+            "allowed_variables": "Allowed variables (one per line)", "required_variables": "Required variables (one per line)",
+            "variable_defaults": "Variable defaults (JSON object)",
         })
     else:
         labels["role_path"] = "Role path"
@@ -3196,17 +3214,25 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
 
     disable_message = (
         "Reassign the installer on Ready or Staged hosts before disabling it." if installer
+        else "Reassign the template on Ready or Staged hosts before disabling it." if template
         else "Remove the role from Ready or Staged hosts and their selected templates before disabling it."
     )
 
-    def form(values, revision, error="", dependencies=""):
+    def form(values, revision, error="", dependencies="", role_ids=None):
         token = _host_edit_token(secret, identity.username, record_id, revision, submit)
         fields = []
         for name, label in labels.items():
             raw = values.get(name)
+            if name in ("allowed_variables", "required_variables") and isinstance(raw, list):
+                raw = "\n".join(str(value) for value in raw)
+            elif name == "variable_defaults":
+                defaults = raw if isinstance(raw, dict) else {}
+                raw = json.dumps({
+                    key: value for key, value in defaults.items() if _editable_template_variable(key, value, allow_dotted=True)
+                }, indent=2, ensure_ascii=True)
             value = html.escape(raw, quote=True) if isinstance(raw, str) else ""
             fields.append(f'<label for="{name}">{label}</label>')
-            if name == "description":
+            if name in {"description", "allowed_variables", "required_variables", "variable_defaults"}:
                 fields.append(f'<textarea id="{name}" name="{name}">{value}</textarea>')
             elif name == "enabled":
                 enabled = raw is not False and raw != "false"
@@ -3215,18 +3241,50 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
                     f'<option value="true"{"" if not enabled else " selected"}>Yes</option>'
                     f'<option value="false"{"" if enabled else " selected"}>No</option></select>'
                 )
-            elif name == "source_type":
+            elif name in ("source_type", "template_type"):
+                choices = (
+                    (("", "Select a source type"), ("tree", "Tree"), ("iso", "ISO"), ("network", "Network"))
+                    if name == "source_type" else
+                    (("", "Select a template type"), ("kickstart", "Kickstart"), ("boot", "Boot"), ("ansible", "Ansible"))
+                )
                 options = "".join(
                     f'<option value="{choice}"{" selected" if raw == choice else ""}>{text}</option>'
-                    for choice, text in (("", "Select a source type"), ("tree", "Tree"), ("iso", "ISO"), ("network", "Network"))
+                    for choice, text in choices
                 )
                 fields.append(f'<select id="{name}" name="{name}" required>{options}</select>')
+            elif name == "installer_id":
+                try:
+                    installers = load_catalog(config.installers_file)
+                except CatalogError:
+                    installers = []
+                options = {"": "No installer"}
+                options.update((item["id"], str(item.get("name") or item["id"]))
+                               for item in installers if item.get("enabled", True) is not False)
+                selected = raw if isinstance(raw, str) else ""
+                if selected not in options:
+                    options[selected] = f"{selected} (unavailable)"
+                items = "".join(
+                    '<option value="{}"{}>{}</option>'.format(html.escape(key, quote=True),
+                     " selected" if key == selected else "", html.escape(text))
+                    for key, text in options.items()
+                )
+                fields.append(f'<select id="{name}" name="{name}">{items}</select>')
             else:
-                required = " required" if name in {"name", "kernel_path", "initrd_path", "efi_path", "role_path"} else ""
+                required = " required" if name in {"name", "kernel_path", "initrd_path", "efi_path", "role_path", "content_path"} else ""
                 fields.append(f'<input id="{name}" name="{name}" value="{value}"{required}>')
+        if template:
+            try:
+                roles = load_catalog(config.roles_file)
+            except CatalogError:
+                roles = []
+            selected = values.get("role_ids", []) if role_ids is None else role_ids
+            selected = [item for item in selected if isinstance(item, str)] if isinstance(selected, list) else []
+            options = {item["id"]: str(item.get("name") or item["id"]) for item in roles if item.get("enabled", True) is not False}
+            fields.append(_host_role_picker(selected, options))
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         guidance = (
             "<p>Architecture: x86_64. Boot mode: UEFI. Boot paths are relative to the TFTP root.</p>" if installer
+            else "<p>Use an existing source file inside the configured root for the template type.</p>" if template
             else "<p>Enter the absolute path to the role directory under ANSIBLE_ROOT.</p>"
         )
         return (
@@ -3265,7 +3323,10 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
         return page(f"<p>Submit the URL-encoded {kind} form.</p>", "415 Unsupported Media Type")
     try:
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True,
-                          errors="strict", max_num_fields=len(labels) + 2)
+                          errors="strict", max_num_fields=len(labels) + 2 + (HOST_ROLE_LIMIT if template else 0))
+        role_ids = fields.pop("role_ids", []) if template else []
+        if len(role_ids) > HOST_ROLE_LIMIT:
+            raise ValueError
         if set(fields) != {*labels, "revision", "csrf"} or any(len(values) != 1 for values in fields.values()):
             raise ValueError
         revision, token = fields["revision"][0], fields["csrf"][0]
@@ -3278,6 +3339,12 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
     values = {name: fields[name][0].strip() if name != "description" else fields[name][0] for name in labels}
     if values["enabled"] not in {"true", "false"}:
         return page("<p>Choose Yes or No for Enabled.</p>", "400 Bad Request")
+    defaults = {}
+    if template:
+        try:
+            defaults = _parse_template_variables(values["variable_defaults"], allow_dotted=True)
+        except CatalogError as error:
+            return page(form(values, revision, str(error), role_ids=role_ids), "400 Bad Request")
     event_id = str(uuid.uuid4())
     step = f"Open the audit log at {config.audit_log_file}"
     try:
@@ -3299,18 +3366,31 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
                 elif record is None:
                     raise HostCatalogConflict(f"The {kind} no longer exists.")
                 disabling = not creating and record.get("enabled", True) is not False and values["enabled"] == "false"
+                previous_installer = record.get("installer_id")
+                old_roles = record.get("role_ids", [])
+                old_roles = {name for name in old_roles if isinstance(name, str)} if isinstance(old_roles, list) else set()
                 if any(item["id"] != record_id and isinstance(item.get("name"), str)
                        and item["name"].strip().casefold() == values["name"].casefold() for item in records):
                     raise CatalogError(f"The name duplicates another {kind}.")
                 for name, value in values.items():
                     if name == "enabled":
                         record[name] = value == "true"
+                    elif name in ("allowed_variables", "required_variables"):
+                        record[name] = [line.strip() for line in value.splitlines() if line.strip()]
+                    elif name == "variable_defaults":
+                        existing = record.get(name, {})
+                        preserved = {
+                            key: item for key, item in existing.items() if isinstance(key, str) and _sensitive_key(key)
+                        } if isinstance(existing, dict) else {}
+                        record[name] = {**preserved, **defaults}
                     elif value:
                         record[name] = value
                     else:
                         record.pop(name, None)
                 if installer:
                     record.update(architecture="x86_64", boot_modes=["uefi"])
+                elif template:
+                    record["role_ids"] = role_ids
                 record.update(updated_at=timestamp, updated_by=identity.username)
                 updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
                 catalogs, findings = _validated_catalog_snapshot(config, catalog_payloads={catalog: updated})
@@ -3320,6 +3400,20 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
                 for item in errors:
                     if not item.catalog or (item.catalog == catalog and item.record_id == record_id):
                         raise CatalogError(item.message)
+                if template:
+                    bad = {(item.catalog, item.record_id) for item in errors}
+                    selected_installer = record.get("installer_id")
+                    if selected_installer and selected_installer != previous_installer and not any(
+                        item["id"] == selected_installer and item.get("enabled", True) is not False
+                        and ("installers", item["id"]) not in bad for item in catalogs["installers"]
+                    ):
+                        raise CatalogError("Select an enabled installer without blocking findings.")
+                    available_roles = {
+                        item["id"] for item in catalogs["roles"] if item.get("enabled", True) is not False
+                        and ("roles", item["id"]) not in bad
+                    }
+                    if set(role_ids) - old_roles - available_roles:
+                        raise CatalogError("Select enabled roles without blocking findings.")
                 downstream = {
                     (item.catalog, item.record_id, item.message) for item in errors if item.catalog in {"hosts", "templates"}
                 }
@@ -3342,7 +3436,8 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(reload_url, quote=True)}">Reload form</a>.</p>', "409 Conflict")
     except CatalogError as error:
-        return page(form(values, revision, str(error)), "400 Bad Request")
+        safe_values = {**values, "variable_defaults": defaults} if template else values
+        return page(form(safe_values, revision, str(error), role_ids=role_ids), "400 Bad Request")
     except OSError as error:
         return page(f"<p>The save could not be confirmed. Check the {kind} catalog and audit log before retrying.</p>"
                     + _file_error_detail(config, step, error), "500 Internal Server Error")
@@ -3764,7 +3859,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     try:
-        template_variables = _parse_host_variables(variables_text)
+        template_variables = _parse_template_variables(variables_text)
     except CatalogError as error:
         return page(form(hostname, description, tags, roles, references, revision,
                          str(error), interface_edits, new_nics, removed_nics), "400 Bad Request")
@@ -3917,6 +4012,7 @@ def dispatch(
     if action in (
         "installer_create", "installer_create_submit", "installer_edit", "installer_update",
         "role_create", "role_create_submit", "role_edit", "role_update",
+        "template_create", "template_create_submit", "template_edit", "template_update",
     ):
         return _catalog_editor(action, environ, body, _query_value(params, "id"), active, identity)
     if action in ("apply", "apply_submit") and active.enable_dhcp_apply:
@@ -4012,7 +4108,7 @@ def dispatch(
                 public=False, identity=identity, config=active,
             )
         detail = _record_detail(catalog_action, record, catalogs)
-        if catalog_action in ("installers", "roles") and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+        if catalog_action in ("installers", "roles", "templates") and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
             kind = catalog_action[:-1]
             edit_query = html.escape(urlencode({"action": f"{kind}_edit", "id": record_id}), quote=True)
             detail = f'<p><a href="?{edit_query}">Edit {kind}</a></p>' + detail

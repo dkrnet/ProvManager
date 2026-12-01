@@ -193,6 +193,58 @@ def test_role_editor_checks_path_and_dependents(tmp_path: Path) -> None:
     assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 4
 
 
+def test_template_editor_saves_declarations_and_ordered_roles(tmp_path: Path) -> None:
+    kickstart = tmp_path / "kickstart"
+    kickstart.mkdir()
+    source = kickstart / "source.ks"
+    source.write_text("# {{ site }}\n", encoding="utf-8")
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    config = replace(_config(tmp_path), kickstart_root=str(kickstart), ansible_root=str(tmp_path),
+                     lock_dir=str(tmp_path), audit_log_file=str(audit))
+    roles = Path(config.roles_file)
+    roles.write_text(
+        f"schema_version: 1\nrecords: [{{id: base, name: Base, role_path: '{tmp_path}'}}, "
+        f"{{id: updates, name: Updates, role_path: '{tmp_path}'}}]\n", encoding="utf-8",
+    )
+    target = Path(config.templates_file)
+    original = target.read_bytes()
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+
+    def request(action, method="GET", record_id="", data=None):
+        return dispatch(
+            {"QUERY_STRING": urlencode({"action": action, "id": record_id}), "REMOTE_USER": admin.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            urlencode(data or {}, doseq=True).encode(), config, lambda username, active: admin,
+        )
+
+    assert b'</table><div class="list-summary"><a href="?action=template_create">Add template</a>' in request("templates").body
+    create = request("template_create")
+    record_id = re.search(rb'action=template_create_submit&amp;id=([0-9a-f-]+)', create.body)[1].decode()
+    fields = {
+        field: re.search(fr'name="{field}" value="([0-9a-f]+)"'.encode(), create.body)[1].decode()
+        for field in ("revision", "csrf")
+    }
+    fields.update({
+        "name": "Setup", "description": "", "template_type": "kickstart", "content_path": str(source),
+        "installer_id": "", "enabled": "true", "allowed_variables": "site\ncount", "required_variables": "site",
+        "variable_defaults": '{"count": 0}', "role_ids": ["updates", "base"],
+    })
+    rejected = request("template_create_submit", "POST", record_id, {**fields, "allowed_variables": "count"})
+    assert rejected.status.startswith("400") and b"Every required_variables name" in rejected.body
+    assert target.read_bytes() == original and not audit.read_bytes()
+    result = request("template_create_submit", "POST", record_id, fields)
+    assert ("Location", f"?action=template_view&id={record_id}") in result.headers
+    template, = load_catalog(str(target))
+    assert template["role_ids"] == ["updates", "base"]
+    assert template["required_variables"] == ["site"] and template["variable_defaults"] == {"count": 0}
+    edit = request("template_edit", record_id=record_id)
+    assert edit.body.index(b'value="updates" checked') < edit.body.index(b'value="base" checked')
+    assert source.read_text(encoding="utf-8") == "# {{ site }}\n"
+    assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 2
+
+
 def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_path: Path, monkeypatch) -> None:
     config = _config(tmp_path)
     hosts = [

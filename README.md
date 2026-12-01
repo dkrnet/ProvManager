@@ -415,6 +415,18 @@ it, first remove it from Ready or Staged hosts and from templates they use.
 The CGI account needs permission to replace `ROLES_FILE` in its parent
 directory. The form uses the shared CSRF secret, lock directory, and audit log.
 
+### Template catalog editing
+
+Use **Templates → Add template** or **Edit template** on its detail page.
+Choose the template type and an existing source file under that type's
+configured root. Enter allowed and required variable names one per line.
+Defaults use a JSON object. Check the Ansible roles to assign and use the
+arrows to order them. Changes write to `TEMPLATES_FILE`. The CGI account
+needs permission to replace that file in its parent directory.
+
+The editor validates declarations against the source file. It leaves the
+source file in place. The detail page provides a read-only source preview.
+
 ### Host editing
 
 Use **Add host** below the Hosts list to create a host. Enter its hostname,
