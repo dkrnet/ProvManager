@@ -3125,6 +3125,7 @@ def _installer_editor(action, environ, body, record_id, config, identity):
         "source_type": "Source type", "source_path": "Tree path or network URL", "iso_path": "ISO path",
         "kernel_path": "Kernel path", "initrd_path": "Initrd path", "efi_path": "EFI executable path",
         "kickstart_path": "Kickstart retrieval location", "stage2_path": "Rescue stage2 location",
+        "enabled": "Enabled",
     }
 
     def page(content, status="200 OK"):
@@ -3157,7 +3158,7 @@ def _installer_editor(action, environ, body, record_id, config, identity):
     reload_url = "?action=installer_create" if creating else "?" + urlencode({"action": "installer_edit", "id": record_id})
     cancel_url = "?action=installers" if creating else detail_url
 
-    def form(values, revision, error=""):
+    def form(values, revision, error="", dependencies=""):
         token = _host_edit_token(secret, identity.username, record_id, revision, submit)
         fields = []
         for name, label in labels.items():
@@ -3166,6 +3167,13 @@ def _installer_editor(action, environ, body, record_id, config, identity):
             fields.append(f'<label for="{name}">{label}</label>')
             if name == "description":
                 fields.append(f'<textarea id="{name}" name="{name}">{value}</textarea>')
+            elif name == "enabled":
+                enabled = raw is not False and raw != "false"
+                fields.append(
+                    '<select id="enabled" name="enabled">'
+                    f'<option value="true"{"" if not enabled else " selected"}>Yes</option>'
+                    f'<option value="false"{"" if enabled else " selected"}>No</option></select>'
+                )
             elif name == "source_type":
                 options = "".join(
                     f'<option value="{choice}"{" selected" if raw == choice else ""}>{text}</option>'
@@ -3177,7 +3185,7 @@ def _installer_editor(action, environ, body, record_id, config, identity):
                 fields.append(f'<input id="{name}" name="{name}" value="{value}"{required}>')
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         return (
-            f'{message}<p>Architecture: x86_64. Boot mode: UEFI. Boot paths are relative to the TFTP root.</p>'
+            f'{message}{dependencies}<p>Architecture: x86_64. Boot mode: UEFI. Boot paths are relative to the TFTP root.</p>'
             f'<form method="post" action="{submit_url}">'
             f'<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="csrf" value="{token}">'
             f'{"".join(fields)}<p><button type="submit">Save installer</button> '
@@ -3195,7 +3203,17 @@ def _installer_editor(action, environ, body, record_id, config, identity):
         record = {} if creating else next((item for item in records if item["id"] == record_id), None)
         if record is None:
             return page("<p>The installer was not found.</p>", "404 Not Found")
-        return page(form(record, _host_catalog_revision(payload)))
+        dependencies = ""
+        if not creating:
+            try:
+                catalogs = {"hosts": load_catalog(config.hosts_file), "templates": load_catalog(config.templates_file)}
+                dependencies = _dependency_section("installers", record, catalogs)
+                if any(host.get("installer_id") == record_id and host.get("provisioning_state") in ("ready", "staged")
+                       for host in catalogs["hosts"]):
+                    dependencies += "<p>Reassign the installer on Ready or Staged hosts before disabling it.</p>"
+            except CatalogError:
+                dependencies = "<p>Installer references could not be loaded. See Validation.</p>"
+        return page(form(record, _host_catalog_revision(payload), dependencies=dependencies))
 
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The form is too large.</p>", "413 Payload Too Large")
@@ -3214,6 +3232,8 @@ def _installer_editor(action, environ, body, record_id, config, identity):
     if not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit)):
         return page("<p>The installer form could not be verified.</p>", "403 Forbidden")
     values = {name: fields[name][0].strip() if name != "description" else fields[name][0] for name in labels}
+    if values["enabled"] not in {"true", "false"}:
+        return page("<p>Choose Yes or No for Enabled.</p>", "400 Bad Request")
     event_id = str(uuid.uuid4())
     step = f"Open the audit log at {config.audit_log_file}"
     try:
@@ -3234,17 +3254,25 @@ def _installer_editor(action, environ, body, record_id, config, identity):
                     records.append(record)
                 elif record is None:
                     raise HostCatalogConflict("The installer no longer exists.")
+                disabling = not creating and record.get("enabled", True) is not False and values["enabled"] == "false"
                 if any(item["id"] != record_id and isinstance(item.get("name"), str)
                        and item["name"].strip().casefold() == values["name"].casefold() for item in records):
                     raise CatalogError("The name duplicates another installer.")
                 for name, value in values.items():
-                    if value:
+                    if name == "enabled":
+                        record[name] = value == "true"
+                    elif value:
                         record[name] = value
                     else:
                         record.pop(name, None)
                 record.update(architecture="x86_64", boot_modes=["uefi"], updated_at=timestamp, updated_by=identity.username)
                 updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
-                _, findings = _validated_catalog_snapshot(config, installer_payload=updated)
+                catalogs, findings = _validated_catalog_snapshot(config, installer_payload=updated)
+                if disabling and any(
+                    host.get("installer_id") == record_id and host.get("provisioning_state") in ("ready", "staged")
+                    for host in catalogs["hosts"]
+                ):
+                    raise CatalogError("Reassign the installer on Ready or Staged hosts before disabling it.")
                 errors = [item for item in findings if item.severity == "error"]
                 for item in errors:
                     if not item.catalog or (item.catalog == "installers" and item.record_id == record_id):

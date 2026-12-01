@@ -81,7 +81,7 @@ def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path
         **confirmation(create), "name": "Network installer", "description": "", "os_family": "Rocky",
         "os_version": "9", "source_type": "network", "source_path": "https://example.test/os/",
         "iso_path": "", "kernel_path": "vmlinuz", "initrd_path": "initrd.img", "efi_path": "boot.efi",
-        "kickstart_path": "", "stage2_path": "",
+        "kickstart_path": "", "stage2_path": "", "enabled": "true",
     }
     assert request("installer_create_submit", record_id=record_id).status.startswith("405")
     assert request("installer_create_submit", "POST", record_id, {**fields, "csrf": "0" * 64}).status.startswith("403")
@@ -110,6 +110,25 @@ def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path
     assert updated["id"] == first["id"] and updated["created_at"] == first["created_at"]
     assert request("installer_update", "POST", record_id, edit_fields).status.startswith("409")
     assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 4
+    hosts = Path(config.hosts_file)
+    hosts.write_text(
+        f"schema_version: 1\nrecords: [{{id: h, hostname: build.example, installer_id: {record_id}, provisioning_state: ready}}]\n",
+        encoding="utf-8",
+    )
+    edit = request("installer_edit", record_id=record_id)
+    assert b"build.example" in edit.body and b"before disabling it" in edit.body
+    disable = {**edit_fields, **confirmation(edit), "enabled": "false"}
+    blocked = request("installer_update", "POST", record_id, disable)
+    assert blocked.status.startswith("400") and b"Reassign the installer on Ready or Staged hosts" in blocked.body
+    assert load_catalog(str(catalog))[0]["enabled"] is True
+    assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 4
+    hosts.write_text(hosts.read_text(encoding="utf-8").replace("ready", "unconfigured"), encoding="utf-8")
+    assert request("installer_update", "POST", record_id, disable).status.startswith("303")
+    assert load_catalog(str(catalog))[0]["enabled"] is False
+    disabled = request("installer_edit", record_id=record_id)
+    assert b'<option value="false" selected>No</option>' in disabled.body
+    assert request("installer_update", "POST", record_id, {**edit_fields, **confirmation(disabled)}).status.startswith("303")
+    assert load_catalog(str(catalog))[0]["enabled"] is True
 
 
 def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_path: Path, monkeypatch) -> None:

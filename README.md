@@ -398,6 +398,10 @@ For an ISO source, use **ISO path**. Enter the kernel, initrd, and EFI paths
 relative to `TFTP_ROOT`. The editor saves x86_64 and UEFI settings and
 validates the record before writing it.
 
+Use **Enabled** to disable or re-enable an installer. The edit page lists
+referencing hosts and templates. Reassign any Ready or Staged hosts that
+use the installer before disabling it.
+
 The CGI account needs permission to replace the existing `INSTALLERS_FILE`
 in its parent directory and to write to `LOCK_DIR` and the audit log.
 Installer editing uses the same CSRF secret as host editing.

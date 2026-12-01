@@ -370,6 +370,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Validate path allowlists, file existence/readability, supported architecture, and unique names.
 - Only authorized provisioning/admin roles may stage/publish an installer, and only after preview/validation.
 - Disabling an installer shall identify downstream readiness impact. Deleting a referenced installer shall be blocked until dependencies are resolved.
+- The installer edit form shall list referencing hosts and templates and block disabling while a Ready or Staged host uses the installer.
 
 ## Ansible Role List and Detail
 
