@@ -196,16 +196,21 @@ def test_role_editor_checks_path_and_dependents(tmp_path: Path) -> None:
 def test_template_editor_saves_declarations_and_ordered_roles(tmp_path: Path) -> None:
     kickstart = tmp_path / "kickstart"
     kickstart.mkdir()
+    ansible = tmp_path / "ansible"
+    ansible.mkdir()
+    backups = tmp_path / "backups"
+    backups.mkdir()
     source = kickstart / "source.ks"
     source.write_text("# {{ site }}\n", encoding="utf-8")
     audit = tmp_path / "audit.log"
     audit.touch()
-    config = replace(_config(tmp_path), kickstart_root=str(kickstart), ansible_root=str(tmp_path),
-                     lock_dir=str(tmp_path), audit_log_file=str(audit))
+    config = replace(_config(tmp_path), kickstart_root=str(kickstart), ansible_root=str(ansible),
+                     lock_dir=str(tmp_path / "locks"), audit_log_file=str(audit), backup_dir=str(backups))
+    Path(config.lock_dir).mkdir()
     roles = Path(config.roles_file)
     roles.write_text(
-        f"schema_version: 1\nrecords: [{{id: base, name: Base, role_path: '{tmp_path}'}}, "
-        f"{{id: updates, name: Updates, role_path: '{tmp_path}'}}]\n", encoding="utf-8",
+        f"schema_version: 1\nrecords: [{{id: base, name: Base, role_path: '{ansible}'}}, "
+        f"{{id: updates, name: Updates, role_path: '{ansible}'}}]\n", encoding="utf-8",
     )
     target = Path(config.templates_file)
     original = target.read_bytes()
@@ -243,6 +248,26 @@ def test_template_editor_saves_declarations_and_ordered_roles(tmp_path: Path) ->
     assert edit.body.index(b'value="updates" checked') < edit.body.index(b'value="base" checked')
     assert source.read_text(encoding="utf-8") == "# {{ site }}\n"
     assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 2
+    catalog_before_source_edit = target.read_bytes()
+    source_form = request("template_source_edit", record_id=record_id)
+    assert source_form.status == "200 OK" and b"name=\"source\"" in source_form.body
+    source_fields = {
+        field: re.search(fr'name="{field}" value="([0-9a-f]+)"'.encode(), source_form.body)[1].decode()
+        for field in ("revision", "csrf")
+    }
+    rejected = request("template_source_update", "POST", record_id, {**source_fields, "source": "{{ unknown }}"})
+    assert rejected.status.startswith("400") and b"source line 1" in rejected.body
+    assert source.read_text(encoding="utf-8") == "# {{ site }}\n" and not list(backups.iterdir())
+    edited = {**source_fields, "source": "# <tag> {{ site }}\n"}
+    saved = request("template_source_update", "POST", record_id, edited)
+    assert ("Location", f"?action=template_view&id={record_id}&result=source_saved") in saved.headers
+    assert source.read_text(encoding="utf-8") == edited["source"]
+    assert target.read_bytes() == catalog_before_source_edit
+    assert b"&lt;tag&gt; {{ site }}" in request("template_source_edit", record_id=record_id).body
+    assert request("template_source_update", "POST", record_id, edited).status.startswith("409")
+    backup, = backups.iterdir()
+    assert (backup / "previous.cfg").read_bytes() == b"# {{ site }}\n"
+    assert b'"template_id"' in (backup / "manifest.json").read_bytes()
 
 
 def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_path: Path, monkeypatch) -> None:

@@ -424,8 +424,16 @@ Defaults use a JSON object. Check the Ansible roles to assign and use the
 arrows to order them. Changes write to `TEMPLATES_FILE`. The CGI account
 needs permission to replace that file in its parent directory.
 
-The editor validates declarations against the source file. It leaves the
-source file in place. The detail page provides a read-only source preview.
+The catalog editor validates declarations against the existing source. To
+change the file itself, select **Edit template source** on the detail page.
+The source editor validates the proposed content against its declarations and
+checks for new host validation errors before saving. It backs up the old source
+under `BACKUP_DIR`. Published host files are updated through their own publishing
+actions.
+
+The CGI account needs permission to replace the source in its parent directory
+and to write to `LOCK_DIR`, `BACKUP_DIR`, and the audit log. Keep backups outside
+the Kickstart, TFTP, and Ansible roots.
 
 ### Host editing
 

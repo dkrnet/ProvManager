@@ -107,6 +107,8 @@ ACTION_CAPABILITIES = {
     "template_create_submit": "catalogs_write",
     "template_edit": "catalogs_write",
     "template_update": "catalogs_write",
+    "template_source_edit": "catalogs_write",
+    "template_source_update": "catalogs_write",
     "operations": "operations_read",
     "preview": "preview",
     "dhcp_preview": "preview",
@@ -264,6 +266,7 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "role_update": "Ansible role edit",
             "template_create_submit": "Template creation",
             "template_update": "Template edit",
+            "template_source_update": "Template source edit",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1072,7 +1075,8 @@ def _prepare_host_update(
 
 
 def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = None, *,
-                                catalog_payloads: Optional[Mapping[str, bytes]] = None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Finding]]:
+                                catalog_payloads: Optional[Mapping[str, bytes]] = None,
+                                template_sources: Optional[Mapping[str, str]] = None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Finding]]:
     """Return the catalog records and the findings for those exact records."""
     catalogs = {}
     locations = {}
@@ -1345,7 +1349,9 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                 message = f"Template content exceeds MAX_TEMPLATE_BYTES ({config.max_template_bytes} bytes)."
                 report("templates", template, Finding("error", resource, message), "content_path")
             elif valid_allowlist:
-                source = _read_template_source(template, config)
+                source = (template_sources or {}).get(os.path.realpath(path))
+                if source is None:
+                    source = _read_template_source(template, config)
                 if source is None:
                     report("templates", template, Finding("error", resource, "Template source could not be read as UTF-8 within the size limit."), "content_path")
                 else:
@@ -3104,17 +3110,19 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
 
 
 def _backup_published_file(config, kind, target, previous, content, host_id, actor):
-    if not os.path.isabs(config.backup_dir) or any(
-        _inside(config.backup_dir, root) for root in (config.kickstart_root, config.tftp_root)
-    ):
-        raise CatalogError("BACKUP_DIR must be an absolute path outside the Kickstart and TFTP roots.")
+    roots = (config.kickstart_root, config.tftp_root)
+    if kind == "template-source":
+        roots += (config.ansible_root,)
+    if not os.path.isabs(config.backup_dir) or any(_inside(config.backup_dir, root) for root in roots):
+        raise CatalogError("BACKUP_DIR must be an absolute path outside the applicable provisioning roots.")
     prefix = f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}-"
     with os.scandir(config.backup_dir) as entries:
         if sum(entry.name.startswith(prefix) for entry in entries) >= 10:
             raise CatalogError("This target has ten backups. Archive older backups before replacing it.")
     directory = tempfile.mkdtemp(prefix=prefix, dir=config.backup_dir)
+    record_key = "template_id" if kind == "template-source" else "host_id"
     manifest = {
-        "timestamp": datetime.now(timezone.utc).isoformat(), "actor": actor, "host_id": host_id, "target": target,
+        "timestamp": datetime.now(timezone.utc).isoformat(), "actor": actor, record_key: host_id, "target": target,
         "previous_sha256": _host_catalog_revision(previous), "candidate_sha256": _host_catalog_revision(content),
     }
     try:
@@ -3442,6 +3450,157 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
         return page(f"<p>The save could not be confirmed. Check the {kind} catalog and audit log before retrying.</p>"
                     + _file_error_detail(config, step, error), "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Cache-Control", "no-store")), b"")
+
+
+def _template_source_form_limit(config: Config) -> int:
+    return 6 * config.max_template_bytes + 4096
+
+
+def _edit_template_source(action, environ, body, record_id, config, identity):
+    title = "Edit template source"
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    method = "GET" if action == "template_source_edit" else "POST"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Template source editing requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if not record_id:
+        return page("<p>A template record ID is required.</p>", "400 Bad Request")
+    detail = "?" + urlencode({"action": "template_view", "id": record_id})
+    edit = html.escape("?" + urlencode({"action": "template_source_edit", "id": record_id}), quote=True)
+    submit = html.escape("?" + urlencode({"action": "template_source_update", "id": record_id}), quote=True)
+
+    def editable_target():
+        templates = load_catalog(config.templates_file)
+        template = next((item for item in templates if item["id"] == record_id), None)
+        if template is None:
+            return None
+        path = template.get("content_path")
+        root = _template_content_root(template.get("template_type"), config)
+        if not root or not isinstance(path, str) or not _inside(path, root) or os.path.islink(path):
+            raise CatalogError("The template source must be a regular file inside its configured root.")
+        protected = [
+            *(getattr(config, definition[1]) for definition in CATALOG_ACTIONS.values()),
+            config.site_config_file, config.audit_log_file, config.dhcp_config_file, config.dhcp_hosts_file,
+            config.inventory_output_file,
+        ]
+        for host in load_catalog(config.hosts_file):
+            protected.extend((_boot_publish_target(host, config), _kickstart_publish_target(host, config)))
+        for installer in load_catalog(config.installers_file):
+            protected.extend(
+                os.path.join(config.tftp_root, installer[field]) for field in ("kernel_path", "initrd_path", "efi_path")
+                if isinstance(installer.get(field), str) and installer[field]
+            )
+        target = os.path.realpath(path)
+        if any(target == os.path.realpath(item) for item in protected if item) or any(
+            _inside(target, directory) for directory in (config.lock_dir, config.backup_dir, config.generated_output_dir)
+        ):
+            raise CatalogError("The template source overlaps a managed input or output file.")
+        return target
+
+    def token_for(target, revision):
+        return _host_edit_token(secret, identity.username, record_id, f"{target}:{revision}", "template_source_update")
+
+    def form(target, source, revision, error=""):
+        message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
+        return (
+            f'{message}<p>Source file <code>{html.escape(target)}</code></p>'
+            f'<form method="post" action="{submit}">'
+            f'<input type="hidden" name="revision" value="{revision}">'
+            f'<input type="hidden" name="csrf" value="{token_for(target, revision)}">'
+            '<label for="template-source">Template source</label>'
+            f'<textarea id="template-source" name="source" rows="24" cols="100" spellcheck="false" '
+            f'style="max-width:100%;font-family:monospace">\n{html.escape(source)}</textarea>'
+            f'<p><button type="submit">Save source</button> <a href="{html.escape(detail, quote=True)}">Cancel</a></p></form>'
+        )
+
+    step = "Read the template source"
+    source = None
+    try:
+        target = editable_target()
+        if target is None:
+            return page("<p>The template was not found.</p>", "404 Not Found")
+        if method == "GET":
+            _, original = _managed_file_snapshot(target, "template source", create=True, max_bytes=config.max_template_bytes)
+            if original is None:
+                raise CatalogError("The template source does not exist.")
+            try:
+                source = original.decode("utf-8")
+            except UnicodeError as error:
+                raise CatalogError("The template source must be UTF-8.") from error
+            return page(form(target, source, _host_catalog_revision(original)))
+        if len(body) > _template_source_form_limit(config):
+            return page("<p>The source form is too large.</p>", "413 Payload Too Large")
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded source form.</p>", "415 Unsupported Media Type")
+        try:
+            fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=3)
+            if set(fields) != {"source", "revision", "csrf"} or any(len(values) != 1 for values in fields.values()):
+                raise ValueError
+            revision, token = fields["revision"][0], fields["csrf"][0]
+            if any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in (revision, token)):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            return page("<p>The source form is invalid.</p>", "400 Bad Request")
+        if not hmac.compare_digest(token, token_for(target, revision)):
+            return page("<p>The source form could not be verified. Reload the editor.</p>", "403 Forbidden")
+        source = fields["source"][0].replace("\r\n", "\n").replace("\r", "\n")
+        content = source.encode("utf-8")
+        if len(content) > config.max_template_bytes or "\x00" in source:
+            return page(form(target, source, revision, "Source exceeds MAX_TEMPLATE_BYTES or contains a NUL character."), "400 Bad Request")
+        event_id = str(uuid.uuid4())
+        step = "Open the audit log"
+        with _open_host_audit(config, target) as audit:
+            def prepare(previous):
+                nonlocal step
+                if editable_target() != target or os.stat(target, follow_symlinks=False).st_nlink != 1:
+                    raise HostCatalogConflict("The template source path changed. Reload the editor.")
+                if previous.replace(b"\r\n", b"\n").replace(b"\r", b"\n") == content:
+                    return previous
+                step = "Validate the proposed template source"
+                catalogs, findings = _validated_catalog_snapshot(config, template_sources={target: source})
+                affected = {
+                    item["id"] for item in catalogs["templates"]
+                    if isinstance(item.get("content_path"), str) and os.path.realpath(item["content_path"]) == target
+                }
+                for item in findings:
+                    if item.severity == "error" and (not item.catalog or (item.catalog == "templates" and item.record_id in affected)):
+                        location = f" ({item.location})" if item.location else ""
+                        raise CatalogError(item.message + location)
+                host_errors = {(item.record_id, item.message) for item in findings if item.catalog == "hosts" and item.severity == "error"}
+                if host_errors:
+                    _, before = _validated_catalog_snapshot(config)
+                    old_errors = {(item.record_id, item.message) for item in before if item.catalog == "hosts" and item.severity == "error"}
+                    if host_errors - old_errors:
+                        raise CatalogError("This source introduces errors on a dependent host. Check its template variables.")
+                step = "Back up the template source"
+                _backup_published_file(config, "template-source", target, previous, content, record_id, identity.username)
+                step = "Write the template source audit record"
+                _host_edit_audit(audit, identity, event_id, record_id, "prepared", action)
+                step = "Replace the template source"
+                return content
+
+            step = "Lock and read the template source"
+            lock = f"template-source-{_host_catalog_revision(os.fsencode(target))}.lock"
+            updated = _replace_managed_file(target, config.lock_dir, lock, revision, prepare, "template source")
+            if updated != revision:
+                step = "Record the completed template source save"
+                _host_edit_audit(audit, identity, event_id, record_id, "saved", action)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))} <a href="{edit}">Reload editor</a>.</p>', "409 Conflict")
+    except CatalogError as error:
+        if method == "POST" and source is not None:
+            return page(form(target, source, revision, str(error)), "400 Bad Request")
+        return page(f'<p role="alert">{html.escape(str(error))}</p>', "400 Bad Request")
+    except OSError as error:
+        return page("<p>The source save could not be confirmed. Check the source, backup directory, and audit log.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
+    return Response("303 See Other", (("Location", detail + "&result=source_saved"), ("Cache-Control", "no-store")), b"")
 
 
 def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
@@ -4015,6 +4174,8 @@ def dispatch(
         "template_create", "template_create_submit", "template_edit", "template_update",
     ):
         return _catalog_editor(action, environ, body, _query_value(params, "id"), active, identity)
+    if action in ("template_source_edit", "template_source_update"):
+        return _edit_template_source(action, environ, body, _query_value(params, "id"), active, identity)
     if action in ("apply", "apply_submit") and active.enable_dhcp_apply:
         return _dhcp_apply(action, environ, body, active, identity)
     if action in ("inventory_publish", "inventory_publish_submit") and active.enable_inventory_publish:
@@ -4112,6 +4273,11 @@ def dispatch(
             kind = catalog_action[:-1]
             edit_query = html.escape(urlencode({"action": f"{kind}_edit", "id": record_id}), quote=True)
             detail = f'<p><a href="?{edit_query}">Edit {kind}</a></p>' + detail
+            if catalog_action == "templates":
+                source_query = html.escape(urlencode({"action": "template_source_edit", "id": record_id}), quote=True)
+                detail = f'<p><a href="?{source_query}">Edit template source</a></p>' + detail
+                if _query_value(params, "result") == "source_saved":
+                    detail = '<p role="status">Template source saved.</p>' + detail
         if (
             catalog_action == "hosts" and active.enable_kickstart_publish and "apply" in identity.capabilities
             and _query_value(params, "result") == "kickstart_published"
@@ -4343,7 +4509,9 @@ def run_cgi(environ: Optional[Mapping[str, str]] = None) -> bytes:
     if environ is None and source.get("REQUEST_METHOD") == "POST":
         length = source.get("CONTENT_LENGTH", "")
         if length.isdecimal() and len(length) <= 8:
-            body = sys.stdin.buffer.read(min(int(length), HOST_FORM_LIMIT + 1))
+            action = _query_value(parse_qs(source.get("QUERY_STRING", "")), "action")
+            limit = _template_source_form_limit(config) if action == "template_source_update" else HOST_FORM_LIMIT
+            body = sys.stdin.buffer.read(min(int(length), limit + 1))
     return dispatch(source, body=body, config=config).to_cgi()
 
 
