@@ -255,7 +255,8 @@ def _save_host_catalog(
     )
 
 
-def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepare, label, lock_timeout=2.0, *, create=False):
+def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepare, label, lock_timeout=2.0, *,
+                          create=False, required_mode_bits=0):
     directory, filename = os.path.split(target)
     if not os.path.isabs(target) or not filename or not os.path.isabs(lock_dir):
         raise CatalogError(f"The {label} and lock directory must use absolute paths.")
@@ -283,7 +284,9 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
             raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
 
         updated = prepare(payload)
-        if updated == payload:
+        original_mode = stat.S_IMODE(original.st_mode) if original is not None else 0o640
+        mode = original_mode | required_mode_bits
+        if updated == payload and mode == original_mode:
             return expected_revision
         descriptor, temporary = tempfile.mkstemp(prefix=".provmanager-", dir=directory)
         try:
@@ -291,7 +294,7 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
                 metadata = os.fstat(output.fileno())
                 if original is not None and (metadata.st_uid, metadata.st_gid) != (original.st_uid, original.st_gid):
                     os.fchown(output.fileno(), original.st_uid, original.st_gid)
-                os.fchmod(output.fileno(), stat.S_IMODE(original.st_mode) if original is not None else 0o640)
+                os.fchmod(output.fileno(), mode)
                 output.write(updated)
                 output.flush()
                 os.fsync(output.fileno())
@@ -2589,6 +2592,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
     kind, label, root = ("boot", "UEFI boot configuration", config.tftp_root) if boot else (
         "kickstart", "Kickstart", config.kickstart_root
     )
+    required_mode_bits = stat.S_IROTH if boot else 0
     review_action = f"{kind}_publish"
     submit_action = f"{kind}_publish_submit"
     title = f"Publish {label}"
@@ -2690,10 +2694,11 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
         target, locator, content = candidate()
         if method == "GET":
             step = f"Read the {label} target"
-            _, previous = _managed_file_snapshot(target, f"{label} target", create=True)
+            metadata, previous = _managed_file_snapshot(target, f"{label} target", create=True)
             revision = _host_catalog_revision(previous) if previous is not None else "missing"
+            needs_read_permission = boot and metadata is not None and not metadata.st_mode & stat.S_IROTH
             confirmation = (
-                '<p>The published file already matches this output.</p>' if previous == content else
+                '<p>The published file already matches this output.</p>' if previous == content and not needs_read_permission else
                 f'<form method="post" action="?{submit_query}">'
                 f'<input type="hidden" name="revision" value="{revision}">'
                 f'<input type="hidden" name="csrf" value="{token_for(target, locator, content, revision)}">'
@@ -2706,17 +2711,21 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
             )
 
         event_id = str(uuid.uuid4())
+        publishing = False
         step = "Open the audit log"
         with _open_host_audit(config) as audit:
             def prepare(previous):
-                nonlocal step
+                nonlocal step, publishing
                 step = f"Recheck the {label} candidate"
                 latest_target, latest_locator, latest_content = candidate()
                 if target != latest_target or not hmac.compare_digest(
                     token, token_for(latest_target, latest_locator, latest_content, revision)
                 ):
                     raise HostCatalogConflict("The confirmation is stale or invalid. Review the candidate again.")
-                if previous == latest_content:
+                needs_read_permission = boot and previous is not None and not (
+                    os.stat(target, follow_symlinks=False).st_mode & stat.S_IROTH
+                )
+                if previous == latest_content and not needs_read_permission:
                     return latest_content
                 if previous is not None:
                     step = f"Back up the {label} target"
@@ -2724,12 +2733,14 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                 step = "Write the audit record"
                 _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
                 step = f"Write the {label} target"
+                publishing = True
                 return latest_content
 
             lock_name = f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}.lock"
             step = f"Lock and read the {label} target"
-            saved = _replace_managed_file(target, config.lock_dir, lock_name, revision, prepare, f"{label} target", create=True)
-            if saved != revision:
+            _replace_managed_file(target, config.lock_dir, lock_name, revision, prepare, f"{label} target",
+                                  create=True, required_mode_bits=required_mode_bits)
+            if publishing:
                 step = "Record the completed publish"
                 _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
     except HostCatalogConflict as error:

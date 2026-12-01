@@ -201,10 +201,11 @@ one.
 
 Set `ENABLE_BOOT_PUBLISH=true` and give the CGI account permission to create,
 link, and rename files in `TFTP_ROOT`. Use a private `BACKUP_DIR` outside the
-Kickstart and TFTP roots. On SELinux systems, grant write permissions for the
-publishing directory separately from the TFTP read-only policy below. Verify
-that new files retain a label and permissions the TFTP service can read.
-New files use mode `0640`.
+Kickstart and TFTP roots. On SELinux systems, install the
+[TFTP publishing policy](#selinux-access-to-tftp-boot-files).
+New boot files use mode `0644`. Republishing an existing boot file adds
+read permission for others if needed, even when the rendered content is
+identical.
 
 As an administrator with Apply permission, open a Ready or Staged host's boot
 preview and select **Review UEFI boot configuration for publishing**. A host
@@ -282,9 +283,10 @@ With no configured installer root, readable installer paths remain available for
 
 An inode has one SELinux type, so a boot file cannot be labeled as both
 `tftpdir_rw_t` and `httpd_sys_rw_content_t`. Keep the TFTP label and grant the
-confined ProvManager CGI domain read-only access with a local policy. The
+confined ProvManager CGI domain access with the appropriate local policy. The
 repository provides [`provmanager-tftp-read.te.example`](provmanager-tftp-read.te.example)
-for the common `httpd_sys_script_t` CGI domain.
+for read-only deployments and [`provmanager-tftp.te.example`](provmanager-tftp.te.example)
+for publishing deployments. Both use the common `httpd_sys_script_t` CGI domain.
 
 First reproduce the denial and inspect its source and target contexts:
 
@@ -301,11 +303,22 @@ broad policy directly from unrelated AVC records.
 Install the policy build tools, then compile and install the example:
 
 ```sh
-sudo dnf install selinux-policy-devel policycoreutils-python-utils
+sudo dnf install checkpolicy selinux-policy-devel policycoreutils-python-utils
 cp provmanager-tftp-read.te.example provmanager_tftp_read.te
 checkmodule -M -m -o provmanager_tftp_read.mod provmanager_tftp_read.te
 semodule_package -o provmanager_tftp_read.pp -m provmanager_tftp_read.mod
 sudo semodule -i provmanager_tftp_read.pp
+```
+
+For UEFI boot publishing, use the publishing module instead. Its permissions
+apply to objects labeled `tftpdir_rw_t`. Limit ordinary filesystem write
+permissions for the CGI account to the intended publishing directory.
+
+```sh
+cp provmanager-tftp.te.example provmanager_tftp.te
+checkmodule -M -m -o provmanager_tftp.mod provmanager_tftp.te
+semodule_package -o provmanager_tftp.pp -m provmanager_tftp.mod
+sudo semodule -i provmanager_tftp.pp
 ```
 
 Persist and apply the TFTP label to the configured default root:
@@ -317,9 +330,7 @@ sudo restorecon -RFv /var/lib/tftpboot/efi
 
 For a non-default `TFTP_ROOT`, substitute its escaped absolute path in the
 `semanage fcontext` expression. Use `-m` instead of `-a` if an explicit local
-mapping for that exact expression already exists. The example grants directory
-traversal and file reads only; it does not grant the CGI process create, write,
-rename, or delete access.
+mapping for that exact expression already exists.
 
 Verify labels and check for new denials after loading the Validation page:
 
@@ -334,6 +345,8 @@ To remove the local policy module:
 ```sh
 sudo semodule -r provmanager_tftp_read
 ```
+
+Use `sudo semodule -r provmanager_tftp` to remove the publishing module.
 
 ### Host editing
 

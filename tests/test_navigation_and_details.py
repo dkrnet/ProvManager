@@ -313,11 +313,13 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
 def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, monkeypatch) -> None:
     root = tmp_path / "efi"
     root.mkdir()
+    backups = tmp_path / "backups"
+    backups.mkdir()
     source = root / "uefi.template"
     source.write_text("# boot {{ hostname }}\n", encoding="utf-8")
     audit = tmp_path / "audit.log"
     audit.touch()
-    config = replace(_config(tmp_path), tftp_root=str(root), lock_dir=str(tmp_path),
+    config = replace(_config(tmp_path), tftp_root=str(root), lock_dir=str(tmp_path), backup_dir=str(backups),
                      audit_log_file=str(audit), enable_boot_publish=True)
     host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready", "installer_id": "i",
             "boot_template_id": "boot", "provisioning_interface": "eno2", "interfaces": {
@@ -350,14 +352,25 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     review = request("boot_publish")
     assert review.status == "200 OK" and str(target).encode() in review.body
     assert not target.exists()
-    form = urlencode({
-        field: re.search(fr'name="{field}" value="([^"]+)"'.encode(), review.body)[1].decode()
-        for field in ("revision", "csrf")
-    }).encode()
-    result = request("boot_publish_submit", "POST", form)
+    def confirm(review):
+        form = urlencode({
+            field: re.search(fr'name="{field}" value="([^"]+)"'.encode(), review.body)[1].decode()
+            for field in ("revision", "csrf")
+        }).encode()
+        return request("boot_publish_submit", "POST", form)
+
+    result = confirm(review)
     assert ("Location", "?action=host_view&id=h&result=boot_published") in result.headers
     assert target.read_bytes() == b"# boot build.example\n"
+    assert target.stat().st_mode & 0o777 == 0o644
     assert audit.read_bytes().count(b'"action": "boot_publish_submit"') == 2
+    target.chmod(0o640)
+    result = confirm(request("boot_publish"))
+    assert result.status == "303 See Other"
+    assert target.read_bytes() == b"# boot build.example\n"
+    assert target.stat().st_mode & 0o777 == 0o644
+    assert audit.read_bytes().count(b'"action": "boot_publish_submit"') == 4
+    assert b"already matches" in request("boot_publish").body
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
