@@ -97,6 +97,10 @@ ACTION_CAPABILITIES = {
     "installer_update": "catalogs_write",
     "roles": "catalogs_read",
     "role_view": "catalogs_read",
+    "role_create": "catalogs_write",
+    "role_create_submit": "catalogs_write",
+    "role_edit": "catalogs_write",
+    "role_update": "catalogs_write",
     "templates": "catalogs_read",
     "template_view": "catalogs_read",
     "operations": "operations_read",
@@ -139,6 +143,7 @@ DETAIL_ACTIONS = {
 CATALOG_ADD_LINKS = {
     "hosts": ("host_create", "Add host"),
     "installers": ("installer_create", "Add installer"),
+    "roles": ("role_create", "Add role"),
 }
 
 SEARCH_FIELDS = {
@@ -250,6 +255,8 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "inventory_publish_submit": "Ansible inventory publish",
             "installer_create_submit": "Installer creation",
             "installer_update": "Installer edit",
+            "role_create_submit": "Ansible role creation",
+            "role_update": "Ansible role edit",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1058,7 +1065,7 @@ def _prepare_host_update(
 
 
 def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = None, *,
-                                installer_payload: Optional[bytes] = None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Finding]]:
+                                catalog_payloads: Optional[Mapping[str, bytes]] = None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Finding]]:
     """Return the catalog records and the findings for those exact records."""
     catalogs = {}
     locations = {}
@@ -1075,7 +1082,7 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
         findings.append(finding)
 
     findings = []
-    overrides = {"hosts": host_payload, "installers": installer_payload}
+    overrides = {"hosts": host_payload, **(catalog_payloads or {})}
     for action, (title, path_field, _sort, _columns) in CATALOG_ACTIONS.items():
         locations[action] = {}
         try:
@@ -2112,8 +2119,11 @@ def _dependency_section(catalog_action: str, record: Dict[str, Any], catalogs: M
         dependencies.extend(("hosts", item) for item in catalogs["hosts"] if item.get("installer_id") == record_id)
         dependencies.extend(("templates", item) for item in catalogs["templates"] if item.get("installer_id") == record_id)
     elif catalog_action == "roles":
-        dependencies.extend(("hosts", item) for item in catalogs["hosts"] if record_id in item.get("role_ids", []))
-        dependencies.extend(("templates", item) for item in catalogs["templates"] if record_id in item.get("role_ids", []))
+        for catalog in ("hosts", "templates"):
+            dependencies.extend(
+                (catalog, item) for item in catalogs[catalog]
+                if isinstance(item.get("role_ids"), list) and record_id in item["role_ids"]
+            )
     elif catalog_action == "templates":
         dependencies.extend(("hosts", item) for item in catalogs["hosts"] if any(item.get(field) == record_id for field in HOST_TEMPLATE_TYPES))
     if catalog_action == "hosts":
@@ -3116,17 +3126,39 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
         raise
 
 
-def _installer_editor(action, environ, body, record_id, config, identity):
-    creating = action in ("installer_create", "installer_create_submit")
-    submit = "installer_create_submit" if creating else "installer_update"
-    title = "Add installer" if creating else "Edit installer"
-    labels = {
-        "name": "Name", "description": "Description", "os_family": "OS family", "os_version": "OS version",
-        "source_type": "Source type", "source_path": "Tree path or network URL", "iso_path": "ISO path",
-        "kernel_path": "Kernel path", "initrd_path": "Initrd path", "efi_path": "EFI executable path",
-        "kickstart_path": "Kickstart retrieval location", "stage2_path": "Rescue stage2 location",
-        "enabled": "Enabled",
+def _ready_catalog_dependents(catalog, record_id, catalogs):
+    ready = [host for host in catalogs["hosts"] if host.get("provisioning_state") in ("ready", "staged")]
+    if catalog == "installers":
+        return any(host.get("installer_id") == record_id for host in ready)
+    templates_using_role = {
+        template["id"] for template in catalogs["templates"]
+        if isinstance(template.get("role_ids"), list) and record_id in template["role_ids"]
     }
+    return any(
+        (isinstance(host.get("role_ids"), list) and record_id in host["role_ids"])
+        or any(isinstance(host.get(field), str) and host[field] in templates_using_role for field in HOST_TEMPLATE_TYPES)
+        for host in ready
+    )
+
+
+def _catalog_editor(action, environ, body, record_id, config, identity):
+    kind = action.partition("_")[0]
+    catalog = f"{kind}s"
+    installer = kind == "installer"
+    creating = action in (f"{kind}_create", f"{kind}_create_submit")
+    submit = f"{kind}_create_submit" if creating else f"{kind}_update"
+    title = f"{'Add' if creating else 'Edit'} {kind}"
+    labels = {"name": "Name", "description": "Description"}
+    if installer:
+        labels.update({
+            "os_family": "OS family", "os_version": "OS version",
+            "source_type": "Source type", "source_path": "Tree path or network URL", "iso_path": "ISO path",
+            "kernel_path": "Kernel path", "initrd_path": "Initrd path", "efi_path": "EFI executable path",
+            "kickstart_path": "Kickstart retrieval location", "stage2_path": "Rescue stage2 location",
+        })
+    else:
+        labels["role_path"] = "Role path"
+    labels["enabled"] = "Enabled"
 
     def page(content, status="200 OK"):
         return _html_response(title, content, status, public=False, identity=identity, config=config)
@@ -3137,26 +3169,35 @@ def _installer_editor(action, environ, body, record_id, config, identity):
         return replace(response, headers=response.headers + (("Allow", method),))
     secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
     if len(secret) < 32:
-        return page("<p>Installer editing requires a configured CSRF secret.</p>", "503 Service Unavailable")
-    if action == "installer_create":
+        return page(f"<p>{kind.capitalize()} editing requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if action == f"{kind}_create":
         record_id = str(uuid.uuid4())
     if not record_id:
-        return page("<p>An installer record ID is required.</p>", "400 Bad Request")
+        return page(f"<p>A {kind} record ID is required.</p>", "400 Bad Request")
     if creating:
         try:
             if str(uuid.UUID(record_id)) != record_id:
                 raise ValueError
         except ValueError:
-            return page("<p>The installer record ID is invalid.</p>", "400 Bad Request")
-    target = config.installers_file
-    other_files = (config.hosts_file, config.roles_file, config.templates_file, config.site_config_file,
-                   config.audit_log_file, config.dhcp_config_file, config.dhcp_hosts_file, config.inventory_output_file)
+            return page(f"<p>The {kind} record ID is invalid.</p>", "400 Bad Request")
+    path_field = CATALOG_ACTIONS[catalog][1]
+    target = getattr(config, path_field)
+    other_files = [
+        getattr(config, definition[1]) for name, definition in CATALOG_ACTIONS.items() if name != catalog
+    ]
+    other_files.extend((config.site_config_file, config.audit_log_file, config.dhcp_config_file,
+                        config.dhcp_hosts_file, config.inventory_output_file))
     if not os.path.isabs(target) or any(os.path.realpath(target) == os.path.realpath(path) for path in other_files if path):
-        return page("<p>INSTALLERS_FILE must be a separate, absolute catalog path.</p>", "400 Bad Request")
-    detail_url = "?" + urlencode({"action": "installer_view", "id": record_id})
+        return page(f"<p>{path_field.upper()} must be a separate, absolute catalog path.</p>", "400 Bad Request")
+    detail_url = "?" + urlencode({"action": f"{kind}_view", "id": record_id})
     submit_url = html.escape("?" + urlencode({"action": submit, "id": record_id}), quote=True)
-    reload_url = "?action=installer_create" if creating else "?" + urlencode({"action": "installer_edit", "id": record_id})
-    cancel_url = "?action=installers" if creating else detail_url
+    reload_url = f"?action={kind}_create" if creating else "?" + urlencode({"action": f"{kind}_edit", "id": record_id})
+    cancel_url = f"?action={catalog}" if creating else detail_url
+
+    disable_message = (
+        "Reassign the installer on Ready or Staged hosts before disabling it." if installer
+        else "Remove the role from Ready or Staged hosts and their selected templates before disabling it."
+    )
 
     def form(values, revision, error="", dependencies=""):
         token = _host_edit_token(secret, identity.username, record_id, revision, submit)
@@ -3181,44 +3222,47 @@ def _installer_editor(action, environ, body, record_id, config, identity):
                 )
                 fields.append(f'<select id="{name}" name="{name}" required>{options}</select>')
             else:
-                required = " required" if name in {"name", "kernel_path", "initrd_path", "efi_path"} else ""
+                required = " required" if name in {"name", "kernel_path", "initrd_path", "efi_path", "role_path"} else ""
                 fields.append(f'<input id="{name}" name="{name}" value="{value}"{required}>')
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
+        guidance = (
+            "<p>Architecture: x86_64. Boot mode: UEFI. Boot paths are relative to the TFTP root.</p>" if installer
+            else "<p>Enter the absolute path to the role directory under ANSIBLE_ROOT.</p>"
+        )
         return (
-            f'{message}{dependencies}<p>Architecture: x86_64. Boot mode: UEFI. Boot paths are relative to the TFTP root.</p>'
+            f'{message}{dependencies}{guidance}'
             f'<form method="post" action="{submit_url}">'
             f'<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="csrf" value="{token}">'
-            f'{"".join(fields)}<p><button type="submit">Save installer</button> '
+            f'{"".join(fields)}<p><button type="submit">Save {kind}</button> '
             f'<a href="{html.escape(cancel_url, quote=True)}">Cancel</a></p></form>'
         )
 
     if method == "GET":
         try:
-            _, payload = _managed_file_snapshot(target, "installer catalog", create=True)
+            _, payload = _managed_file_snapshot(target, f"{kind} catalog", create=True)
             if payload is None:
-                raise CatalogError("The installer catalog must already exist.")
+                raise CatalogError(f"The {kind} catalog must already exist.")
             records = _parse_catalog_document(payload)["records"]
         except (CatalogError, OSError):
-            return page("<p>The installer catalog could not be read. See Validation.</p>", "500 Internal Server Error")
+            return page(f"<p>The {kind} catalog could not be read. See Validation.</p>", "500 Internal Server Error")
         record = {} if creating else next((item for item in records if item["id"] == record_id), None)
         if record is None:
-            return page("<p>The installer was not found.</p>", "404 Not Found")
+            return page(f"<p>The {kind} was not found.</p>", "404 Not Found")
         dependencies = ""
         if not creating:
             try:
                 catalogs = {"hosts": load_catalog(config.hosts_file), "templates": load_catalog(config.templates_file)}
-                dependencies = _dependency_section("installers", record, catalogs)
-                if any(host.get("installer_id") == record_id and host.get("provisioning_state") in ("ready", "staged")
-                       for host in catalogs["hosts"]):
-                    dependencies += "<p>Reassign the installer on Ready or Staged hosts before disabling it.</p>"
+                dependencies = _dependency_section(catalog, record, catalogs)
+                if _ready_catalog_dependents(catalog, record_id, catalogs):
+                    dependencies += f"<p>{disable_message}</p>"
             except CatalogError:
-                dependencies = "<p>Installer references could not be loaded. See Validation.</p>"
+                dependencies = f"<p>{kind.capitalize()} references could not be loaded. See Validation.</p>"
         return page(form(record, _host_catalog_revision(payload), dependencies=dependencies))
 
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The form is too large.</p>", "413 Payload Too Large")
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
-        return page("<p>Submit the URL-encoded installer form.</p>", "415 Unsupported Media Type")
+        return page(f"<p>Submit the URL-encoded {kind} form.</p>", "415 Unsupported Media Type")
     try:
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True,
                           errors="strict", max_num_fields=len(labels) + 2)
@@ -3228,9 +3272,9 @@ def _installer_editor(action, environ, body, record_id, config, identity):
         if not re.fullmatch(r"[0-9a-f]{64}", revision) or not re.fullmatch(r"[0-9a-f]{64}", token):
             raise ValueError
     except (ValueError, UnicodeError):
-        return page("<p>The installer form is invalid.</p>", "400 Bad Request")
+        return page(f"<p>The {kind} form is invalid.</p>", "400 Bad Request")
     if not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit)):
-        return page("<p>The installer form could not be verified.</p>", "403 Forbidden")
+        return page(f"<p>The {kind} form could not be verified.</p>", "403 Forbidden")
     values = {name: fields[name][0].strip() if name != "description" else fields[name][0] for name in labels}
     if values["enabled"] not in {"true", "false"}:
         return page("<p>Choose Yes or No for Enabled.</p>", "400 Bad Request")
@@ -3240,24 +3284,24 @@ def _installer_editor(action, environ, body, record_id, config, identity):
         with _open_host_audit(config, target) as audit:
             def prepare(payload):
                 nonlocal step
-                step = "Validate the updated installer catalog"
+                step = f"Validate the updated {kind} catalog"
                 if os.stat(target, follow_symlinks=False).st_nlink != 1:
-                    raise CatalogError("The installer catalog must have only one link.")
+                    raise CatalogError(f"The {kind} catalog must have only one link.")
                 document = _parse_catalog_document(payload)
                 records = document["records"]
                 record = next((item for item in records if item["id"] == record_id), None)
                 timestamp = datetime.now(timezone.utc).isoformat()
                 if creating:
                     if record is not None:
-                        raise HostCatalogConflict("This installer already exists.")
+                        raise HostCatalogConflict(f"This {kind} already exists.")
                     record = {"id": record_id, "enabled": True, "created_at": timestamp, "created_by": identity.username}
                     records.append(record)
                 elif record is None:
-                    raise HostCatalogConflict("The installer no longer exists.")
+                    raise HostCatalogConflict(f"The {kind} no longer exists.")
                 disabling = not creating and record.get("enabled", True) is not False and values["enabled"] == "false"
                 if any(item["id"] != record_id and isinstance(item.get("name"), str)
                        and item["name"].strip().casefold() == values["name"].casefold() for item in records):
-                    raise CatalogError("The name duplicates another installer.")
+                    raise CatalogError(f"The name duplicates another {kind}.")
                 for name, value in values.items():
                     if name == "enabled":
                         record[name] = value == "true"
@@ -3265,43 +3309,42 @@ def _installer_editor(action, environ, body, record_id, config, identity):
                         record[name] = value
                     else:
                         record.pop(name, None)
-                record.update(architecture="x86_64", boot_modes=["uefi"], updated_at=timestamp, updated_by=identity.username)
+                if installer:
+                    record.update(architecture="x86_64", boot_modes=["uefi"])
+                record.update(updated_at=timestamp, updated_by=identity.username)
                 updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
-                catalogs, findings = _validated_catalog_snapshot(config, installer_payload=updated)
-                if disabling and any(
-                    host.get("installer_id") == record_id and host.get("provisioning_state") in ("ready", "staged")
-                    for host in catalogs["hosts"]
-                ):
-                    raise CatalogError("Reassign the installer on Ready or Staged hosts before disabling it.")
+                catalogs, findings = _validated_catalog_snapshot(config, catalog_payloads={catalog: updated})
+                if disabling and _ready_catalog_dependents(catalog, record_id, catalogs):
+                    raise CatalogError(disable_message)
                 errors = [item for item in findings if item.severity == "error"]
                 for item in errors:
-                    if not item.catalog or (item.catalog == "installers" and item.record_id == record_id):
+                    if not item.catalog or (item.catalog == catalog and item.record_id == record_id):
                         raise CatalogError(item.message)
                 downstream = {
                     (item.catalog, item.record_id, item.message) for item in errors if item.catalog in {"hosts", "templates"}
                 }
                 if downstream:
-                    _, before = _validated_catalog_snapshot(config, installer_payload=payload)
+                    _, before = _validated_catalog_snapshot(config, catalog_payloads={catalog: payload})
                     previous = {
                         (item.catalog, item.record_id, item.message) for item in before if item.severity == "error"
                     }
                     if downstream - previous:
                         raise CatalogError("This edit introduces validation errors on a dependent host or template.")
-                step = "Write the installer audit record"
+                step = f"Write the {kind} audit record"
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared", submit)
-                step = f"Replace the installer catalog at {target}"
+                step = f"Replace the {kind} catalog at {target}"
                 return updated
 
-            step = f"Lock and read the installer catalog at {target}"
-            _replace_managed_file(target, config.lock_dir, "installers.yaml.lock", revision, prepare, "installer catalog")
-            step = "Record the completed installer save"
+            step = f"Lock and read the {kind} catalog at {target}"
+            _replace_managed_file(target, config.lock_dir, f"{catalog}.yaml.lock", revision, prepare, f"{kind} catalog")
+            step = f"Record the completed {kind} save"
             _host_edit_audit(audit, identity, event_id, record_id, "saved", submit)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(reload_url, quote=True)}">Reload form</a>.</p>', "409 Conflict")
     except CatalogError as error:
         return page(form(values, revision, str(error)), "400 Bad Request")
     except OSError as error:
-        return page("<p>The save could not be confirmed. Check the installer catalog and audit log before retrying.</p>"
+        return page(f"<p>The save could not be confirmed. Check the {kind} catalog and audit log before retrying.</p>"
                     + _file_error_detail(config, step, error), "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Cache-Control", "no-store")), b"")
 
@@ -3871,8 +3914,11 @@ def dispatch(
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in ("host_retire", "host_restore"):
         return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
-    if action in ("installer_create", "installer_create_submit", "installer_edit", "installer_update"):
-        return _installer_editor(action, environ, body, _query_value(params, "id"), active, identity)
+    if action in (
+        "installer_create", "installer_create_submit", "installer_edit", "installer_update",
+        "role_create", "role_create_submit", "role_edit", "role_update",
+    ):
+        return _catalog_editor(action, environ, body, _query_value(params, "id"), active, identity)
     if action in ("apply", "apply_submit") and active.enable_dhcp_apply:
         return _dhcp_apply(action, environ, body, active, identity)
     if action in ("inventory_publish", "inventory_publish_submit") and active.enable_inventory_publish:
@@ -3966,9 +4012,10 @@ def dispatch(
                 public=False, identity=identity, config=active,
             )
         detail = _record_detail(catalog_action, record, catalogs)
-        if catalog_action == "installers" and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
-            edit_query = html.escape(urlencode({"action": "installer_edit", "id": record_id}), quote=True)
-            detail = f'<p><a href="?{edit_query}">Edit installer</a></p>' + detail
+        if catalog_action in ("installers", "roles") and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+            kind = catalog_action[:-1]
+            edit_query = html.escape(urlencode({"action": f"{kind}_edit", "id": record_id}), quote=True)
+            detail = f'<p><a href="?{edit_query}">Edit {kind}</a></p>' + detail
         if (
             catalog_action == "hosts" and active.enable_kickstart_publish and "apply" in identity.capabilities
             and _query_value(params, "result") == "kickstart_published"

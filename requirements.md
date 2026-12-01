@@ -377,6 +377,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - `roles`, `role_view`, `role_create`, `role_create_submit`, `role_edit`, and `role_update` shall provide compact list/detail/form flows.
 - Show role name, path, description, enabled state, referencing hosts/templates, and validation status.
 - New/edited role paths must be validated against the configured allowed roots; the browser shall not offer arbitrary filesystem browsing.
+- The role edit form shall list referencing hosts and templates. Disabling a role shall be blocked while a Ready or Staged host uses it directly or through a selected template.
 - Template/host role ordering shall be visible and adjustable with accessible controls.
 - Role metadata deletion shall be dependency-checked; catalog changes do not execute playbooks.
 

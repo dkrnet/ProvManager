@@ -131,6 +131,68 @@ def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path
     assert load_catalog(str(catalog))[0]["enabled"] is True
 
 
+def test_role_editor_checks_path_and_dependents(tmp_path: Path) -> None:
+    root = tmp_path / "ansible"
+    role_path = root / "base"
+    role_path.mkdir(parents=True)
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    config = replace(_config(tmp_path), ansible_root=str(root), lock_dir=str(tmp_path), audit_log_file=str(audit))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+    target = Path(config.roles_file)
+
+    def request(action, method="GET", record_id="", data=None, identity=admin):
+        return dispatch(
+            {"QUERY_STRING": urlencode({"action": action, "id": record_id}), "REMOTE_USER": identity.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            urlencode(data or {}).encode(), config, lambda username, current: identity,
+        )
+
+    def confirmation(response):
+        assert response.status == "200 OK"
+        return {
+            field: re.search(fr'name="{field}" value="([0-9a-f]+)"'.encode(), response.body)[1].decode()
+            for field in ("revision", "csrf")
+        }
+
+    assert b'</table><div class="list-summary"><a href="?action=role_create">Add role</a>' in request("roles").body
+    assert request("role_create", identity=viewer).status.startswith("403")
+    create = request("role_create")
+    record_id = re.search(rb'action=role_create_submit&amp;id=([0-9a-f-]+)', create.body)[1].decode()
+    fields = {
+        **confirmation(create), "name": "Base", "description": "", "role_path": str(role_path), "enabled": "true",
+    }
+    before = target.read_bytes()
+    invalid = request("role_create_submit", "POST", record_id, {**fields, "role_path": str(tmp_path)})
+    assert invalid.status.startswith("400") and b"outside the approved Ansible root" in invalid.body
+    assert target.read_bytes() == before and not audit.read_bytes()
+    created = request("role_create_submit", "POST", record_id, fields)
+    assert ("Location", f"?action=role_view&id={record_id}") in created.headers
+    assert b"Edit role" in request("role_view", record_id=record_id).body
+    Path(config.templates_file).write_text(
+        f"schema_version: 1\nrecords: [{{id: ks, name: Setup, template_type: kickstart, role_ids: [{record_id}]}}]\n",
+        encoding="utf-8",
+    )
+    hosts = Path(config.hosts_file)
+    hosts.write_text(
+        "schema_version: 1\nrecords: [{id: h, hostname: build.example, kickstart_template_id: ks, provisioning_state: staged}]\n",
+        encoding="utf-8",
+    )
+    edit = request("role_edit", record_id=record_id)
+    assert b"Setup" in edit.body and b"selected templates before disabling" in edit.body
+    changes = {**fields, **confirmation(edit), "enabled": "false", "name": "Renamed"}
+    blocked = request("role_update", "POST", record_id, changes)
+    assert blocked.status.startswith("400") and b"selected templates before disabling" in blocked.body
+    assert load_catalog(str(target))[0]["enabled"] is True
+    hosts.write_text(hosts.read_text(encoding="utf-8").replace("staged", "unconfigured"), encoding="utf-8")
+    assert request("role_update", "POST", record_id, changes).status.startswith("303")
+    updated, = load_catalog(str(target))
+    assert updated["id"] == record_id and updated["enabled"] is False and updated["name"] == "Renamed"
+    assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 4
+
+
 def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_path: Path, monkeypatch) -> None:
     config = _config(tmp_path)
     hosts = [

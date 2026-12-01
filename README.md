@@ -406,6 +406,15 @@ The CGI account needs permission to replace the existing `INSTALLERS_FILE`
 in its parent directory and to write to `LOCK_DIR` and the audit log.
 Installer editing uses the same CSRF secret as host editing.
 
+### Ansible role editing
+
+Use **Ansible Roles → Add role** or **Edit role** on a role's detail page.
+Enter the absolute path to a readable role directory under `ANSIBLE_ROOT`.
+The edit page lists hosts and templates that reference the role. To disable
+it, first remove it from Ready or Staged hosts and from templates they use.
+The CGI account needs permission to replace `ROLES_FILE` in its parent
+directory. The form uses the shared CSRF secret, lock directory, and audit log.
+
 ### Host editing
 
 Use **Add host** below the Hosts list to create a host. Enter its hostname,
