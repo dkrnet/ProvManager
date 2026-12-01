@@ -13,7 +13,12 @@ READER = Identity("reader", "Reader", frozenset(), frozenset({"hosts_read", "cat
 def _config(tmp_path: Path, records: str, page_size: int = 50) -> Config:
     hosts = tmp_path / "hosts.yaml"
     hosts.write_text("schema_version: 1\nrecords:\n" + records, encoding="utf-8")
-    return replace(Config(), hosts_file=str(hosts), list_page_size=page_size)
+    catalogs = {}
+    for name in ("installers", "templates", "roles"):
+        path = tmp_path / f"{name}.yaml"
+        path.write_text("schema_version: 1\nrecords: []\n", encoding="utf-8")
+        catalogs[f"{name}_file"] = str(path)
+    return replace(Config(), hosts_file=str(hosts), list_page_size=page_size, **catalogs)
 
 
 def _request(config: Config, query: str, identity: Identity = READER):
@@ -149,6 +154,36 @@ def test_upper_pagination_shares_summary_row_with_matching_count(tmp_path: Path)
     assert b'<select name="page" aria-label="Page"' in summary
     assert b'<option value="1" selected>1</option></select> of 1' in summary
     assert b".list-summary{display:flex;justify-content:space-between;align-items:center;gap:1rem;font-size:.82rem}" in response.body
+
+
+def test_host_filters_combine_and_are_preserved_across_navigation(tmp_path: Path) -> None:
+    config = _config(
+        tmp_path,
+        "  - {id: a, hostname: alpha.example, enabled: true, provisioning_state: ready, installer_id: i, kickstart_template_id: ks}\n"
+        "  - {id: b, hostname: beta.example, enabled: true, provisioning_state: ready, installer_id: i, boot_template_id: ks}\n"
+        "  - {id: c, hostname: charlie.example, enabled: true, provisioning_state: staged, installer_id: i, kickstart_template_id: ks}\n"
+        "  - {id: d, hostname: delta.example, enabled: true, provisioning_state: ready, installer_id: other, kickstart_template_id: ks}\n"
+        "  - {id: e, hostname: echo.example, enabled: true, provisioning_state: ready, installer_id: i, role_ids: [base]}\n",
+        page_size=1,
+    )
+    for path, metadata in (
+        (config.installers_file, "id: i, name: Rocky"),
+        (config.templates_file, "id: ks, name: Setup, role_ids: [base]"),
+        (config.roles_file, "id: base, name: Base"),
+    ):
+        Path(path).write_text(f"schema_version: 1\nrecords: [{{{metadata}}}]\n", encoding="utf-8")
+    filters = "provisioning_state=ready&installer_id=i&template_id=ks&role_id=base&enabled=true&q=example"
+    first = _request(config, filters).body
+    assert b"2 matching record(s)" in first and b">alpha.example</a>" in first
+    assert b'<option value="i" selected>Rocky</option>' in first
+    assert b'<option value="ks" selected>Setup</option>' in first
+    assert b'<option value="base" selected>Base</option>' in first
+    assert first.count(b'<input type="hidden" name="role_id" value="base">') == 3
+    assert b'page=2&amp;sort=hostname&amp;direction=asc&amp;q=example&amp;enabled=true&amp;provisioning_state=ready' in first
+    assert b'sort=hostname&amp;direction=desc&amp;q=example&amp;enabled=true&amp;provisioning_state=ready' in first
+    second = _request(config, filters + "&page=2").body
+    assert b">beta.example</a>" in second and b">charlie.example</a>" not in second
+    assert b"5 matching record(s)" in _request(config, "role_id=base").body
 
 
 def test_search_controls_share_utility_row_with_welcome(tmp_path: Path) -> None:

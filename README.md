@@ -504,7 +504,12 @@ The CGI account needs permission to replace the source in its parent directory
 and to write to `LOCK_DIR`, `BACKUP_DIR`, and the audit log. Keep backups outside
 the Kickstart, TFTP, and Ansible roots.
 
-### Host editing
+### Filter and edit hosts
+
+On **Hosts**, filter by enabled status, provisioning state, installer,
+template, or Ansible role. Role filtering includes roles assigned directly
+and those inherited from selected templates. Filters combine with search
+and stay in effect when you sort or change pages.
 
 Use **Add host** below the Hosts list to create a host. Enter its hostname,
 first interface name, and MAC address. Use **Add another interface** to

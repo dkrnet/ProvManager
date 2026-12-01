@@ -2385,26 +2385,70 @@ def _edit_settings(action, environ, body, config, identity, config_path):
     return Response("303 See Other", (("Location", "?action=settings&result=saved"), ("Cache-Control", "no-store")), b"")
 
 
-def _catalog_search_controls(action: str, params: Mapping[str, List[str]]) -> str:
-    query = _query_value(params, "q")
-    enabled_filter = _query_value(params, "enabled").casefold()
-    enabled_input = '<input type="hidden" name="enabled" value="{}">'.format(html.escape(enabled_filter, quote=True)) if enabled_filter else ""
-    return """<form class="catalog-search" method="get"><input type="hidden" name="action" value="{action}">{enabled_input}
-<label class="visually-hidden" for="catalog-search">Search</label><input id="catalog-search" name="q" value="{query}" placeholder="Search" type="search"></form>""".format(
-        action=action, enabled_input=enabled_input, query=html.escape(query, quote=True)
+HOST_LIST_FILTERS = ("provisioning_state", "installer_id", "template_id", "role_id")
+
+
+def _catalog_filters(action, params):
+    keys = ("q", "enabled", *(HOST_LIST_FILTERS if action == "hosts" else ()))
+    return {key: value for key in keys if (value := _query_value(params, key))}
+
+
+def _hidden_query_inputs(values):
+    return "".join(
+        f'<input type="hidden" name="{html.escape(key, quote=True)}" value="{html.escape(value, quote=True)}">'
+        for key, value in values.items() if value
     )
 
 
-def _catalog_status_controls(action: str, params: Mapping[str, List[str]]) -> str:
+def _catalog_search_controls(action: str, params: Mapping[str, List[str]]) -> str:
+    query = _query_value(params, "q")
+    filters = _catalog_filters(action, params)
+    filters.pop("q", None)
+    filters.update({key: _query_value(params, key) for key in ("sort", "direction")})
+    return """<form class="catalog-search" method="get"><input type="hidden" name="action" value="{action}">{hidden}
+<label class="visually-hidden" for="catalog-search">Search</label><input id="catalog-search" name="q" value="{query}" placeholder="Search" type="search"></form>""".format(
+        action=action, hidden=_hidden_query_inputs(filters), query=html.escape(query, quote=True)
+    )
+
+
+def _host_filter_selects(params, catalogs):
+    controls = []
+    for key, label, catalog in (
+        ("provisioning_state", "Provisioning state", None),
+        ("installer_id", "Installer", "installers"),
+        ("template_id", "Template", "templates"),
+        ("role_id", "Ansible role", "roles"),
+    ):
+        selected = _query_value(params, key)
+        if catalog is None:
+            options = {state: state.capitalize() for state in HOST_PROVISIONING_STATES}
+        else:
+            records = catalogs.get(catalog, [])
+            options = {record["id"]: str(record.get("name") or record["id"]) for record in records}
+            options = dict(sorted(options.items(), key=lambda item: (item[1].casefold(), item[0])))
+        if selected and selected not in options:
+            options[selected] = f"{selected} (unavailable)"
+        choices = "".join(
+            f'<option value="{html.escape(value, quote=True)}"{" selected" if value == selected else ""}>'
+            f'{html.escape(text)}</option>'
+            for value, text in {"": "All", **options}.items()
+        )
+        controls.append(f'<label for="{key}-filter">{label}</label><select id="{key}-filter" name="{key}">{choices}</select>')
+    return "".join(controls)
+
+
+def _catalog_status_controls(action: str, params: Mapping[str, List[str]], catalogs) -> str:
     query = _query_value(params, "q")
     enabled_filter = _query_value(params, "enabled").casefold()
-    query_input = '<input type="hidden" name="q" value="{}">'.format(html.escape(query, quote=True)) if query else ""
-    return """<form class="status-filter" method="get"><input type="hidden" name="action" value="{action}">{query_input}
+    preserved = {key: _query_value(params, key) for key in ("sort", "direction")}
+    return """<form class="status-filter" method="get"{style}><input type="hidden" name="action" value="{action}">{hidden}
 <label for="enabled-filter">Status</label><select id="enabled-filter" name="enabled">
 <option value="">All</option><option value="true"{true_selected}>Enabled</option><option value="false"{false_selected}>Disabled</option>
-</select><button type="submit">Filter</button><a href="?action={action}">Reset</a></form>""".format(
+</select>{host_filters}<button type="submit">Filter</button><a href="?action={action}">Reset</a></form>""".format(
         action=action,
-        query_input=query_input,
+        style=' style="flex-wrap:wrap"' if action == "hosts" else "",
+        hidden=_hidden_query_inputs({"q": query, **preserved}),
+        host_filters=_host_filter_selects(params, catalogs) if action == "hosts" else "",
         true_selected=" selected" if enabled_filter == "true" else "",
         false_selected=" selected" if enabled_filter == "false" else "",
     )
@@ -2427,10 +2471,33 @@ def _host_list_record(record: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[str, List[str]], config: Config, finding_counts: Optional[Mapping[str, int]] = None, can_add_record: bool = False) -> str:
+def _filter_hosts(records, filters, templates):
+    for key in ("provisioning_state", "installer_id"):
+        if key in filters:
+            default = "unconfigured" if key == "provisioning_state" else None
+            records = [host for host in records if host.get(key, default) == filters[key]]
+    if template_id := filters.get("template_id"):
+        records = [host for host in records if any(host.get(field) == template_id for field in HOST_TEMPLATE_TYPES)]
+    if role_id := filters.get("role_id"):
+        selected_templates = {
+            item["id"] for item in templates
+            if isinstance(item.get("role_ids"), list) and role_id in item["role_ids"]
+        }
+        records = [
+            host for host in records if (isinstance(host.get("role_ids"), list) and role_id in host["role_ids"])
+            or any(isinstance(host.get(field), str) and host[field] in selected_templates for field in HOST_TEMPLATE_TYPES)
+        ]
+    return records
+
+
+def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[str, List[str]], config: Config,
+                   finding_counts: Optional[Mapping[str, int]] = None, can_add_record: bool = False,
+                   *, filter_catalogs: Optional[Mapping[str, list]] = None) -> str:
     title, _path_field, sort_field, columns = CATALOG_ACTIONS[action]
+    filters = _catalog_filters(action, params)
+    filter_catalogs = filter_catalogs or {}
     if action == "hosts":
-        records = [_host_list_record(record) for record in records]
+        records = [_host_list_record(record) for record in _filter_hosts(records, filters, filter_catalogs.get("templates", []))]
     query = _query_value(params, "q")
     enabled_filter = _query_value(params, "enabled").casefold()
     selected_sort = _query_value(params, "sort")
@@ -2458,11 +2525,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
     heading_cells = []
     for column in sortable_columns:
         next_direction = "desc" if selected_sort == column and direction == "asc" else "asc"
-        heading_query = {"action": action, "sort": column, "direction": next_direction}
-        if query:
-            heading_query["q"] = query
-        if enabled_filter:
-            heading_query["enabled"] = enabled_filter
+        heading_query = {"action": action, "sort": column, "direction": next_direction, **filters}
         heading_cells.append('<th scope="col"><a href="?{}">{}</a></th>'.format(
             html.escape(urlencode(heading_query), quote=True), html.escape(column.replace("_", " ").title())
         ))
@@ -2492,7 +2555,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
             rendered_rows.append("<tr>{}</tr>".format("".join(cells)))
         rows = "".join(rendered_rows)
     page_controls = _pagination_controls(
-        action, page, page_count, {"sort": selected_sort, "direction": direction, "q": query, "enabled": enabled_filter}
+        action, page, page_count, {"sort": selected_sort, "direction": direction, **filters}
     )
     summary = _matching_count(len(sorted_records), "record(s)", page_controls)
     footer = page_controls
@@ -2500,7 +2563,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
         create_action, label = CATALOG_ADD_LINKS[action]
         footer = f'<div class="list-summary"><a href="?action={create_action}">{label}</a>{page_controls}</div>'
     return '{}{}<table><thead><tr>{}</tr></thead><tbody>{}</tbody></table>{}'.format(
-        _catalog_status_controls(action, params), summary, headings, rows, footer
+        _catalog_status_controls(action, params, filter_catalogs), summary, headings, rows, footer
     )
 
 
@@ -5308,7 +5371,19 @@ def dispatch(
             add_link is not None and ACTION_CAPABILITIES[add_link[0]] in identity.capabilities
             and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32
         )
-        content = _catalog_table(action, records, params, active, finding_counts, can_add_record)
+        filter_catalogs = {}
+        if action == "hosts" and "catalogs_read" in identity.capabilities:
+            if can_validate:
+                filter_catalogs = catalogs
+            else:
+                for name in ("installers", "templates", "roles"):
+                    try:
+                        filter_catalogs[name] = load_catalog(getattr(active, CATALOG_ACTIONS[name][1]))
+                    except CatalogError:
+                        pass
+        content = _catalog_table(
+            action, records, params, active, finding_counts, can_add_record, filter_catalogs=filter_catalogs
+        )
         if action == "hosts" and can_validate:
             content = '<p><a href="?action=dhcp_preview">DHCP preview</a></p>' + content
         if action == "roles" and {"preview", "hosts_read"}.issubset(identity.capabilities):
