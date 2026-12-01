@@ -45,6 +45,7 @@ MAX_TEMPLATE_BYTES=1048576
 ENABLE_DHCP_APPLY=false
 ENABLE_KICKSTART_PUBLISH=false
 ENABLE_BOOT_PUBLISH=false
+ENABLE_INVENTORY_PUBLISH=false
 
 # Execution and automatic service reload are unavailable in this version.
 ENABLE_PROVISIONING_EXECUTION=false

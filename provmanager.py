@@ -104,6 +104,8 @@ ACTION_CAPABILITIES = {
     "kickstart_publish_submit": "apply",
     "boot_publish": "apply",
     "boot_publish_submit": "apply",
+    "inventory_publish": "apply",
+    "inventory_publish_submit": "apply",
     "validate": "preview",
     "generate_submit": "generate",
     "apply": "apply",
@@ -182,6 +184,7 @@ class Config:
     enable_dhcp_apply: bool = False
     enable_kickstart_publish: bool = False
     enable_boot_publish: bool = False
+    enable_inventory_publish: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,6 +238,7 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "apply_submit": "DHCP reservations apply",
             "kickstart_publish_submit": "Kickstart publish",
             "boot_publish_submit": "UEFI boot configuration publish",
+            "inventory_publish_submit": "Ansible inventory publish",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1469,7 +1473,7 @@ _PATH_FIELDS = frozenset(
     name for name in _CONFIG_KEYS.values() if name.endswith(("_file", "_dir", "_root"))
 )
 _BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload", "enable_dhcp_apply",
-                          "publish_verbose", "enable_kickstart_publish", "enable_boot_publish"})
+                          "publish_verbose", "enable_kickstart_publish", "enable_boot_publish", "enable_inventory_publish"})
 _PATH_LIST_FIELDS = frozenset({"installer_roots"})
 _INT_FIELDS = frozenset(
     {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes"}
@@ -1553,11 +1557,55 @@ class Response:
         return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + self.body
 
 
+def _inventory_data(hosts, findings, *, publishing=False):
+    invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
+    warned = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "warning"}
+    included = {}
+    included_rows = []
+    groups = {}
+    excluded = []
+    for host in sorted(hosts, key=lambda record: (str(record.get("hostname") or record["id"]).casefold(), record["id"])):
+        hostname = host.get("hostname") or host["id"]
+        validation_link = ""
+        if host.get("provisioning_state") == "retired" or host.get("enabled", True) is False:
+            reason = "Retired" if host.get("provisioning_state") == "retired" else "Disabled"
+        elif host.get("provisioning_state") not in ("ready", "staged"):
+            reason = "Provisioning state must be ready or staged"
+        elif host["id"] in invalid:
+            if publishing:
+                raise CatalogError("An enabled ready or staged host has blocking findings. See Validation.")
+            reason = "Has validation errors"
+            query = urlencode({"action": "validate", **_validation_scope("hosts", host["id"]), "severity": "error"})
+            validation_link = ' (<a href="?{}">View validation errors</a>)'.format(html.escape(query, quote=True))
+        else:
+            address = _template_value("ipv4_address", host, {}, {}, None) or host.get("ipv6_address")
+            if publishing and hostname in included:
+                raise CatalogError("The inventory contains duplicate hostnames.")
+            included[hostname] = {"ansible_host": address} if address else {}
+            for name, value in sorted(host.get("inventory_variables", {}).items()):
+                if publishing and _sensitive_key(name):
+                    raise CatalogError("An eligible host has a sensitive inventory variable. Remove it before publishing.")
+                included[hostname][name] = "[redacted]" if _sensitive_key(name) else value
+            membership = sorted(host.get("inventory_groups", []))
+            for group in membership:
+                groups.setdefault(group, {})[hostname] = {}
+            group_label = html.escape(", ".join(membership)) if membership else "No custom groups"
+            warning_link = ""
+            if host["id"] in warned:
+                query = urlencode({"action": "validate", **_validation_scope("hosts", host["id"]), "severity": "warning"})
+                warning_link = ' (<a href="?{}">View validation warnings</a>)'.format(html.escape(query, quote=True))
+            included_rows.append(f"<li>{_record_link('hosts', host)} — {group_label}{warning_link}</li>")
+            continue
+        excluded.append(f"<li>{_record_link('hosts', host)} — {reason}{validation_link}</li>")
+    all_group = {"hosts": included}
+    if groups:
+        all_group["children"] = {name: {"hosts": groups[name]} for name in sorted(groups)}
+    return {"all": all_group}, included_rows, excluded
+
+
 def _inventory_preview(hosts: List[Dict[str, Any]], findings: List[Finding], selected_group: str = "") -> str:
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
         return '<p>Inventory preview is unavailable because a catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>'
-    invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
-    warned = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "warning"}
     available_groups = sorted({
         name for host in hosts if isinstance(host.get("inventory_groups"), list)
         for name in host["inventory_groups"]
@@ -1581,45 +1629,12 @@ def _inventory_preview(hosts: List[Dict[str, Any]], findings: List[Finding], sel
             host for host in hosts
             if isinstance(host.get("inventory_groups"), list) and selected_group in host["inventory_groups"]
         ]
-    included = {}
-    included_rows = []
-    groups = {}
-    excluded = []
-    for host in sorted(hosts, key=lambda record: (str(record.get("hostname") or record["id"]).casefold(), record["id"])):
-        hostname = host.get("hostname") or host["id"]
-        validation_link = ""
-        if host.get("provisioning_state") == "retired" or host.get("enabled", True) is False:
-            reason = "Retired" if host.get("provisioning_state") == "retired" else "Disabled"
-        elif host.get("provisioning_state") not in ("ready", "staged"):
-            reason = "Provisioning state must be ready or staged"
-        elif host["id"] in invalid:
-            reason = "Has validation errors"
-            query = urlencode({"action": "validate", **_validation_scope("hosts", host["id"]), "severity": "error"})
-            validation_link = ' (<a href="?{}">View validation errors</a>)'.format(html.escape(query, quote=True))
-        else:
-            address = _template_value("ipv4_address", host, {}, {}, None) or host.get("ipv6_address")
-            included[hostname] = {"ansible_host": address} if address else {}
-            for name, value in sorted(host.get("inventory_variables", {}).items()):
-                included[hostname][name] = "[redacted]" if _sensitive_key(name) else value
-            membership = sorted(host.get("inventory_groups", []))
-            for group in membership:
-                groups.setdefault(group, {})[hostname] = {}
-            group_label = html.escape(", ".join(membership)) if membership else "No custom groups"
-            warning_link = ""
-            if host["id"] in warned:
-                query = urlencode({"action": "validate", **_validation_scope("hosts", host["id"]), "severity": "warning"})
-                warning_link = ' (<a href="?{}">View validation warnings</a>)'.format(html.escape(query, quote=True))
-            included_rows.append(f"<li>{_record_link('hosts', host)} — {group_label}{warning_link}</li>")
-            continue
-        excluded.append(f"<li>{_record_link('hosts', host)} — {reason}{validation_link}</li>")
-    all_group = {"hosts": included}
-    if groups:
-        all_group["children"] = {name: {"hosts": groups[name]} for name in sorted(groups)}
-    inventory = yaml.safe_dump({"all": all_group}, sort_keys=False, allow_unicode=True)
+    inventory_data, included_rows, excluded = _inventory_data(hosts, findings)
+    inventory = yaml.safe_dump(inventory_data, sort_keys=False, allow_unicode=True)
     inclusions = "<ul>{}</ul>".format("".join(included_rows)) if included_rows else "<p>No hosts included.</p>"
     exclusions = "<ul>{}</ul>".format("".join(excluded)) if excluded else "<p>No hosts excluded.</p>"
     return (
-        f"{controls}<p>Read-only preview. {len(included)} included, {len(excluded)} excluded.</p>"
+        f"{controls}<p>Read-only preview. {len(included_rows)} included, {len(excluded)} excluded.</p>"
         f"<h2>Included hosts</h2>{inclusions}"
         f"<h2>Excluded hosts</h2>{exclusions}"
         f"<h2>Inventory YAML</h2><pre>{html.escape(inventory)}</pre>"
@@ -1749,6 +1764,8 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
     published = ""
     if "apply" in identity.capabilities:
         published = _dhcp_status(config, catalogs, findings) + _publication_dashboard(config, catalogs, findings)
+        if config.enable_inventory_publish:
+            stages.append('<li><a href="?action=inventory_publish">Publish Ansible inventory</a></li>')
     return f'<h2>Host readiness</h2>{readiness}{published}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
 
 
@@ -2631,6 +2648,117 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")
 
 
+def _publish_inventory(action, environ, body, config, identity):
+    title = "Publish Ansible inventory"
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
+        return page("<p>Host and catalog read access are required.</p>", "403 Forbidden")
+    method = "GET" if action == "inventory_publish" else "POST"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Publishing requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    target = config.inventory_output_file
+    review = '<p><a href="?action=inventory_publish">Review Ansible inventory</a>.</p>'
+
+    def candidate():
+        catalogs, findings = _validated_catalog_snapshot(config)
+        if any(not finding.catalog and finding.severity == "error" for finding in findings):
+            raise CatalogError("A catalog could not be loaded. See Validation.")
+        protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
+                     config.audit_log_file, config.site_config_file, config.dhcp_hosts_file, config.dhcp_config_file]
+        protected.extend(item.get("content_path") for item in catalogs["templates"])
+        resolved = os.path.realpath(target)
+        if (
+            not _inside(target, config.ansible_root) or resolved == os.path.realpath(config.ansible_root)
+            or any(_inside(target, root) for root in (config.tftp_root, config.kickstart_root, config.backup_dir, config.lock_dir))
+            or any(resolved == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
+            or any(_inside(target, path) for item in catalogs["roles"]
+                   if isinstance(path := item.get("role_path"), str) and path)
+        ):
+            raise CatalogError("INVENTORY_OUTPUT_FILE must be inside ANSIBLE_ROOT and separate from other provisioning files.")
+        data, _, _ = _inventory_data(catalogs["hosts"], findings, publishing=True)
+        rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+        if yaml.safe_load(rendered) != data:
+            raise CatalogError("The generated inventory failed YAML validation.")
+        return rendered.encode("utf-8")
+
+    def token_for(revision, content):
+        resolved_revision = _publication_revision(target, None, content)
+        return _host_edit_token(secret, identity.username, target, f"{revision}:{resolved_revision}", "inventory_publish_submit")
+
+    step = "Read the inventory target"
+    try:
+        if method == "GET":
+            content = candidate()
+            _, previous = _managed_file_snapshot(target, "Ansible inventory target", create=True)
+            revision = _host_catalog_revision(previous) if previous is not None else "missing"
+            confirmation = (
+                '<p>The published inventory already matches this output.</p>' if previous == content else
+                '<form method="post" action="?action=inventory_publish_submit">'
+                f'<input type="hidden" name="revision" value="{revision}">'
+                f'<input type="hidden" name="csrf" value="{token_for(revision, content)}">'
+                '<button type="submit">Publish Ansible inventory</button></form>'
+            )
+            return page(
+                f'<p>Publish the complete inventory to <code>{html.escape(target)}</code>.</p>'
+                f'<h2>Proposed inventory</h2><pre>{html.escape(content.decode("utf-8"))}</pre>{confirmation}'
+            )
+        if len(body) > HOST_FORM_LIMIT:
+            return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded confirmation form.</p>", "415 Unsupported Media Type")
+        try:
+            fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=2)
+            if set(fields) != {"csrf", "revision"} or any(len(values) != 1 for values in fields.values()):
+                raise ValueError
+            token, revision = fields["csrf"][0], fields["revision"][0]
+            if not re.fullmatch(r"[0-9a-f]{64}", token) or not re.fullmatch(r"missing|[0-9a-f]{64}", revision):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
+        event_id = str(uuid.uuid4())
+        step = "Open the audit log"
+        with _open_host_audit(config) as audit:
+            def prepare(previous):
+                nonlocal step
+                step = "Recheck the proposed inventory"
+                content = candidate()
+                if not hmac.compare_digest(token, token_for(revision, content)):
+                    raise HostCatalogConflict("The confirmation is stale or invalid.")
+                if previous == content:
+                    return content
+                if previous is not None:
+                    step = "Back up the current inventory"
+                    _backup_published_file(config, "inventory", target, previous, content, None, identity.username)
+                step = "Write the audit record"
+                _host_edit_audit(audit, identity, event_id, target, "prepared", action)
+                step = "Write the inventory"
+                return content
+
+            # Check the configured path before opening it and recheck inside the lock.
+            candidate()
+            step = "Lock and read the inventory target"
+            saved = _replace_managed_file(target, config.lock_dir, "inventory-publication.lock", revision,
+                                          prepare, "Ansible inventory target", create=True)
+            if saved != revision:
+                step = "Record the completed publish"
+                _host_edit_audit(audit, identity, event_id, target, "saved", action)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))}</p>' + review, "409 Conflict")
+    except CatalogError as error:
+        return page(f'<p role="alert">{html.escape(str(error))}</p>', "400 Bad Request")
+    except OSError as error:
+        return page("<p>Inventory publishing could not be confirmed. Check the target, backup, and audit log.</p>"
+                    + _publish_error_detail(config, step, error), "500 Internal Server Error")
+    return Response("303 See Other", (("Location", "?action=preview&result=inventory_published"), ("Cache-Control", "no-store")), b"")
+
+
 def _publication_path(config, kind, host_id):
     identifier = _host_catalog_revision(host_id.encode("utf-8"))
     return os.path.join(config.lock_dir, f"published-{kind}-{identifier}.json")
@@ -2892,7 +3020,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                     return latest_content
                 if previous is not None and not unchanged:
                     step = f"Back up the {label} target"
-                    _backup_host_file(config, kind, target, previous, latest_content, host_id, identity.username)
+                    _backup_published_file(config, kind, target, previous, latest_content, host_id, identity.username)
                 step = "Write the audit record"
                 _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
                 step = f"Write the {label} target"
@@ -2921,7 +3049,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
-def _backup_host_file(config, kind, target, previous, content, host_id, actor):
+def _backup_published_file(config, kind, target, previous, content, host_id, actor):
     if not os.path.isabs(config.backup_dir) or any(
         _inside(config.backup_dir, root) for root in (config.kickstart_root, config.tftp_root)
     ):
@@ -2936,7 +3064,8 @@ def _backup_host_file(config, kind, target, previous, content, host_id, actor):
         "previous_sha256": _host_catalog_revision(previous), "candidate_sha256": _host_catalog_revision(content),
     }
     try:
-        for name, data in (("previous.cfg", previous), ("manifest.json", json.dumps(manifest).encode("utf-8"))):
+        previous_name = "previous.yml" if kind == "inventory" else "previous.cfg"
+        for name, data in ((previous_name, previous), ("manifest.json", json.dumps(manifest).encode("utf-8"))):
             with open(os.path.join(directory, name), "wb") as stream:
                 stream.write(data)
                 stream.flush()
@@ -3503,6 +3632,8 @@ def dispatch(
         return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in ("apply", "apply_submit") and active.enable_dhcp_apply:
         return _dhcp_apply(action, environ, body, active, identity)
+    if action in ("inventory_publish", "inventory_publish_submit") and active.enable_inventory_publish:
+        return _publish_inventory(action, environ, body, active, identity)
     if (
         (action in ("kickstart_publish", "kickstart_publish_submit") and active.enable_kickstart_publish)
         or (action in ("boot_publish", "boot_publish_submit") and active.enable_boot_publish)
@@ -3667,6 +3798,10 @@ def dispatch(
         if host_error:
             return _html_response(title, f"<p>{html.escape(host_error.message)}</p>", "500 Internal Server Error", public=False, identity=identity, config=active)
         content = _inventory_preview(catalogs["hosts"], findings, _query_value(params, "group"))
+        if active.enable_inventory_publish and "apply" in identity.capabilities:
+            content += '<p><a href="?action=inventory_publish">Review full inventory for publishing</a></p>'
+            if _query_value(params, "result") == "inventory_published":
+                content = '<p role="status">Ansible inventory published successfully.</p>' + content
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "boot_kickstart_preview":
         title = "Boot and Kickstart preview"

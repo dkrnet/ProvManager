@@ -64,6 +64,7 @@ The following names define the application's configuration and defaults. Constan
 | `ENABLE_BOOT_PUBLISH` | `False` | Allow confirmed per-host UEFI GRUB configuration publishing to the configured TFTP root |
 | `ANSIBLE_ROOT` | `/data/provisioning/ansible/` | Approved Ansible content root |
 | `INVENTORY_OUTPUT_FILE` | `/data/provisioning/ansible/inventory/hosts.yml` | Generated inventory |
+| `ENABLE_INVENTORY_PUBLISH` | `False` | Allow confirmed publishing of the full Ansible inventory |
 | `GENERATED_OUTPUT_DIR` | `/data/provisioning/generated/` | Staging and preview artifacts |
 | `LOCK_DIR` | `/data/provisioning/locks/` | Stable lock files |
 | `BACKUP_DIR` | `/data/provisioning/backups/` | Pre-change backups |
@@ -440,6 +441,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Sensitive data shall never be exposed to unauthorized viewers or included in browser previews.
 - The output shall be validated as YAML and written atomically; avoid unsafe string concatenation and quoting errors.
 - The inventory target shall be `INVENTORY_OUTPUT_FILE` when explicitly applied, not when merely previewed.
+- Direct inventory publishing shall require Apply permission and a confirmed POST. Review the complete inventory, independent of preview filters. Reject blocking findings on eligible hosts, sensitive inventory variables, unsafe target paths, and changes to the reviewed output or target revision. Atomically replace the target after backing up any previous version. Record the operation in the audit log.
 - Ansible roles shall not execute merely because an inventory was generated.
 
 ## Apply Generated Configuration — `action=apply` / `action=apply_submit`

@@ -411,6 +411,68 @@ def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path)
     assert link not in _dispatch("action=roles", reader, config).body
 
 
+def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "ansible"
+    root.mkdir()
+    target = root / "hosts.yml"
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    config = replace(_config(tmp_path), ansible_root=str(root), inventory_output_file=str(target),
+                     backup_dir=str(backups), lock_dir=str(tmp_path / "locks"), audit_log_file=str(audit),
+                     enable_inventory_publish=True)
+    Path(config.lock_dir).mkdir()
+    hosts = [
+        {"id": "a", "hostname": "alpha.example", "provisioning_state": "ready", "inventory_groups": ["web"]},
+        {"id": "b", "hostname": "beta.example", "provisioning_state": "staged", "inventory_groups": ["db"]},
+    ]
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: (
+        {"hosts": hosts, "roles": [], "templates": []}, [],
+    ))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+
+    def request(action, method="GET", body=b"", identity=admin):
+        return dispatch(
+            {"QUERY_STRING": f"action={action}&group=web", "REMOTE_USER": identity.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            body, config, lambda username, active: identity,
+        )
+
+    def confirmation():
+        review = request("inventory_publish")
+        assert review.status == "200 OK" and b"alpha.example" in review.body and b"beta.example" in review.body
+        return urlencode({
+            field: re.search(fr'name="{field}" value="([^"]+)"'.encode(), review.body)[1].decode()
+            for field in ("revision", "csrf")
+        }).encode()
+
+    assert request("inventory_publish", identity=viewer).status.startswith("403")
+    assert request("inventory_publish_submit").status.startswith("405")
+    assert b"Review full inventory for publishing" in request("preview").body
+    reviewed = confirmation()
+    assert not target.exists()
+    hosts[0]["inventory_variables"] = {"rack": 2}
+    assert request("inventory_publish_submit", "POST", reviewed).status.startswith("409")
+    assert not target.exists() and not audit.read_bytes()
+    result = request("inventory_publish_submit", "POST", confirmation())
+    assert ("Location", "?action=preview&result=inventory_published") in result.headers
+    original = target.read_bytes()
+    assert b"rack: 2" in original and b"beta.example" in original
+    hosts[0]["inventory_variables"] = {"api_token": "private-test-value"}
+    blocked = request("inventory_publish")
+    assert blocked.status.startswith("400") and b"private-test-value" not in blocked.body
+    assert target.read_bytes() == original
+    hosts[0]["inventory_variables"] = {"rack": 3}
+    assert request("inventory_publish_submit", "POST", confirmation()).status.startswith("303")
+    assert b"rack: 3" in target.read_bytes()
+    backup, = backups.glob("inventory-*")
+    assert (backup / "previous.yml").read_bytes() == original
+    assert audit.read_bytes().count(b'"action": "inventory_publish_submit"') == 4
+
+
 def test_inventory_preview_filters_hosts_and_keeps_output_untouched(tmp_path: Path, monkeypatch) -> None:
     config = replace(_config(tmp_path), inventory_output_file=str(tmp_path / "inventory.yml"))
     Path(config.hosts_file).write_text(

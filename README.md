@@ -232,6 +232,21 @@ the existing file already matches, ProvManager records it without rewriting
 the file. If a hostname or MAC change gives the file a new path, publishing
 to the new path leaves the old file in place for the administrator to review.
 
+### Publish the Ansible inventory
+
+Set `ENABLE_INVENTORY_PUBLISH=true` and point `INVENTORY_OUTPUT_FILE` to a
+dedicated inventory file under `ANSIBLE_ROOT`. Give the CGI account permission
+to create, link, and rename files in that directory and to write to
+`LOCK_DIR`, `BACKUP_DIR`, and the audit log. New inventory files use mode
+`0640`. Existing file modes are preserved.
+
+From **Ansible Roles → Inventory preview**, select **Review full inventory
+for publishing**. Review the complete YAML and confirm. Preview filters
+do not affect what is published. Publishing blocks sensitive inventory
+variables and enabled Ready or Staged hosts with validation errors. Each
+replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
+Publishing writes the inventory file and records the operation in the audit log.
+
 ## Safety and reliability
 
 The design requires:
