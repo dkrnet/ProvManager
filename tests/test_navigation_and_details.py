@@ -452,6 +452,8 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert request("inventory_publish", identity=viewer).status.startswith("403")
     assert request("inventory_publish_submit").status.startswith("405")
     assert b"Review full inventory for publishing" in request("preview").body
+    dashboard = request("operations").body
+    assert b"<h2>Ansible inventory</h2><p><strong>Unable to check</strong>. The published inventory is missing." in dashboard
     reviewed = confirmation()
     assert not target.exists()
     hosts[0]["inventory_variables"] = {"rack": 2}
@@ -461,11 +463,18 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert ("Location", "?action=preview&result=inventory_published") in result.headers
     original = target.read_bytes()
     assert b"rack: 2" in original and b"beta.example" in original
+    assert b"<h2>Ansible inventory</h2><p><strong>Current</strong>" in request("operations").body
+    user = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_user"])
+    assert b"<h2>Ansible inventory</h2>" not in request("operations", identity=user).body
     hosts[0]["inventory_variables"] = {"api_token": "private-test-value"}
     blocked = request("inventory_publish")
     assert blocked.status.startswith("400") and b"private-test-value" not in blocked.body
+    dashboard = request("operations").body
+    assert b"<h2>Ansible inventory</h2><p><strong>Unable to check</strong>" in dashboard
+    assert b"private-test-value" not in dashboard
     assert target.read_bytes() == original
     hosts[0]["inventory_variables"] = {"rack": 3}
+    assert b"<h2>Ansible inventory</h2><p><strong>Needs publishing</strong>" in request("operations").body
     assert request("inventory_publish_submit", "POST", confirmation()).status.startswith("303")
     assert b"rack: 3" in target.read_bytes()
     backup, = backups.glob("inventory-*")

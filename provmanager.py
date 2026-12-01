@@ -1763,7 +1763,11 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
                 stages.append(f"<li><strong>{label}</strong> <small>{status}</small></li>")
     published = ""
     if "apply" in identity.capabilities:
-        published = _dhcp_status(config, catalogs, findings) + _publication_dashboard(config, catalogs, findings)
+        published = (
+            _dhcp_status(config, catalogs, findings)
+            + _inventory_status(config, catalogs, findings)
+            + _publication_dashboard(config, catalogs, findings)
+        )
         if config.enable_inventory_publish:
             stages.append('<li><a href="?action=inventory_publish">Publish Ansible inventory</a></li>')
     return f'<h2>Host readiness</h2>{readiness}{published}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
@@ -2485,11 +2489,11 @@ def _dhcp_include_target(config: Config) -> str:
     return target
 
 
-def _read_dhcp_include(target: str, size: int = -1) -> bytes:
+def _read_managed_output(target: str, label: str, size: int = -1) -> bytes:
     with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as current:
         metadata = os.fstat(current.fileno())
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-            raise CatalogError("The DHCP include must be an existing regular file with one link.")
+            raise CatalogError(f"The {label} must be an existing regular file with one link.")
         return current.read(size)
 
 
@@ -2512,7 +2516,7 @@ def _dhcp_status(config, catalogs, findings) -> str:
     try:
         content = _dhcp_candidate(catalogs, findings)
         target = _dhcp_include_target(config)
-        published = _read_dhcp_include(target, len(content) + 1)
+        published = _read_managed_output(target, "DHCP include", len(content) + 1)
         status = "Current" if published == content else "Needs apply"
     except CatalogError as error:
         status, explanation = "Unable to check", str(error)
@@ -2562,7 +2566,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     step = "Read the managed DHCP include"
     try:
         if action == "apply":
-            previous = _read_dhcp_include(target)
+            previous = _read_managed_output(target, "DHCP include")
             content = _dhcp_candidate(*_validated_catalog_snapshot(config))
             if content == previous:
                 return page(no_changes)
@@ -2648,6 +2652,45 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")
 
 
+def _inventory_candidate(config, catalogs, findings) -> bytes:
+    target = config.inventory_output_file
+    if any(not finding.catalog and finding.severity == "error" for finding in findings):
+        raise CatalogError("A catalog could not be loaded. See Validation.")
+    protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
+                 config.audit_log_file, config.site_config_file, config.dhcp_hosts_file, config.dhcp_config_file]
+    protected.extend(item.get("content_path") for item in catalogs.get("templates", []))
+    resolved = os.path.realpath(target)
+    if (
+        not _inside(target, config.ansible_root) or resolved == os.path.realpath(config.ansible_root)
+        or any(_inside(target, root) for root in (config.tftp_root, config.kickstart_root, config.backup_dir, config.lock_dir))
+        or any(resolved == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
+        or any(_inside(target, path) for item in catalogs.get("roles", [])
+               if isinstance(path := item.get("role_path"), str) and path)
+    ):
+        raise CatalogError("INVENTORY_OUTPUT_FILE must be inside ANSIBLE_ROOT and separate from other provisioning files.")
+    data, _, _ = _inventory_data(catalogs["hosts"], findings, publishing=True)
+    rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    if yaml.safe_load(rendered) != data:
+        raise CatalogError("The generated inventory failed YAML validation.")
+    return rendered.encode("utf-8")
+
+
+def _inventory_status(config, catalogs, findings) -> str:
+    explanation = ""
+    try:
+        content = _inventory_candidate(config, catalogs, findings)
+        published = _read_managed_output(config.inventory_output_file, "Ansible inventory", len(content) + 1)
+        status = "Current" if published == content else "Needs publishing"
+    except CatalogError as error:
+        status, explanation = "Unable to check", str(error)
+    except FileNotFoundError:
+        status, explanation = "Unable to check", "The published inventory is missing."
+    except OSError:
+        status, explanation = "Unable to check", "The published inventory could not be read."
+    detail = f" {html.escape(explanation)}" if explanation else ""
+    return f"<h2>Ansible inventory</h2><p><strong>{status}</strong>.{detail}</p>"
+
+
 def _publish_inventory(action, environ, body, config, identity):
     title = "Publish Ansible inventory"
 
@@ -2666,28 +2709,6 @@ def _publish_inventory(action, environ, body, config, identity):
     target = config.inventory_output_file
     review = '<p><a href="?action=inventory_publish">Review Ansible inventory</a>.</p>'
 
-    def candidate():
-        catalogs, findings = _validated_catalog_snapshot(config)
-        if any(not finding.catalog and finding.severity == "error" for finding in findings):
-            raise CatalogError("A catalog could not be loaded. See Validation.")
-        protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
-                     config.audit_log_file, config.site_config_file, config.dhcp_hosts_file, config.dhcp_config_file]
-        protected.extend(item.get("content_path") for item in catalogs["templates"])
-        resolved = os.path.realpath(target)
-        if (
-            not _inside(target, config.ansible_root) or resolved == os.path.realpath(config.ansible_root)
-            or any(_inside(target, root) for root in (config.tftp_root, config.kickstart_root, config.backup_dir, config.lock_dir))
-            or any(resolved == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
-            or any(_inside(target, path) for item in catalogs["roles"]
-                   if isinstance(path := item.get("role_path"), str) and path)
-        ):
-            raise CatalogError("INVENTORY_OUTPUT_FILE must be inside ANSIBLE_ROOT and separate from other provisioning files.")
-        data, _, _ = _inventory_data(catalogs["hosts"], findings, publishing=True)
-        rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-        if yaml.safe_load(rendered) != data:
-            raise CatalogError("The generated inventory failed YAML validation.")
-        return rendered.encode("utf-8")
-
     def token_for(revision, content):
         resolved_revision = _publication_revision(target, None, content)
         return _host_edit_token(secret, identity.username, target, f"{revision}:{resolved_revision}", "inventory_publish_submit")
@@ -2695,7 +2716,7 @@ def _publish_inventory(action, environ, body, config, identity):
     step = "Read the inventory target"
     try:
         if method == "GET":
-            content = candidate()
+            content = _inventory_candidate(config, *_validated_catalog_snapshot(config))
             _, previous = _managed_file_snapshot(target, "Ansible inventory target", create=True)
             revision = _host_catalog_revision(previous) if previous is not None else "missing"
             confirmation = (
@@ -2728,7 +2749,7 @@ def _publish_inventory(action, environ, body, config, identity):
             def prepare(previous):
                 nonlocal step
                 step = "Recheck the proposed inventory"
-                content = candidate()
+                content = _inventory_candidate(config, *_validated_catalog_snapshot(config))
                 if not hmac.compare_digest(token, token_for(revision, content)):
                     raise HostCatalogConflict("The confirmation is stale or invalid.")
                 if previous == content:
@@ -2742,7 +2763,7 @@ def _publish_inventory(action, environ, body, config, identity):
                 return content
 
             # Check the configured path before opening it and recheck inside the lock.
-            candidate()
+            _inventory_candidate(config, *_validated_catalog_snapshot(config))
             step = "Lock and read the inventory target"
             saved = _replace_managed_file(target, config.lock_dir, "inventory-publication.lock", revision,
                                           prepare, "Ansible inventory target", create=True)

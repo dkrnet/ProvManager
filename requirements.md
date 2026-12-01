@@ -411,6 +411,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Display operations as separate `Validate`, `Preview`, `Generate`, `Apply`, and `Execute` stages, never as one ambiguous button.
 - Successful Kickstart and UEFI boot publishes shall record the host, artifact type, target, actor, timestamp, and resolved output revision under `LOCK_DIR`. Update records atomically under the publication lock. Operations shall show whether each recorded file matches current output, differs from disk, is missing, or needs review. A user with Apply permission may confirm recording an existing file that already matches without rewriting it.
 - For users with Apply permission, Operations shall compare the managed DHCP include with the exact proposed Apply output and report whether the file is current, needs apply, or could not be checked. This check is read-only and does not query the running service.
+- For users with Apply permission, Operations shall compare the published Ansible inventory with the complete proposed inventory and report whether the file is current, needs publishing, or could not be checked. This check is read-only.
 - Each operation shall identify affected hosts, target artifacts, last-change time, requesting user, and result.
 
 ## Validate — `action=validate` / `action=validate_submit`

@@ -247,6 +247,10 @@ variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.
 
+**Operations → Ansible inventory** shows whether the inventory on disk is
+**Current**, **Needs publishing**, or **Unable to check**. The status compares
+the saved file with the full inventory ProvManager would publish.
+
 ## Safety and reliability
 
 The design requires:
