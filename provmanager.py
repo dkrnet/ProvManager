@@ -145,6 +145,7 @@ class Config:
     dhcp_config_file: str = "/etc/dhcp/dhcpd.conf"
     dhcp_hosts_file: str = "/etc/dhcp/provmanager-hosts.conf"
     dhcp_validator_file: str = ""
+    dhcp_validator_verbose: bool = False
     kickstart_root: str = "/data/provisioning/kickstart/"
     ansible_root: str = "/data/provisioning/ansible/"
     inventory_output_file: str = "/data/provisioning/ansible/inventory/hosts.yml"
@@ -189,6 +190,12 @@ class CatalogError(Exception):
 
 class HostCatalogConflict(Exception):
     """The catalog changed or could not be locked in time."""
+
+
+class DhcpValidationRejected(CatalogError):
+    def __init__(self, message: str, diagnostics: str):
+        super().__init__(message)
+        self.diagnostics = diagnostics
 
 
 class MissingHostTemplateValues(CatalogError):
@@ -1413,7 +1420,7 @@ _CONFIG_KEYS = {field.name.upper(): field.name for field in fields(Config)}
 _PATH_FIELDS = frozenset(
     name for name in _CONFIG_KEYS.values() if name.endswith(("_file", "_dir", "_root"))
 )
-_BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload", "enable_dhcp_apply"})
+_BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload", "enable_dhcp_apply", "dhcp_validator_verbose"})
 _PATH_LIST_FIELDS = frozenset({"installer_roots"})
 _INT_FIELDS = frozenset(
     {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes"}
@@ -2358,13 +2365,19 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
                 step = "read the validator result and clean up temporary files"
                 if result.returncode:
                     diagnostics.seek(0)
-                    output = diagnostics.read(8192)
+                    output = diagnostics.read(8193)
                     locations = []
                     for path, label in ((alternate_main, "main configuration"), (alternate_include, "proposed reservations")):
                         lines = re.findall(re.escape(os.fsencode(path)) + rb" line ([0-9]{1,8}):", output)
                         locations.extend(f"{label} line {line.decode('ascii')}" for line in dict.fromkeys(lines))
                     detail = " (" + ", ".join(locations[:5]) + ")" if locations else ""
-                    raise CatalogError(f"ISC DHCP rejected the proposed configuration{detail}. Check the DHCP configuration and validator permissions.")
+                    message = f"ISC DHCP rejected the proposed configuration{detail}. Check the DHCP configuration and validator permissions."
+                    if config.dhcp_validator_verbose:
+                        text = output[:8192].decode("utf-8", errors="replace")
+                        if len(output) > 8192:
+                            text += "\n[Validator output truncated]"
+                        raise DhcpValidationRejected(message, text or "(No validator output.)")
+                    raise CatalogError(message)
     except subprocess.TimeoutExpired as error:
         raise CatalogError("ISC DHCP validation timed out. The managed include was not changed.") from error
     except OSError as error:
@@ -2489,6 +2502,13 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
             _host_edit_audit(audit, identity, event_id, target, "saved", action)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?action=apply">Review DHCP reservations</a>.</p>', "409 Conflict")
+    except DhcpValidationRejected as error:
+        return page(
+            f'<p role="alert">{html.escape(str(error))}</p>'
+            f'<h2>ISC DHCP validator output</h2><pre>{html.escape(error.diagnostics)}</pre>'
+            '<p><a href="?action=apply">Review DHCP reservations</a></p>',
+            "400 Bad Request",
+        )
     except CatalogError as error:
         return page(f'<p role="alert">{html.escape(str(error))}</p><p><a href="?action=apply">Review DHCP reservations</a></p>', "400 Bad Request")
     except OSError:

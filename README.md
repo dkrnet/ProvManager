@@ -123,6 +123,11 @@ stays in place. On success the previous include is backed up as
 `dhcp-reservations-*.bak` under `LOCK_DIR`. Reload the service manually.
 [ISC DHCP configuration test documentation](https://kb.isc.org/docs/isc-dhcp-44-manual-pages-dhcpd)
 
+For temporary troubleshooting, set `DHCP_VALIDATOR_VERBOSE=true` in the site
+configuration and retry Apply. The error page shows up to 8 KiB of combined
+validator output to the authorized user. This output can contain configuration
+text. Set the option back to `false` after diagnosing the failure.
+
 The review page shows the complete proposed include and summarizes additions,
 changes, and removals when the current include uses ProvManager's output format.
 If the contents already match, there is nothing to apply or back up.

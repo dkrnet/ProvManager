@@ -148,18 +148,19 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
         assert candidate_file != include and Path(shadow_file) != main
         validations.append(candidate_file.read_bytes())
         if reject_candidate:
-            options["stdout"].write(f"{candidate_file} line 2: bad syntax\nprivate configuration excerpt".encode())
+            options["stdout"].write(f"{candidate_file} line 2: bad syntax\nprivate configuration excerpt <example>\n".encode())
+            options["stdout"].write(b"x" * 8192)
         return SimpleNamespace(returncode=1 if reject_candidate else 0)
 
     monkeypatch.setattr("provmanager.subprocess.run", validate)
     admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
     viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
 
-    def request(action, method="GET", body=b"", identity=admin):
+    def request(action, method="GET", body=b"", identity=admin, active_config=config):
         return dispatch({"QUERY_STRING": f"action={action}", "REMOTE_USER": identity.username,
                          "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
                          "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
-                        body, config, lambda username, active: identity)
+                        body, active_config, lambda username, active: identity)
 
     def confirmation():
         response = request("apply")
@@ -183,6 +184,11 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     blocked = request("apply_submit", "POST", confirmation())
     assert blocked.status == "400 Bad Request"
     assert b"proposed reservations line 2" in blocked.body and b"private configuration excerpt" not in blocked.body
+    verbose = request("apply_submit", "POST", confirmation(), active_config=replace(config, dhcp_validator_verbose=True))
+    assert verbose.status == "400 Bad Request"
+    assert b"ISC DHCP validator output" in verbose.body
+    assert b"private configuration excerpt &lt;example&gt;" in verbose.body
+    assert b"[Validator output truncated]" in verbose.body
     assert include.read_bytes() == b"# changed externally\n"
     assert main.read_bytes() == original_main
     assert not list(tmp_path.glob("dhcp-reservations-*.bak")) and not audit.read_bytes()
@@ -206,7 +212,7 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     confirmation_content = saved_page.body.split(b"</h1>", 1)[1].split(b"</main>", 1)[0]
     assert b"<a " not in confirmation_content
     assert include.read_bytes() == b"host example.test {\n    hardware ethernet 02:00:00:00:00:01;\n    fixed-address 192.0.2.11;\n}\n"
-    assert validations == [include.read_bytes()] * 2
+    assert validations == [include.read_bytes()] * 3
     assert not list(tmp_path.glob("dhcp-validation-*"))
     assert include.stat().st_mode & 0o777 == 0o640
     backup, = tmp_path.glob("dhcp-reservations-*.bak")
