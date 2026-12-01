@@ -62,16 +62,21 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert _dispatch("action=audit", denied, config).status == "403 Forbidden"
     result = _dispatch("action=audit", auditor, config)
     assert result.status == "200 OK"
-    assert b"Page 1 of 3" in result.body and b"&lt;editor&gt;" in result.body
+    assert result.body.count(b'<select name="page" aria-label="Page"') == 2
+    assert result.body.count(b'<option value="1" selected>1</option>') == 2
+    assert result.body.count(b'<option value="3">3</option></select> of 3') == 2
+    assert b"&lt;editor&gt;" in result.body
     assert b"<td><editor></td>" not in result.body and b"invalid log data" not in result.body
     assert b"1 unreadable or unsupported log entries" in result.body
     page_two = _dispatch("action=audit&page=2", auditor, config)
     assert b"revision-a" in page_two.body and b"secret details" not in page_two.body
+    assert page_two.body.count(b'<option value="2" selected>2</option>') == 2
     filtered = _dispatch(
         "action=audit&from=2026-11-30&actor=admin&resource=revision-a&event=deployment_apply_submit&outcome=any_failure",
         auditor, config,
     )
     assert b"1 matching audit event" in filtered.body and b"Rolled back" in filtered.body
+    assert filtered.body.count(b'<input type="hidden" name="resource" value="revision-a">') == 2
     assert _dispatch("action=audit&from=2026-12-01&to=2026-11-30", auditor, config).status.startswith("400")
     assert log.read_bytes() == original
 

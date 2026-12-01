@@ -1993,6 +1993,29 @@ def _page_number(raw_value: str, page_count: int) -> int:
     return min(max(requested, 1), max(page_count, 1))
 
 
+def _pagination_controls(action, page, page_count, filters):
+    preserved = {key: value for key, value in filters.items() if value}
+    links = []
+    for label, number in (("Previous", page - 1), ("Next", page + 1)):
+        if 1 <= number <= page_count:
+            query = urlencode({"action": action, "page": number, **preserved})
+            links.append(f'<a href="?{html.escape(query, quote=True)}">{label}</a>')
+    hidden_inputs = "".join(
+        '<input type="hidden" name="{}" value="{}">'.format(html.escape(name, quote=True), html.escape(value, quote=True))
+        for name, value in {"action": action, **preserved}.items()
+    )
+    options = "".join(
+        f'<option value="{number}"{" selected" if number == page else ""}>{number}</option>'
+        for number in range(1, page_count + 1)
+    )
+    adjacent = " · " + " · ".join(links) if links else ""
+    return (
+        f'<form class="pagination" method="get">{hidden_inputs}<label class="visually-hidden">Page</label>'
+        f'<select name="page" aria-label="Page" onchange="this.form.submit()">{options}</select> of {page_count}{adjacent}'
+        '<noscript> <button type="submit">Go</button></noscript></form>'
+    )
+
+
 def _audit_record(line):
     try:
         event = json.loads(line)
@@ -2092,23 +2115,18 @@ def _audit_page(config, params):
     size = config.list_page_size
     pages = max(1, (len(matches) + size - 1) // size)
     page = _page_number(_query_value(params, "page"), pages)
-    page_links = [f"Page {page} of {pages}"]
-    for label, number in (("Previous", page - 1), ("Next", page + 1)):
-        if 1 <= number <= pages:
-            query = urlencode({"action": "audit", "page": number, **{key: value for key, value in filters.items() if value}})
-            page_links.append(f'<a href="?{html.escape(query, quote=True)}">{label}</a>')
-    pagination = '<div class="pagination">' + " · ".join(page_links) + "</div>"
+    pagination = _pagination_controls("audit", page, pages, filters)
     rows = []
     for timestamp, actor, action, outcome, targets in matches[(page - 1) * size:page * size]:
         resource, summary = AUDIT_ACTIONS[action]
         columns = (timestamp.isoformat(), actor, action, f"{resource} {', '.join(targets)}", AUDIT_OUTCOMES[outcome], summary)
         rows.append("<tr>" + "".join(f"<td>{html.escape(value)}</td>" for value in columns) + "</tr>")
     headings = "".join(f'<th scope="col">{label}</th>' for label in ("Timestamp (UTC)", "Actor", "Action", "Resource", "Outcome", "Description"))
-    result = f'<p>{len(matches)} matching audit event(s).</p>'
+    result = f'<div class="list-summary"><span>{len(matches)} matching audit event(s).</span>{pagination}</div>'
     if skipped:
         result += f'<p>{skipped} unreadable or unsupported log entries were skipped.</p>'
     return (
-        "".join(controls) + result + pagination
+        "".join(controls) + result
         + f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>' + pagination,
         "200 OK",
     )
@@ -2220,30 +2238,8 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
                     cells.append("<td>—</td>")
             rendered_rows.append("<tr>{}</tr>".format("".join(cells)))
         rows = "".join(rendered_rows)
-    pagination = []
-    for target, label in ((page - 1, "Previous"), (page + 1, "Next")):
-        if 1 <= target <= page_count:
-            page_query = {"action": action, "page": str(target), "sort": selected_sort, "direction": direction}
-            if query:
-                page_query["q"] = query
-            if enabled_filter:
-                page_query["enabled"] = enabled_filter
-            pagination.append('<a href="?{}">{}</a>'.format(html.escape(urlencode(page_query), quote=True), label))
-    preserved = {"action": action, "sort": selected_sort, "direction": direction}
-    if query:
-        preserved["q"] = query
-    if enabled_filter:
-        preserved["enabled"] = enabled_filter
-    hidden_inputs = "".join(
-        '<input type="hidden" name="{}" value="{}">'.format(html.escape(name, quote=True), html.escape(value, quote=True))
-        for name, value in preserved.items()
-    )
-    page_options = "".join(
-        '<option value="{}"{}>{}</option>'.format(number, " selected" if number == page else "", number)
-        for number in range(1, page_count + 1)
-    )
-    page_controls = '<form class="pagination" method="get">{}<label class="visually-hidden">Page</label><select name="page" aria-label="Page" onchange="this.form.submit()">{}</select> of {}{}<noscript> <button type="submit">Go</button></noscript></form>'.format(
-        hidden_inputs, page_options, page_count, " · " + " · ".join(pagination) if pagination else ""
+    page_controls = _pagination_controls(
+        action, page, page_count, {"sort": selected_sort, "direction": direction, "q": query, "enabled": enabled_filter}
     )
     summary = '<div class="list-summary"><span>{} matching record(s)</span>{}</div>'.format(len(sorted_records), page_controls)
     footer = page_controls
