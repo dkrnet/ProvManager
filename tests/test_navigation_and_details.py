@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 import pytest
 
+import provmanager
 from provmanager import Config, Finding, Identity, ROLE_CAPABILITIES, dispatch, load_catalog
 
 
@@ -643,7 +644,7 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     assert b"already matches" in request("boot_publish").body
 
 
-def test_stage_coordinated_deployment_writes_only_the_revision(tmp_path: Path, monkeypatch) -> None:
+def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, monkeypatch) -> None:
     directories = {name: tmp_path / name for name in ("efi", "kickstart", "ansible", "locks", "backups", "generated")}
     for directory in directories.values():
         directory.mkdir()
@@ -661,7 +662,8 @@ def test_stage_coordinated_deployment_writes_only_the_revision(tmp_path: Path, m
         _config(tmp_path), tftp_root=str(directories["efi"]), kickstart_root=str(directories["kickstart"]),
         ansible_root=str(directories["ansible"]), generated_output_dir=str(directories["generated"]),
         lock_dir=str(directories["locks"]), backup_dir=str(directories["backups"]), dhcp_hosts_file=str(dhcp),
-        inventory_output_file=str(inventory), audit_log_file=str(audit),
+        inventory_output_file=str(inventory), audit_log_file=str(audit), enable_boot_publish=True,
+        enable_kickstart_publish=True, enable_inventory_publish=True, enable_dhcp_apply=True,
     )
     host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready", "installer_id": "i",
             "boot_template_id": "boot", "kickstart_template_id": "ks", "provisioning_interface": "eno1",
@@ -715,6 +717,58 @@ def test_stage_coordinated_deployment_writes_only_the_revision(tmp_path: Path, m
     assert audit.read_bytes().count(b'"action": "deployment_stage"') == 2
     location = dict(staged.headers)["Location"]
     assert b"staged successfully" in request(location[1:]).body
+    revision = manifest["revision"]
+    review = f"action=deployment_apply&revision={revision}"
+    apply = f"action=deployment_apply_submit&revision={revision}"
+    confirm = request(review)
+    assert confirm.status == "200 OK" and b"Apply deployment" in confirm.body
+    token = re.search(rb'name="csrf" value="([0-9a-f]+)"', confirm.body)[1].decode()
+    apply_body = urlencode({"csrf": token}).encode()
+    assert request(apply, "POST", apply_body, viewer).status.startswith("403")
+    assert request(apply).status == "405 Method Not Allowed"
+    assert request(apply, "POST", b"csrf=" + b"0" * 64).status.startswith("403")
+    staged_boot = revision_dir / artifacts["boot"]["file"]
+    expected_boot = staged_boot.read_bytes()
+    staged_boot.write_bytes(b"tampered")
+    assert request(apply, "POST", apply_body).status.startswith("409")
+    staged_boot.write_bytes(expected_boot)
+
+    def reject_dhcp(active, content):
+        raise provmanager.CatalogError("DHCP candidate rejected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provmanager, "_validate_dhcp_candidate", reject_dhcp)
+        rejected = request(apply, "POST", apply_body)
+    assert rejected.status.startswith("400") and b"DHCP candidate rejected" in rejected.body
+    assert not list(directories["backups"].iterdir())
+
+    validations = []
+    monkeypatch.setattr(provmanager, "_validate_dhcp_candidate", lambda active, content: validations.append(content))
+    install = provmanager._install_managed_file
+    with monkeypatch.context() as patch:
+        def fail_dhcp_write(target, label, original, content, mode):
+            if target == str(dhcp):
+                raise OSError(EACCES, "Permission denied", target)
+            return install(target, label, original, content, mode)
+
+        patch.setattr(provmanager, "_install_managed_file", fail_dhcp_write)
+        failed = request(apply, "POST", apply_body)
+    assert failed.status.startswith("500") and b"All attempted file changes were rolled back" in failed.body
+    assert inventory.read_bytes() == b"# previous inventory\n" and dhcp.read_bytes() == b"# external edit\n"
+    assert not Path(artifacts["boot"]["target"]).exists() and not Path(artifacts["kickstart"]["target"]).exists()
+    assert not (revision_dir / "applied.json").exists()
+    assert b'"outcome": "rolled_back"' in audit.read_bytes()
+
+    applied = request(apply, "POST", apply_body)
+    assert ("Location", f"?{review}") in applied.headers
+    for item in artifacts.values():
+        assert Path(item["target"]).read_bytes() == (revision_dir / item["file"]).read_bytes()
+    assert Path(artifacts["boot"]["target"]).stat().st_mode & 0o777 == 0o644
+    assert validations == [dhcp.read_bytes()] * 2
+    assert b"applied successfully" in request(review).body
+    assert request(apply, "POST", apply_body).status.startswith("409")
+    assert (revision_dir / "applied.json").is_file()
+    assert b"<td>Current</td>" in request("action=operations").body
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:

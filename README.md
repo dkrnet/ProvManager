@@ -263,7 +263,15 @@ private revision directory under `GENERATED_OUTPUT_DIR`. The CGI account
 needs write access to that directory and the audit log. The revision
 contains the four proposed files and a manifest with their checksums and
 the destination state at review. Staging leaves live files and services
-untouched. Use the individual publishing actions to update live files.
+untouched.
+
+After staging, select **Review staged revision for Apply**. Apply requires the
+individual publishing settings for the files that will change. ProvManager
+rechecks the staged files and live destinations, validates changed DHCP
+reservations, and backs up existing files before writing. If a write fails
+during Apply, it attempts to restore the previous files and reports any
+destinations that could not be restored. Reload DHCP manually after a
+successful reservation change.
 
 ## Safety and reliability
 

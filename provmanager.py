@@ -22,6 +22,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
@@ -112,6 +113,8 @@ ACTION_CAPABILITIES = {
     "operations": "operations_read",
     "deployment_review": "apply",
     "deployment_stage": "generate",
+    "deployment_apply": "apply",
+    "deployment_apply_submit": "apply",
     "preview": "preview",
     "dhcp_preview": "preview",
     "template_preview": "preview",
@@ -270,6 +273,7 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "template_update": "Template edit",
             "template_source_update": "Template source edit",
             "deployment_stage": "Coordinated deployment staging",
+            "deployment_apply_submit": "Coordinated deployment apply",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -295,10 +299,33 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
     directory, filename = os.path.split(target)
     if not os.path.isabs(target) or not filename or not os.path.isabs(lock_dir):
         raise CatalogError(f"The {label} and lock directory must use absolute paths.")
+    if os.path.realpath(os.path.join(lock_dir, lock_name)) == os.path.realpath(target):
+        raise CatalogError(f"The {label} and its lock must be separate files.")
+    with _managed_file_lock(lock_dir, lock_name, label, lock_timeout):
+        original, payload = _managed_file_snapshot(target, label, create=create)
+        revision = _host_catalog_revision(payload) if original is not None else "missing"
+        if revision != expected_revision:
+            raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
+
+        updated = prepare(payload)
+        original_mode = stat.S_IMODE(original.st_mode) if original is not None else 0o640
+        mode = original_mode | required_mode_bits
+        if updated == payload and mode == original_mode:
+            if after_save is not None:
+                after_save()
+            return expected_revision
+        _install_managed_file(target, label, original, updated, mode)
+        if after_save is not None:
+            after_save()
+        return _host_catalog_revision(updated)
+
+
+@contextmanager
+def _managed_file_lock(lock_dir, lock_name, label, lock_timeout=2.0):
+    if not os.path.isabs(lock_dir):
+        raise CatalogError("LOCK_DIR must be an absolute path.")
     lock_path = os.path.join(lock_dir, lock_name)
     flags = os.O_NOFOLLOW | os.O_NONBLOCK
-    if os.path.realpath(lock_path) == os.path.realpath(target):
-        raise CatalogError(f"The {label} and its lock must be separate files.")
     with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | flags, 0o600), "r+b") as lock:
         if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
             raise CatalogError(f"The {label} lock must be a regular file.")
@@ -313,54 +340,44 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
                     raise HostCatalogConflict(f"The {label} is busy. Retry the operation.")
                 time.sleep(min(0.05, remaining))
 
-        original, payload = _managed_file_snapshot(target, label, create=create)
-        revision = _host_catalog_revision(payload) if original is not None else "missing"
-        if revision != expected_revision:
-            raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
+        yield
 
-        updated = prepare(payload)
-        original_mode = stat.S_IMODE(original.st_mode) if original is not None else 0o640
-        mode = original_mode | required_mode_bits
-        if updated == payload and mode == original_mode:
-            if after_save is not None:
-                after_save()
-            return expected_revision
-        descriptor, temporary = tempfile.mkstemp(prefix=".provmanager-", dir=directory)
-        try:
-            with os.fdopen(descriptor, "wb") as output:
-                metadata = os.fstat(output.fileno())
-                if original is not None and (metadata.st_uid, metadata.st_gid) != (original.st_uid, original.st_gid):
-                    os.fchown(output.fileno(), original.st_uid, original.st_gid)
-                os.fchmod(output.fileno(), mode)
-                output.write(updated)
-                output.flush()
-                os.fsync(output.fileno())
-            if original is None:
-                try:
-                    os.link(temporary, target)
-                except FileExistsError as error:
-                    raise HostCatalogConflict(f"The {label} changed. Reload before saving.") from error
-                os.unlink(temporary)
-                temporary = None
-            else:
-                latest = os.stat(target, follow_symlinks=False)
-                if (latest.st_dev, latest.st_ino, latest.st_ctime_ns) != (
-                    original.st_dev, original.st_ino, original.st_ctime_ns
-                ):
-                    raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
-                os.replace(temporary, target)
-                temporary = None
-            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+
+def _install_managed_file(target, label, original, content, mode):
+    directory = os.path.dirname(target)
+    descriptor, temporary = tempfile.mkstemp(prefix=".provmanager-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            metadata = os.fstat(output.fileno())
+            if original is not None and (metadata.st_uid, metadata.st_gid) != (original.st_uid, original.st_gid):
+                os.fchown(output.fileno(), original.st_uid, original.st_gid)
+            os.fchmod(output.fileno(), mode)
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        if original is None:
             try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+                os.link(temporary, target)
+            except FileExistsError as error:
+                raise HostCatalogConflict(f"The {label} changed. Reload before saving.") from error
+            os.unlink(temporary)
+            temporary = None
+        else:
+            latest = os.stat(target, follow_symlinks=False)
+            if (latest.st_dev, latest.st_ino, latest.st_ctime_ns) != (
+                original.st_dev, original.st_ino, original.st_ctime_ns
+            ):
+                raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
+            os.replace(temporary, target)
+            temporary = None
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
         finally:
-            if temporary is not None:
-                os.unlink(temporary)
-        if after_save is not None:
-            after_save()
-        return _host_catalog_revision(updated)
+            os.close(directory_fd)
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
 
 
 def _managed_file_snapshot(target: str, label: str, *, create: bool = False, max_bytes: Optional[int] = None):
@@ -2758,6 +2775,7 @@ class DeploymentFile:
     explanation: str
     content: Optional[bytes]
     baseline: Optional[dict]
+    locator: Optional[str]
 
 
 def _deployment_plan(config, selected, catalogs, findings) -> List[DeploymentFile]:
@@ -2772,9 +2790,10 @@ def _deployment_plan(config, selected, catalogs, findings) -> List[DeploymentFil
         explanation = ""
         content = None
         baseline = None
+        locator = None
         try:
             if kind in ("boot", "kickstart"):
-                target, _, content = _host_file_candidate(config, kind, host_id, catalogs, findings)
+                target, locator, content = _host_file_candidate(config, kind, host_id, catalogs, findings)
             elif kind == "dhcp":
                 target = _dhcp_include_target(config)
                 content = _dhcp_candidate(catalogs, findings)
@@ -2796,7 +2815,7 @@ def _deployment_plan(config, selected, catalogs, findings) -> List[DeploymentFil
                 status = "New file"
         except OSError:
             status, explanation = "Unable to check", "The destination could not be read."
-        rows.append(DeploymentFile(kind, label, target, enabled, status, explanation, content, baseline))
+        rows.append(DeploymentFile(kind, label, target, enabled, status, explanation, content, baseline, locator))
 
     counts = Counter(os.path.realpath(row.target) for row in rows if row.target)
     return [
@@ -2812,7 +2831,7 @@ def _deployment_manifest(plan):
         raise CatalogError("Resolve all blocked or unavailable deployment files before staging.")
     return [
         {"kind": row.kind, "file": names[row.kind], "target": row.target, "target_revision": row.baseline,
-         "sha256": _host_catalog_revision(row.content),
+         "sha256": _host_catalog_revision(row.content), "retrieval_location": row.locator,
          "scope": "all_eligible_hosts" if row.kind in ("dhcp", "inventory") else "selected_host"}
         for row in plan
     ]
@@ -2821,6 +2840,17 @@ def _deployment_manifest(plan):
 def _deployment_review_token(secret, identity, host_id, artifacts):
     revision = _host_catalog_revision(json.dumps(artifacts, sort_keys=True).encode("utf-8"))
     return _host_edit_token(secret, identity.username, host_id, revision, "deployment_stage")
+
+
+def _deployment_output_root(config, artifacts):
+    root = config.generated_output_dir
+    if not os.path.isabs(root) or any(
+        _inside(root, path) or _inside(path, root)
+        for path in (config.tftp_root, config.kickstart_root, config.ansible_root, config.backup_dir, config.lock_dir,
+                     *(item["target"] for item in artifacts))
+    ):
+        raise CatalogError("GENERATED_OUTPUT_DIR must be separate from live destinations and provisioning roots.")
+    return root
 
 
 def _deployment_review(config: Config, host_id: str, identity: Identity, secret: str, revision: str) -> Tuple[str, str]:
@@ -2878,6 +2908,7 @@ def _deployment_review(config: Config, host_id: str, identity: Identity, secret:
             manifest = None
         if isinstance(manifest, dict) and manifest.get("host_id") == host_id and manifest.get("revision") == revision:
             content = f'<p role="status">Deployment revision <code>{revision}</code> staged successfully.</p>' + content
+            content += f'<p><a href="?action=deployment_apply&amp;revision={revision}">Review staged revision for Apply</a></p>'
     if "generate" in identity.capabilities and len(secret) >= 32:
         try:
             artifacts = _deployment_manifest(rows)
@@ -2928,20 +2959,14 @@ def _stage_deployment(config, host_id, environ, body, identity):
         artifacts = _deployment_manifest(plan)
         if not hmac.compare_digest(token, _deployment_review_token(secret, identity, host_id, artifacts)):
             return page(f'<p>The deployment changed since review. <a href="?{review}">Review again</a>.</p>', "409 Conflict")
-        root = config.generated_output_dir
-        if not os.path.isabs(root) or any(
-            _inside(root, path) or _inside(path, root)
-            for path in (config.tftp_root, config.kickstart_root, config.ansible_root, config.backup_dir, config.lock_dir,
-                         *(item["target"] for item in artifacts))
-        ):
-            raise CatalogError("GENERATED_OUTPUT_DIR must be separate from live destinations and provisioning roots.")
+        root = _deployment_output_root(config, artifacts)
         revision = uuid.uuid4().hex
         event_id = str(uuid.uuid4())
         manifest = {
             "revision": revision, "host_id": host_id, "created_by": identity.username,
             "created_at": datetime.now(timezone.utc).isoformat(), "audit_event_id": event_id,
             "source_revision": _host_catalog_revision(json.dumps(
-                [(item["kind"], item["target"], item["sha256"]) for item in artifacts]
+                [(item["kind"], item["target"], item["sha256"], item["retrieval_location"]) for item in artifacts]
             ).encode("utf-8")),
             "validation": {"candidate_checks": "passed"}, "artifacts": artifacts,
         }
@@ -2983,6 +3008,207 @@ def _stage_deployment(config, host_id, environ, body, identity):
                     + _file_error_detail(config, step, error), "500 Internal Server Error")
     query = urlencode({"action": "deployment_review", "host_id": host_id, "revision": revision})
     return Response("303 See Other", (("Location", f"?{query}"), ("Cache-Control", "no-store")), b"")
+
+
+def _deployment_apply_plan(config, revision, manifest):
+    host_id = manifest.get("host_id")
+    catalogs, findings = _validated_catalog_snapshot(config)
+    host = next((item for item in catalogs["hosts"] if item["id"] == host_id), None)
+    if host is None:
+        raise HostCatalogConflict("The staged host is no longer available.")
+    plan = _deployment_plan(config, host, catalogs, findings)
+    try:
+        artifacts = _deployment_manifest(plan)
+    except CatalogError as error:
+        raise HostCatalogConflict("A reviewed source or destination is no longer available. Review and stage again.") from error
+    if manifest.get("artifacts") != artifacts:
+        raise HostCatalogConflict("The proposed files or live destinations changed. Review and stage again.")
+    if any(row.status != "Current" and not row.enabled for row in plan):
+        raise CatalogError("Enable direct publishing for each file that needs an update before applying this revision.")
+    directory = os.path.join(_deployment_output_root(config, artifacts), f"deployment-{revision}")
+    for record, row in zip(artifacts, plan):
+        try:
+            stored = _read_managed_output(os.path.join(directory, record["file"]), row.label, len(row.content) + 1)
+        except (CatalogError, FileNotFoundError) as error:
+            raise HostCatalogConflict("A staged file is missing or unsafe. Review and stage again.") from error
+        if stored != row.content:
+            raise HostCatalogConflict("A staged file differs from its recorded output. Review and stage again.")
+    return plan
+
+
+def _deployment_snapshot_revision(metadata, content):
+    if metadata is None:
+        return None
+    return {"sha256": _host_catalog_revision(content), "mode": stat.S_IMODE(metadata.st_mode),
+            "uid": metadata.st_uid, "gid": metadata.st_gid}
+
+
+def _rollback_deployment(attempted):
+    failed = []
+    for row, original, previous, mode in reversed(attempted):
+        try:
+            metadata, current = _managed_file_snapshot(row.target, row.label, create=True)
+            if _deployment_snapshot_revision(metadata, current) == row.baseline:
+                continue
+            if (
+                metadata is None or current != row.content or stat.S_IMODE(metadata.st_mode) != mode
+                or (original is not None and (metadata.st_uid, metadata.st_gid) != (original.st_uid, original.st_gid))
+            ):
+                raise HostCatalogConflict("The destination changed during deployment.")
+            if original is None:
+                latest = os.stat(row.target, follow_symlinks=False)
+                if (latest.st_dev, latest.st_ino, latest.st_ctime_ns) != (
+                    metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns
+                ):
+                    raise HostCatalogConflict("The destination changed during rollback.")
+                os.unlink(row.target)
+                directory = os.open(os.path.dirname(row.target), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            else:
+                _install_managed_file(row.target, row.label, metadata, previous, stat.S_IMODE(original.st_mode))
+        except (OSError, CatalogError, HostCatalogConflict):
+            failed.append(row.target)
+    return failed
+
+
+def _apply_staged_deployment(action, revision, environ, body, config, identity):
+    title = "Apply staged deployment"
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
+        return page("<p>Host and catalog read access are required.</p>", "403 Forbidden")
+    method = "GET" if action == "deployment_apply" else "POST"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Applying requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if not re.fullmatch(r"[0-9a-f]{32}", revision) or not os.path.isabs(config.generated_output_dir):
+        return page("<p>Select a valid staged revision.</p>", "400 Bad Request")
+    directory = os.path.join(config.generated_output_dir, f"deployment-{revision}")
+    manifest_path = os.path.join(directory, "manifest.json")
+    result_path = os.path.join(directory, "applied.json")
+    step = "Read the staged manifest"
+    try:
+        if os.path.islink(directory):
+            raise CatalogError("The staged revision must be a regular directory.")
+        try:
+            payload = _read_managed_output(manifest_path, "deployment manifest", 32768)
+        except FileNotFoundError:
+            return page("<p>The staged revision was not found.</p>", "404 Not Found")
+        try:
+            manifest = json.loads(payload)
+            if not isinstance(manifest, dict) or manifest.get("revision") != revision or not isinstance(manifest.get("host_id"), str):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            raise CatalogError("The staged manifest is invalid.") from None
+        token = _host_edit_token(secret, identity.username, revision, _host_catalog_revision(payload), "deployment_apply_submit")
+        review = html.escape(urlencode({"action": "deployment_review", "host_id": manifest["host_id"]}), quote=True)
+        if method == "GET":
+            result, _ = _managed_file_snapshot(result_path, "deployment result", create=True)
+            if result is not None:
+                return page(
+                    f'<p role="status">Deployment revision <code>{revision}</code> applied successfully.</p>'
+                    '<p>Reload DHCP manually if reservations changed.</p><p><a href="?action=operations">Operations</a></p>'
+                )
+            plan = _deployment_apply_plan(config, revision, manifest)
+            items = "".join(
+                f'<li>{row.label} <code>{html.escape(row.target)}</code> ({row.status})</li>' for row in plan
+            )
+            return page(
+                f'<p>Apply staged revision <code>{revision}</code>?</p><ul>{items}</ul>'
+                '<p>ProvManager will validate changed DHCP reservations and back up existing files before replacing them. '
+                'Reload DHCP manually if reservations change.</p>'
+                f'<form method="post" action="?action=deployment_apply_submit&amp;revision={revision}">'
+                f'<input type="hidden" name="csrf" value="{token}"><button type="submit">Apply deployment</button></form>'
+                f'<p><a href="?{review}">Return to deployment review</a></p>'
+            )
+        if len(body) > HOST_FORM_LIMIT:
+            return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded Apply form.</p>", "415 Unsupported Media Type")
+        try:
+            fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=1)
+        except (ValueError, UnicodeError):
+            return page("<p>The Apply form is invalid.</p>", "400 Bad Request")
+        if set(fields) != {"csrf"} or len(fields["csrf"]) != 1 or not re.fullmatch(r"[0-9a-f]{64}", fields["csrf"][0]) or not hmac.compare_digest(token, fields["csrf"][0]):
+            return page("<p>The Apply form could not be verified.</p>", "403 Forbidden")
+        step = "Lock deployment destinations"
+        with ExitStack() as stack:
+            for lock in ("dhcp-reservations.lock", "host-publications.lock", "inventory-publication.lock"):
+                stack.enter_context(_managed_file_lock(config.lock_dir, lock, "Coordinated deployment"))
+            result, _ = _managed_file_snapshot(result_path, "deployment result", create=True)
+            if result is not None:
+                raise HostCatalogConflict("This revision was already applied.")
+            if _read_managed_output(manifest_path, "deployment manifest", 32768) != payload:
+                raise HostCatalogConflict("The staged manifest changed. Review it again.")
+            step = "Recheck the staged files and live destinations"
+            plan = _deployment_apply_plan(config, revision, manifest)
+            changes = []
+            for row in sorted(plan, key=lambda item: item.kind == "dhcp"):
+                if row.status == "Current":
+                    continue
+                original, previous = _managed_file_snapshot(row.target, row.label, create=True)
+                if _deployment_snapshot_revision(original, previous) != row.baseline:
+                    raise HostCatalogConflict("A destination changed since review. Stage a new revision.")
+                mode = stat.S_IMODE(original.st_mode) if original is not None else 0o640
+                changes.append((row, original, previous, mode | (stat.S_IROTH if row.kind == "boot" else 0)))
+            for row, _, _, _ in changes:
+                if row.kind == "dhcp":
+                    step = "Validate the proposed DHCP configuration"
+                    _validate_dhcp_candidate(config, row.content)
+            event_id = str(uuid.uuid4())
+            step = "Open the audit log and back up live destinations"
+            with _open_host_audit(config) as audit:
+                for row, _, previous, _ in changes:
+                    if previous is not None:
+                        _backup_published_file(config, row.kind, row.target, previous, row.content, manifest["host_id"], identity.username)
+                _host_edit_audit(audit, identity, event_id, revision, "prepared", action)
+                attempted = []
+                try:
+                    for row, original, previous, mode in changes:
+                        step = f"Install {row.label} at {row.target}"
+                        attempted.append((row, original, previous, mode))
+                        _install_managed_file(row.target, row.label, original, row.content, mode)
+                except (OSError, CatalogError, HostCatalogConflict) as error:
+                    failed = _rollback_deployment(attempted)
+                    outcome = "rollback_incomplete" if failed else "rolled_back"
+                    try:
+                        _host_edit_audit(audit, identity, event_id, revision, outcome, action)
+                    except OSError:
+                        pass
+                    detail = (
+                        "<p>Rollback incomplete. Check these destinations: " + html.escape(", ".join(failed)) + ".</p>"
+                        if failed else "<p>Deployment failed. All attempted file changes were rolled back.</p>"
+                    )
+                    if isinstance(error, OSError):
+                        detail += _file_error_detail(config, step, error)
+                    return page(detail, "500 Internal Server Error")
+                step = "Record the completed deployment"
+                result = {"revision": revision, "actor": identity.username, "timestamp": datetime.now(timezone.utc).isoformat(),
+                          "audit_event_id": event_id, "changed": [row.kind for row, _, _, _ in changes]}
+                _install_managed_file(result_path, "deployment result", None, json.dumps(result).encode("utf-8"), 0o600)
+                for row in plan:
+                    if row.kind in ("boot", "kickstart"):
+                        _record_publication(config, row.kind, manifest["host_id"], identity.username, row.target, row.locator, row.content)
+                _host_edit_audit(audit, identity, event_id, revision, "saved", action)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))}</p><p><a href="?action=deployment_review">Review deployment</a></p>', "409 Conflict")
+    except CatalogError as error:
+        detail = f'<p role="alert">{html.escape(str(error))}</p>'
+        if isinstance(error, DhcpValidationRejected):
+            detail += f'<pre>{html.escape(error.diagnostics)}</pre><pre>{html.escape(error.reproduce_command)}</pre>'
+        return page(detail, "400 Bad Request")
+    except OSError as error:
+        return page("<p>Apply could not be confirmed. Check the live files, backups, and audit log.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
+    return Response("303 See Other", (("Location", f"?action=deployment_apply&revision={revision}"), ("Cache-Control", "no-store")), b"")
 
 
 def _publish_inventory(action, environ, body, config, identity):
@@ -4461,6 +4687,8 @@ def dispatch(
         return _html_response(title, content, status, public=False, identity=identity, config=active)
     if action == "deployment_stage":
         return _stage_deployment(active, _query_value(params, "host_id"), environ, body, identity)
+    if action in ("deployment_apply", "deployment_apply_submit"):
+        return _apply_staged_deployment(action, _query_value(params, "revision"), environ, body, active, identity)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
         can_validate = "preview" in identity.capabilities

@@ -461,6 +461,7 @@ The following requirements govern the complete staged apply workflow, with the s
 - Before applying, recheck current input revisions and target hashes; reject stale previews/configurations with `409 Conflict`.
 - Back up affected files, validate the candidate with configured non-destructive validators, install atomically, and run only explicitly configured allowlisted reload commands.
 - A failed validation must prevent deployment. A failed deployment or reload shall attempt rollback and prominently report whether recovery was complete.
+- Coordinated Apply shall verify the staged manifest, candidates, and destination revisions under the individual publishers' locks. Require the applicable publishing settings for changed files, validate changed DHCP content before writing, and back up every changed existing destination before installing any file. Report and audit rollback after a failed installation. Record successfully applied revisions and reject repeat submissions. Service reload remains manual.
 - Keep generated DHCP host reservations in `DHCP_HOSTS_FILE`. An administrator adds the include at the end of `DHCP_CONFIG_FILE` once. ProvManager shall leave the main file untouched.
 - Apply must not be exposed as a GET link or executed by page refresh.
 
