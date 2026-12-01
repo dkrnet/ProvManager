@@ -195,6 +195,21 @@ save the previous file and a manifest under `BACKUP_DIR`. Archive older
 backups after ten replacements for the same target to make room for the next
 one.
 
+### Publish a per-host UEFI GRUB configuration
+
+Set `ENABLE_BOOT_PUBLISH=true` and give the CGI account permission to create,
+link, and rename files in `TFTP_ROOT`. Use a private `BACKUP_DIR` outside the
+Kickstart and TFTP roots. On SELinux systems, grant write permissions for the
+publishing directory separately from the TFTP read-only policy below. Verify
+that new files retain a label and permissions the TFTP service can read.
+New files use mode `0640`.
+
+As an administrator with Apply permission, open a Ready or Staged host's boot
+preview and select **Review UEFI boot configuration for publishing**. A host
+whose provisioning interface has MAC address `bc:24:11:60:b4:cc` publishes
+to `TFTP_ROOT/grub.cfg-01-bc-24-11-60-b4-cc`. Review the target and rendered
+content, then confirm. Existing files are backed up before replacement.
+
 ## Safety and reliability
 
 The design requires:

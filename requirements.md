@@ -61,6 +61,7 @@ The following names define the application's configuration and defaults. Constan
 | `ENABLE_DHCP_APPLY` | `False` | Allow direct, confirmed installation of the managed DHCP reservations include |
 | `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Kickstart source/generated files |
 | `ENABLE_KICKSTART_PUBLISH` | `False` | Allow confirmed per-host Kickstart publishing to the configured Kickstart root |
+| `ENABLE_BOOT_PUBLISH` | `False` | Allow confirmed per-host UEFI GRUB configuration publishing to the configured TFTP root |
 | `ANSIBLE_ROOT` | `/data/provisioning/ansible/` | Approved Ansible content root |
 | `INVENTORY_OUTPUT_FILE` | `/data/provisioning/ansible/inventory/hosts.yml` | Generated inventory |
 | `GENERATED_OUTPUT_DIR` | `/data/provisioning/generated/` | Staging and preview artifacts |
@@ -398,6 +399,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Installers may declare `kickstart_path` (a local path without parent traversal or a credential-free HTTP(S) URL without a fragment) and `stage2_path` (a rescue boot locator). Both values must be nonempty strings without whitespace or control characters. Expose them as reserved `installer_kickstart_path` and `installer_stage2_path` variables when allowlisted. Validate syntax without reading or fetching the targets.
 - A Kickstart retrieval locator may contain the `{{ short_hostname }}` placeholder. Resolve it per host before boot template substitution. The combined boot and Kickstart preview shall show both rendered outputs, the resolved retrieval locator, and the proposed local target `KICKSTART_ROOT/<short_hostname>.cfg`. Report filename collisions among enabled hosts assigned Kickstart templates.
 - Direct Kickstart publishing shall require Apply permission and a confirmed POST for an enabled Ready or Staged host. Validate the host, installer, template, and rendered output before writing. Reject stale output or target revisions, sensitive variable substitutions, and targets that overlap template sources or other managed paths. Publish atomically using the CGI account. Keep up to ten previous files per target under `BACKUP_DIR` with revision and actor metadata. Require archival before that limit is exceeded.
+- Direct UEFI boot publishing shall use the same review, authorization, validation, atomic write, and backup requirements. Publish to `TFTP_ROOT/grub.cfg-01-<mac>`, using the lowercase MAC address of the provisioning interface with hyphens in place of colons. Block overlapping targets and duplicate provisioning MAC addresses.
 - Disabled or referenced templates shall follow the same dependency and edit-conflict rules as other catalogs.
 
 ## Operations Dashboard — `action=operations`

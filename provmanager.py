@@ -102,6 +102,8 @@ ACTION_CAPABILITIES = {
     "boot_kickstart_preview": "preview",
     "kickstart_publish": "apply",
     "kickstart_publish_submit": "apply",
+    "boot_publish": "apply",
+    "boot_publish_submit": "apply",
     "validate": "preview",
     "generate_submit": "generate",
     "apply": "apply",
@@ -179,6 +181,7 @@ class Config:
     enable_service_reload: bool = False
     enable_dhcp_apply: bool = False
     enable_kickstart_publish: bool = False
+    enable_boot_publish: bool = False
 
 
 @dataclass(frozen=True)
@@ -231,6 +234,7 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "host_restore": "Host restoration",
             "apply_submit": "DHCP reservations apply",
             "kickstart_publish_submit": "Kickstart publish",
+            "boot_publish_submit": "UEFI boot configuration publish",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -533,6 +537,12 @@ def _kickstart_publish_target(host: dict, config: Config) -> Optional[str]:
     if not short or not _valid_hostname(host.get("hostname")):
         return None
     return os.path.join(config.kickstart_root, short + ".cfg")
+
+
+def _boot_publish_target(host: dict, config: Config) -> Optional[str]:
+    interface = _host_interface(host, host.get("provisioning_interface"))
+    address = _interface_value(interface, "mac_address")
+    return os.path.join(config.tftp_root, f"grub.cfg-01-{address.replace(':', '-')}") if address else None
 
 
 def _host_interface_label(host: dict, name: str) -> str:
@@ -1449,7 +1459,7 @@ _PATH_FIELDS = frozenset(
     name for name in _CONFIG_KEYS.values() if name.endswith(("_file", "_dir", "_root"))
 )
 _BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload", "enable_dhcp_apply",
-                          "dhcp_validator_verbose", "enable_kickstart_publish"})
+                          "dhcp_validator_verbose", "enable_kickstart_publish", "enable_boot_publish"})
 _PATH_LIST_FIELDS = frozenset({"installer_roots"})
 _INT_FIELDS = frozenset(
     {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes"}
@@ -2556,26 +2566,32 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")
 
 
-def _kickstart_publish(action, host_id, environ, body, config, identity):
-    title = "Publish Kickstart"
+def _publish_host_file(action, host_id, environ, body, config, identity):
+    boot = action.startswith("boot_")
+    kind, label, root = ("boot", "UEFI boot configuration", config.tftp_root) if boot else (
+        "kickstart", "Kickstart", config.kickstart_root
+    )
+    review_action = f"{kind}_publish"
+    submit_action = f"{kind}_publish_submit"
+    title = f"Publish {label}"
 
     def page(content, status="200 OK"):
         return _html_response(title, content, status, public=False, identity=identity, config=config)
 
     if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
         return page("<p>Host and catalog read access are required.</p>", "403 Forbidden")
-    method = "GET" if action == "kickstart_publish" else "POST"
+    method = "GET" if action == review_action else "POST"
     if environ.get("REQUEST_METHOD", "GET") != method:
         response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
         return replace(response, headers=response.headers + (("Allow", method),))
     secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
     if len(secret) < 32:
-        return page("<p>Publishing Kickstart requires a configured CSRF secret.</p>", "503 Service Unavailable")
+        return page("<p>Publishing requires a configured CSRF secret.</p>", "503 Service Unavailable")
     if not host_id:
         return page("<p>Select a host.</p>", "400 Bad Request")
-    review_query = html.escape(urlencode({"action": "kickstart_publish", "host_id": host_id}), quote=True)
+    review_query = html.escape(urlencode({"action": review_action, "host_id": host_id}), quote=True)
     detail_query = urlencode({"action": "host_view", "id": host_id})
-    submit_query = html.escape(urlencode({"action": "kickstart_publish_submit", "host_id": host_id}), quote=True)
+    submit_query = html.escape(urlencode({"action": submit_action, "host_id": host_id}), quote=True)
 
     def candidate():
         catalogs, findings = _validated_catalog_snapshot(config)
@@ -2585,42 +2601,57 @@ def _kickstart_publish(action, host_id, environ, body, config, identity):
         if host is None:
             raise CatalogError("The host was not found.")
         if host.get("enabled", True) is False or host.get("provisioning_state") not in ("ready", "staged"):
-            raise CatalogError("Kickstart publishing requires an enabled Ready or Staged host.")
-        template = next((item for item in catalogs["templates"] if item["id"] == host.get("kickstart_template_id")), None)
+            raise CatalogError("Publishing requires an enabled Ready or Staged host.")
+        template = next((item for item in catalogs["templates"] if item["id"] == host.get(f"{kind}_template_id")), None)
         installer = next((item for item in catalogs["installers"] if item["id"] == host.get("installer_id")), None)
-        if not template or template.get("template_type") != "kickstart" or not template.get("enabled", True):
-            raise CatalogError("Select an enabled Kickstart template.")
-        locator = _resolve_kickstart_locator(installer.get("kickstart_path"), host) if installer else None
-        if not locator or not installer.get("enabled", True):
-            raise CatalogError("Select an enabled installer with a usable Kickstart retrieval location.")
+        if not template or template.get("template_type") != kind or not template.get("enabled", True):
+            raise CatalogError(f"Select an enabled {label} template.")
+        if not installer or not installer.get("enabled", True):
+            raise CatalogError("Select an enabled installer.")
+        locator = None if boot else _resolve_kickstart_locator(installer.get("kickstart_path"), host)
+        if not boot and not locator:
+            raise CatalogError("The installer must supply a usable Kickstart retrieval location.")
         blocked = {("hosts", host_id), ("templates", template["id"]), ("installers", installer["id"])}
         if any(finding.severity == "error" and (finding.catalog, finding.record_id) in blocked for finding in findings):
             raise CatalogError("The host, installer, or template has blocking findings. See Validation.")
-        target = _kickstart_publish_target(host, config)
+        target = _boot_publish_target(host, config) if boot else _kickstart_publish_target(host, config)
+        if boot and not target:
+            raise CatalogError("The provisioning interface must have a valid MAC address.")
         protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
                      config.audit_log_file, config.site_config_file, config.dhcp_hosts_file,
                      config.dhcp_config_file, config.inventory_output_file]
         protected.extend(item.get("content_path") for item in catalogs["templates"])
+        if boot:
+            protected.extend(
+                os.path.join(config.tftp_root, item[field])
+                for item in catalogs["installers"] for field in ("kernel_path", "initrd_path", "efi_path")
+                if isinstance(item.get(field), str) and item[field]
+            )
+            if any(
+                item["id"] != host_id and item.get("enabled", True) is not False
+                and _boot_publish_target(item, config) == target for item in catalogs["hosts"]
+            ):
+                raise CatalogError("Another enabled host uses this provisioning MAC address.")
         if (
             not target or not os.path.isabs(target)
-            or os.path.realpath(target) != os.path.join(os.path.realpath(config.kickstart_root), os.path.basename(target))
+            or os.path.realpath(target) != os.path.join(os.path.realpath(root), os.path.basename(target))
             or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
         ):
-            raise CatalogError("The Kickstart publish target is unsafe or overlaps a configured input or output.")
+            raise CatalogError(f"The {label} publish target is unsafe or overlaps a configured input or output.")
         source = _read_template_source(template, config)
         if source is None:
-            raise CatalogError("Kickstart template source is unavailable.")
+            raise CatalogError(f"The {label} template source is unavailable.")
         try:
             rendered = _render_template_preview(source, host, template, config.max_template_bytes, installer, for_publish=True)
         except ValueError as error:
             raise CatalogError(str(error)) from error
         if not rendered.strip() or "\x00" in rendered:
-            raise CatalogError("The rendered Kickstart file is empty or contains a NUL character.")
+            raise CatalogError(f"The rendered {label} file is empty or contains a NUL character.")
         return target, locator, rendered.encode("utf-8")
 
     def token_for(target, locator, content, revision):
         reviewed = json.dumps([target, locator, _host_catalog_revision(content), revision])
-        return _host_edit_token(secret, identity.username, host_id, reviewed, "kickstart_publish_submit")
+        return _host_edit_token(secret, identity.username, host_id, reviewed, submit_action)
 
     try:
         if method == "POST":
@@ -2639,19 +2670,19 @@ def _kickstart_publish(action, host_id, environ, body, config, identity):
                 return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
         target, locator, content = candidate()
         if method == "GET":
-            _, previous = _managed_file_snapshot(target, "Kickstart target", create=True)
+            _, previous = _managed_file_snapshot(target, f"{label} target", create=True)
             revision = _host_catalog_revision(previous) if previous is not None else "missing"
             confirmation = (
                 '<p>The published file already matches this output.</p>' if previous == content else
                 f'<form method="post" action="?{submit_query}">'
                 f'<input type="hidden" name="revision" value="{revision}">'
                 f'<input type="hidden" name="csrf" value="{token_for(target, locator, content, revision)}">'
-                '<button type="submit">Publish Kickstart</button></form>'
+                f'<button type="submit">{title}</button></form>'
             )
+            retrieval = f'<p>Installer retrieval location <code>{html.escape(locator)}</code></p>' if locator else ""
             return page(
                 f'<p>Local publish target <code>{html.escape(target)}</code></p>'
-                f'<p>Installer retrieval location <code>{html.escape(locator)}</code></p>'
-                f'<h2>Proposed Kickstart</h2><pre>{html.escape(content.decode("utf-8"))}</pre>{confirmation}'
+                f'{retrieval}<h2>Proposed {label}</h2><pre>{html.escape(content.decode("utf-8"))}</pre>{confirmation}'
             )
 
         event_id = str(uuid.uuid4())
@@ -2661,16 +2692,16 @@ def _kickstart_publish(action, host_id, environ, body, config, identity):
                 if target != latest_target or not hmac.compare_digest(
                     token, token_for(latest_target, latest_locator, latest_content, revision)
                 ):
-                    raise HostCatalogConflict("The Kickstart confirmation is stale or invalid. Review the candidate again.")
+                    raise HostCatalogConflict("The confirmation is stale or invalid. Review the candidate again.")
                 if previous == latest_content:
                     return latest_content
                 if previous is not None:
-                    _backup_kickstart(config, target, previous, latest_content, host_id, identity.username)
+                    _backup_host_file(config, kind, target, previous, latest_content, host_id, identity.username)
                 _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
                 return latest_content
 
-            lock_name = f"kickstart-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}.lock"
-            saved = _replace_managed_file(target, config.lock_dir, lock_name, revision, prepare, "Kickstart target", create=True)
+            lock_name = f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}.lock"
+            saved = _replace_managed_file(target, config.lock_dir, lock_name, revision, prepare, f"{label} target", create=True)
             if saved != revision:
                 _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
     except HostCatalogConflict as error:
@@ -2678,18 +2709,20 @@ def _kickstart_publish(action, host_id, environ, body, config, identity):
     except CatalogError as error:
         return page(f'<p role="alert">{html.escape(str(error))}</p>', "400 Bad Request")
     except OSError:
-        return page("<p>Kickstart publishing could not be confirmed. Check the target, backup and lock directories, and audit log.</p>", "500 Internal Server Error")
-    location = f"?{detail_query}&result=kickstart_published"
+        return page("<p>Publishing could not be confirmed. Check the target, backup and lock directories, and audit log.</p>", "500 Internal Server Error")
+    location = f"?{detail_query}&result={kind}_published"
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
-def _backup_kickstart(config, target, previous, content, host_id, actor):
-    if not os.path.isabs(config.backup_dir) or _inside(config.backup_dir, config.kickstart_root):
-        raise CatalogError("BACKUP_DIR must be an absolute path outside KICKSTART_ROOT.")
-    prefix = f"kickstart-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}-"
+def _backup_host_file(config, kind, target, previous, content, host_id, actor):
+    if not os.path.isabs(config.backup_dir) or any(
+        _inside(config.backup_dir, root) for root in (config.kickstart_root, config.tftp_root)
+    ):
+        raise CatalogError("BACKUP_DIR must be an absolute path outside the Kickstart and TFTP roots.")
+    prefix = f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}-"
     with os.scandir(config.backup_dir) as entries:
         if sum(entry.name.startswith(prefix) for entry in entries) >= 10:
-            raise CatalogError("This Kickstart target has ten backups. Archive older backups before replacing it.")
+            raise CatalogError("This target has ten backups. Archive older backups before replacing it.")
     directory = tempfile.mkdtemp(prefix=prefix, dir=config.backup_dir)
     manifest = {
         "timestamp": datetime.now(timezone.utc).isoformat(), "actor": actor, "host_id": host_id, "target": target,
@@ -3263,8 +3296,11 @@ def dispatch(
         return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in ("apply", "apply_submit") and active.enable_dhcp_apply:
         return _dhcp_apply(action, environ, body, active, identity)
-    if action in ("kickstart_publish", "kickstart_publish_submit") and active.enable_kickstart_publish:
-        return _kickstart_publish(action, _query_value(params, "host_id"), environ, body, active, identity)
+    if (
+        (action in ("kickstart_publish", "kickstart_publish_submit") and active.enable_kickstart_publish)
+        or (action in ("boot_publish", "boot_publish_submit") and active.enable_boot_publish)
+    ):
+        return _publish_host_file(action, _query_value(params, "host_id"), environ, body, active, identity)
     if action == "operations":
         if "hosts_read" not in identity.capabilities:
             return _html_response("Operations", "<p>Host read access is required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
@@ -3350,6 +3386,11 @@ def dispatch(
             and _query_value(params, "result") == "kickstart_published"
         ):
             detail = '<p role="status">Kickstart published successfully.</p>' + detail
+        if (
+            catalog_action == "hosts" and active.enable_boot_publish and "apply" in identity.capabilities
+            and _query_value(params, "result") == "boot_published"
+        ):
+            detail = '<p role="status">UEFI boot configuration published successfully.</p>' + detail
         if catalog_action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
             edit_query = urlencode({"action": "host_edit", "id": record_id})
             clone_query = urlencode({"action": "host_clone", "id": record_id})
@@ -3435,10 +3476,12 @@ def dispatch(
             return _html_response(title, "<p>The host was not found.</p>", "404 Not Found", public=False, identity=identity, config=active)
         installer = next((record for record in catalogs["installers"] if record["id"] == host.get("installer_id")), None)
         target = _kickstart_publish_target(host, active)
+        boot_target = _boot_publish_target(host, active)
         locator = _resolve_kickstart_locator(installer.get("kickstart_path"), host) if installer else None
         content = (
             f"<p>Read-only preview for {_record_link('hosts', host)}.</p>"
-            f"<dl><dt>Local Kickstart publish target</dt><dd><code>{html.escape(target or 'Unavailable')}</code></dd>"
+            f"<dl><dt>UEFI boot publish target</dt><dd><code>{html.escape(boot_target or 'Unavailable')}</code></dd>"
+            f"<dt>Local Kickstart publish target</dt><dd><code>{html.escape(target or 'Unavailable')}</code></dd>"
             f"<dt>Installer Kickstart retrieval location</dt><dd><code>{html.escape(locator or 'Unavailable')}</code></dd></dl>"
         )
         errors = [
@@ -3467,9 +3510,10 @@ def dispatch(
                 content += f"<p>{html.escape(str(error))}</p>"
             else:
                 content += f"<pre>{html.escape(rendered)}</pre>"
-        if active.enable_kickstart_publish and "apply" in identity.capabilities and host.get("kickstart_template_id"):
-            review = html.escape(urlencode({"action": "kickstart_publish", "host_id": host_id}), quote=True)
-            content += f'<p><a href="?{review}">Review Kickstart for publishing</a></p>'
+                if getattr(active, f"enable_{kind}_publish") and "apply" in identity.capabilities:
+                    review = html.escape(urlencode({"action": f"{kind}_publish", "host_id": host_id}), quote=True)
+                    label = "Kickstart" if kind == "kickstart" else "UEFI boot configuration"
+                    content += f'<p><a href="?{review}">Review {label} for publishing</a></p>'
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "template_preview":
         title = "Rendered template preview"
@@ -3503,9 +3547,13 @@ def dispatch(
             return _html_response(title, f"<p>{html.escape(str(error))}</p>", "400 Bad Request", public=False, identity=identity, config=active)
         context = "<p>Host {} · Template {}</p>".format(_record_link("hosts", host), _record_link("templates", template))
         content = context + f"<pre>{html.escape(rendered)}</pre>"
-        if active.enable_kickstart_publish and "apply" in identity.capabilities and host.get("kickstart_template_id") == template_id:
-            review = html.escape(urlencode({"action": "kickstart_publish", "host_id": host_id}), quote=True)
-            content += f'<p><a href="?{review}">Review Kickstart for publishing</a></p>'
+        for kind, label, enabled in (
+            ("kickstart", "Kickstart", active.enable_kickstart_publish),
+            ("boot", "UEFI boot configuration", active.enable_boot_publish),
+        ):
+            if enabled and "apply" in identity.capabilities and host.get(f"{kind}_template_id") == template_id:
+                review = html.escape(urlencode({"action": f"{kind}_publish", "host_id": host_id}), quote=True)
+                content += f'<p><a href="?{review}">Review {label} for publishing</a></p>'
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "validate":
         host_id = _query_value(params, "host_id")

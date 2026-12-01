@@ -299,6 +299,56 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     assert b"overlaps a configured input" in request("kickstart_publish").body
 
 
+def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "efi"
+    root.mkdir()
+    source = root / "uefi.template"
+    source.write_text("# boot {{ hostname }}\n", encoding="utf-8")
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    config = replace(_config(tmp_path), tftp_root=str(root), lock_dir=str(tmp_path),
+                     audit_log_file=str(audit), enable_boot_publish=True)
+    host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready", "installer_id": "i",
+            "boot_template_id": "boot", "provisioning_interface": "eno2", "interfaces": {
+                "eno1": {"mac_address": "02:00:00:00:00:01"},
+                "eno2": {"mac_address": "BC:24:11:60:B4:CC"},
+            }}
+    template = {"id": "boot", "template_type": "boot", "content_path": str(source), "allowed_variables": ["hostname"]}
+    installer = {"id": "i"}
+    catalogs = {"hosts": [host], "templates": [template], "installers": [installer]}
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: (catalogs, []))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    target = root / "grub.cfg-01-bc-24-11-60-b4-cc"
+
+    def request(action, method="GET", body=b""):
+        return dispatch(
+            {"QUERY_STRING": urlencode({"action": action, "host_id": "h"}), "REMOTE_USER": admin.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            body, config, lambda username, active: admin,
+        )
+
+    combined = request("boot_kickstart_preview")
+    assert str(target).encode() in combined.body and b"action=boot_publish&amp;host_id=h" in combined.body
+    installer["efi_path"] = target.name
+    assert b"overlaps a configured input" in request("boot_publish").body
+    del installer["efi_path"]
+    catalogs["hosts"].append({**host, "id": "other"})
+    assert b"Another enabled host" in request("boot_publish").body
+    catalogs["hosts"].pop()
+    review = request("boot_publish")
+    assert review.status == "200 OK" and str(target).encode() in review.body
+    assert not target.exists()
+    form = urlencode({
+        field: re.search(fr'name="{field}" value="([^"]+)"'.encode(), review.body)[1].decode()
+        for field in ("revision", "csrf")
+    }).encode()
+    result = request("boot_publish_submit", "POST", form)
+    assert ("Location", "?action=host_view&id=h&result=boot_published") in result.headers
+    assert target.read_bytes() == b"# boot build.example\n"
+    assert audit.read_bytes().count(b'"action": "boot_publish_submit"') == 2
+
+
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
     config = _config(tmp_path)
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
