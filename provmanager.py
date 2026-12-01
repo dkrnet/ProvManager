@@ -83,6 +83,8 @@ ACTION_CAPABILITIES = {
     "hosts": "hosts_read",
     "save_catalog_view": "hosts_read",
     "record_catalog_search": "hosts_read",
+    "search_history": "hosts_read",
+    "search_history_update": "hosts_read",
     "host_view": "hosts_read",
     "host_edit": "hosts_write",
     "host_update": "hosts_write",
@@ -2469,11 +2471,124 @@ def _catalog_view_controls(config, identity, action, params, secret):
     if _query_value(params, "history_failed") == "1":
         notice += '<p role="status">The search ran, but its history could not be saved.</p>'
     search_token = _host_edit_token(secret, identity.username, action, "history", "record_catalog_search")
-    search = _catalog_search_controls(action, params, search_token, preferences.get("search_history", []))
+    history_token = _host_edit_token(secret, identity.username, "history", revision, "search_history_update")
+    search = _catalog_search_controls(
+        action, params, search_token, preferences.get("search_history", []), {"revision": revision, "csrf": history_token},
+    )
     return params, (
         f'{notice}<form method="post" action="?action=save_catalog_view">{hidden}'
-        '<p><button type="submit">Save this view</button></p></form>'
+        '<p><button type="submit">Save this view</button> '
+        '<a href="?action=search_history">Manage search history</a></p></form>'
     ), search
+
+
+def _manage_search_history(config, identity, environ, body, action):
+    def page(content, status="200 OK"):
+        return _html_response("Manage search history", content, status, public=False, identity=identity, config=config)
+
+    updating = action == "search_history_update"
+    method = "POST" if updating else "GET"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if updating and len(secret) < 32:
+        return page("<p>Updating search history requires a configured CSRF secret.</p>", "503 Service Unavailable")
+
+    def token_for(revision):
+        return _host_edit_token(secret, identity.username, "history", revision, "search_history_update")
+
+    step = "Read saved search history"
+    try:
+        target, identifier = _catalog_preferences_path(config, identity)
+        if not updating:
+            _, payload = _managed_file_snapshot(target, "catalog preferences", create=True, max_bytes=VIEW_PREFERENCES_LIMIT)
+            terms = _catalog_preferences(payload, config.search_history_limit).get("search_history", [])
+            if not terms:
+                return page("<p>No recent searches.</p>")
+            revision = _host_catalog_revision(payload)
+            authorization = {"revision": revision, "csrf": token_for(revision)}
+            rows = []
+            for term in terms:
+                label = html.escape(term, quote=True)
+                remove = (
+                    '<form method="post" action="?action=search_history_update">'
+                    f'{_hidden_query_inputs({**authorization, "operation": "remove", "term": term})}'
+                    f'<button type="submit" aria-label="Remove {label}">×</button></form>'
+                    if len(secret) >= 32 else ""
+                )
+                rows.append(f"<tr><th scope=\"row\">{label}</th><td>{remove}</td></tr>")
+            clear = (
+                '<form method="post" action="?action=search_history_update">'
+                f'{_hidden_query_inputs({**authorization, "operation": "clear"})}'
+                f'<p>{_clear_history_button()}</p></form>'
+                if len(secret) >= 32 else ""
+            )
+            return page(
+                '<table><thead><tr><th scope="col">Search term</th><th scope="col">Action</th></tr></thead>'
+                f'<tbody>{"".join(rows)}</tbody></table>{clear}'
+            )
+
+        if len(body) > VIEW_PREFERENCES_LIMIT:
+            return page("<p>The history form is too large.</p>", "413 Payload Too Large")
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded history form.</p>", "415 Unsupported Media Type")
+        try:
+            fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=5)
+            required = {"revision", "csrf", "operation"}
+            if not required.issubset(fields) or any(len(values) != 1 for values in fields.values()):
+                raise ValueError
+            revision, token, operation = (fields[name][0] for name in ("revision", "csrf", "operation"))
+            if not re.fullmatch(r"[0-9a-f]{64}", revision) or not re.fullmatch(r"[0-9a-f]{64}", token):
+                raise ValueError
+            return_view = fields.pop("return_view", [""])[0]
+            if operation == "remove" and set(fields) == required | {"term"} and fields["term"][0]:
+                term = fields["term"][0]
+            elif operation == "clear" and set(fields) == required:
+                term = None
+            else:
+                raise ValueError
+        except (ValueError, UnicodeError):
+            return page("<p>The history form is invalid.</p>", "400 Bad Request")
+        if not hmac.compare_digest(token, token_for(revision)):
+            return page("<p>The history form could not be verified.</p>", "403 Forbidden")
+
+        def prepare(previous):
+            nonlocal step
+            if len(previous) > VIEW_PREFERENCES_LIMIT:
+                raise CatalogError("The saved catalog preferences are too large.")
+            preferences = _catalog_preferences(previous, config.search_history_limit)
+            history = preferences.pop("search_history", [])
+            if term is not None:
+                remaining = [item for item in history if item != term]
+                if remaining:
+                    preferences["search_history"] = remaining
+            step = "Write updated search history"
+            return json.dumps(preferences, ensure_ascii=True, sort_keys=True).encode("utf-8")
+
+        step = "Lock and read saved search history"
+        _replace_managed_file(target, config.lock_dir, f"catalog-view-{identifier}.lock", revision,
+                              prepare, "catalog preferences", create=True, new_mode=0o600)
+    except HostCatalogConflict:
+        return page('<p>Search history changed. <a href="?action=search_history">Reload it</a> before making changes.</p>', "409 Conflict")
+    except CatalogError as error:
+        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
+    except OSError as error:
+        return page("<p>Search history could not be accessed. Check the preferences and lock directories.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
+    destination = {"action": "search_history"}
+    if return_view:
+        try:
+            original = parse_qs(return_view, strict_parsing=True, max_num_fields=11)
+        except ValueError:
+            original = {}
+        catalog = _query_value(original, "action")
+        if catalog in CATALOG_ACTIONS and ACTION_CAPABILITIES[catalog] in identity.capabilities:
+            current = _clean_catalog_view(catalog, {key: _query_value(original, key) for key in _catalog_view_keys(catalog)})
+            destination = {"action": catalog, "q": "", **current, "history_open": "1"}
+            if page_number := _query_value(original, "page"):
+                destination["page"] = page_number
+    return Response("303 See Other", (("Location", "?" + urlencode(destination)), ("Cache-Control", "no-store")), b"")
 
 
 def _save_catalog_view(config, identity, environ, body, operation):
@@ -2566,22 +2681,104 @@ def _hidden_query_inputs(values):
     )
 
 
-def _catalog_search_controls(action: str, params: Mapping[str, List[str]], token: str = "", history=()) -> str:
+def _clear_history_button():
+    return '<button type="submit" style="background:none;border:0;text-decoration:underline;color:#00e;cursor:pointer">Clear all search history</button>'
+
+
+def _catalog_search_controls(action: str, params: Mapping[str, List[str]], token: str = "", history=(),
+                             history_authorization: Optional[Mapping[str, str]] = None) -> str:
     query = _query_value(params, "q")
     filters = _catalog_filters(action, params)
     filters.pop("q", None)
     filters.update({key: _query_value(params, key) for key in ("sort", "direction")})
     attributes = 'method="post" action="?action=record_catalog_search"' if token else 'method="get"'
     target = {"catalog": action, "csrf": token} if token else {"action": action}
-    options = "".join(f'<option value="{html.escape(term, quote=True)}"></option>' for term in history)
-    datalist = f'<datalist id="catalog-search-history">{options}</datalist>' if options else ""
-    list_attribute = ' list="catalog-search-history"' if datalist else ""
-    return (
+    popup = bool(history and history_authorization)
+    history_attributes = ' autocomplete="off" aria-controls="catalog-search-history" aria-expanded="false"' if popup else ""
+    form = (
         f'<form class="catalog-search" {attributes}>{_hidden_query_inputs({**target, **filters})}'
         '<label class="visually-hidden" for="catalog-search">Search</label>'
         f'<input id="catalog-search" name="q" value="{html.escape(query, quote=True)}" placeholder="Search" type="search"'
-        f'{list_attribute}>{datalist}</form>'
+        f'{history_attributes}></form>'
     )
+    if not popup:
+        return form
+
+    return_view = urlencode({"action": action, "q": query, **filters, "page": _query_value(params, "page")})
+    authorization = {**history_authorization, "return_view": return_view}
+    rows = []
+    for term in history:
+        label = html.escape(term, quote=True)
+        rows.append(
+            '<li data-history-row style="display:flex;align-items:center;justify-content:space-between;gap:.4rem">'
+            f'<button type="button" data-history-term="{label}" style="text-align:left;overflow-wrap:anywhere">{label}</button>'
+            '<form method="post" action="?action=search_history_update">'
+            f'{_hidden_query_inputs({**authorization, "operation": "remove", "term": term})}'
+            f'<button type="submit" aria-label="Remove {label}" title="Remove from search history">×</button></form></li>'
+        )
+    reopen = ' data-reopen="true"' if _query_value(params, "history_open") == "1" else ""
+    panel = (
+        f'<div id="catalog-search-history" hidden{reopen} '
+        'style="position:absolute;right:0;top:100%;z-index:2;min-width:100%;max-width:min(26rem,85vw);'
+        'max-height:18rem;overflow:auto;background:white;border:1px solid #aaa;padding:.4rem">'
+        f'<ul aria-label="Recent searches" style="list-style:none;margin:0;padding:0">{"".join(rows)}</ul>'
+        '<form method="post" action="?action=search_history_update">'
+        f'{_hidden_query_inputs({**authorization, "operation": "clear"})}{_clear_history_button()}</form></div>'
+    )
+    script = """<script>
+    (() => {
+      const input = document.getElementById("catalog-search");
+      const panel = document.getElementById("catalog-search-history");
+      const wrapper = panel.parentElement;
+      const rows = Array.from(panel.querySelectorAll("[data-history-row]"));
+      const suggestions = () => rows.filter(row => !row.hidden).map(row => row.firstElementChild);
+      const toggle = open => {
+        panel.hidden = !open;
+        input.setAttribute("aria-expanded", String(open));
+      };
+      const show = (term = "") => {
+        for (const row of rows) {
+          const matches = row.firstElementChild.dataset.historyTerm.toLowerCase().includes(term.toLowerCase());
+          row.hidden = !matches;
+          row.style.display = matches ? "flex" : "none";
+        }
+        toggle(suggestions().length > 0);
+      };
+      input.addEventListener("focus", () => show());
+      input.addEventListener("click", () => { if (panel.hidden) show(); });
+      input.addEventListener("input", () => show(input.value));
+      wrapper.addEventListener("focusout", event => {
+        if (!wrapper.contains(event.relatedTarget)) toggle(false);
+      });
+      document.addEventListener("pointerdown", event => {
+        if (!wrapper.contains(event.target)) toggle(false);
+      });
+      wrapper.addEventListener("keydown", event => {
+        if (event.key === "Escape" && !panel.hidden) {
+          input.focus();
+          toggle(false);
+          event.preventDefault();
+        }
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        if (panel.hidden) show();
+        const buttons = suggestions();
+        if (!buttons.length) return;
+        const index = buttons.indexOf(document.activeElement);
+        const next = event.key === "ArrowDown" ? (index + 1) % buttons.length
+          : (index < 0 ? buttons.length - 1 : (index - 1 + buttons.length) % buttons.length);
+        buttons[next].focus();
+        event.preventDefault();
+      });
+      panel.addEventListener("click", event => {
+        const button = event.target.closest("[data-history-term]");
+        if (!button) return;
+        input.value = button.dataset.historyTerm;
+        input.form.requestSubmit();
+      });
+      if (panel.dataset.reopen) input.focus();
+    })();
+    </script>"""
+    return f'<div style="position:relative">{form}{panel}{script}</div>'
 
 
 def _host_filter_selects(params, catalogs):
@@ -5520,6 +5717,8 @@ def dispatch(
         return _apply_staged_deployment(action, _query_value(params, "revision"), environ, body, active, identity)
     if action in ("save_catalog_view", "record_catalog_search"):
         return _save_catalog_view(active, identity, environ, body, action)
+    if action in ("search_history", "search_history_update"):
+        return _manage_search_history(active, identity, environ, body, action)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
         params, view_controls, search_controls = _catalog_view_controls(

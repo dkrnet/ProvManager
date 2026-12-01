@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Read-only filtering, sorting, and pagination tests."""
 
+import html
 import json
 import re
 from dataclasses import replace
@@ -253,12 +254,36 @@ def test_catalog_views_are_saved_explicitly_and_isolated_by_account(tmp_path: Pa
         assert "provisioning_state=ready" in dict(response.headers)["Location"]
     assert json.loads(preference.read_bytes())["search_history"] == ["FIRST", 'second "<tag>"']
     history = request("action=hosts").body
-    assert b'list="catalog-search-history"' in history
-    assert b'<option value="FIRST"></option><option value="second &quot;&lt;tag&gt;&quot;"></option>' in history
-    assert b'<datalist id="catalog-search-history">' not in request("action=hosts", other).body
+    assert b'aria-controls="catalog-search-history"' in history
+    assert history.index(b'data-history-term="FIRST"') < history.index(b'data-history-term="second &quot;&lt;tag&gt;&quot;"')
+    assert b'aria-label="Remove FIRST"' in history and b"Clear all search history" in history
+    assert b'id="catalog-search-history"' not in request("action=hosts", other).body
     fresh_view = view_form(query)
     assert request("action=save_catalog_view", method="POST", body=fresh_view).status == "303 See Other"
     assert json.loads(preference.read_bytes())["search_history"] == ["FIRST", 'second "<tag>"']
+    popup = request("action=hosts&provisioning_state=staged&q=beta").body
+    remove_form = popup.split(b'action="?action=search_history_update">', 1)[1].split(b"</form>", 1)[0]
+    remove = urlencode({
+        key.decode(): html.unescape(value.decode())
+        for key, value in re.findall(rb'name="([^"]+)" value="([^"]*)"', remove_form)
+    }).encode()
+    assert request("action=search_history_update").status == "405 Method Not Allowed"
+    assert request("action=search_history_update", other, "POST", remove).status == "403 Forbidden"
+    removed = request("action=search_history_update", method="POST", body=remove)
+    assert removed.status == "303 See Other"
+    returned = dict(removed.headers)["Location"]
+    assert "provisioning_state=staged" in returned and "q=beta" in returned and "history_open=1" in returned
+    assert json.loads(preference.read_bytes())["search_history"] == ['second "<tag>"']
+    assert request("action=search_history_update", method="POST", body=remove).status == "409 Conflict"
+    manage = request("action=search_history").body
+    clear_form = manage.rsplit(b'action="?action=search_history_update">', 1)[1].split(b"</form>", 1)[0]
+    clear = urlencode({
+        key.decode(): html.unescape(value.decode())
+        for key, value in re.findall(rb'name="([^"]+)" value="([^"]*)"', clear_form)
+    }).encode()
+    assert request("action=search_history_update", method="POST", body=clear).status == "303 See Other"
+    assert b"No recent searches" in request("action=search_history").body
+    assert json.loads(preference.read_bytes())["hosts"]["provisioning_state"] == "ready"
 
 
 def test_search_controls_share_utility_row_with_welcome(tmp_path: Path) -> None:
