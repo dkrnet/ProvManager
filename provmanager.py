@@ -100,6 +100,8 @@ ACTION_CAPABILITIES = {
     "dhcp_preview": "preview",
     "template_preview": "preview",
     "boot_kickstart_preview": "preview",
+    "kickstart_publish": "apply",
+    "kickstart_publish_submit": "apply",
     "validate": "preview",
     "generate_submit": "generate",
     "apply": "apply",
@@ -176,6 +178,7 @@ class Config:
     enable_provisioning_execution: bool = False
     enable_service_reload: bool = False
     enable_dhcp_apply: bool = False
+    enable_kickstart_publish: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,6 +230,7 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "host_retire": "Host retirement",
             "host_restore": "Host restoration",
             "apply_submit": "DHCP reservations apply",
+            "kickstart_publish_submit": "Kickstart publish",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -247,7 +251,7 @@ def _save_host_catalog(
     )
 
 
-def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepare, label, lock_timeout=2.0):
+def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepare, label, lock_timeout=2.0, *, create=False):
     directory, filename = os.path.split(target)
     if not os.path.isabs(target) or not filename or not os.path.isabs(lock_dir):
         raise CatalogError(f"The {label} and lock directory must use absolute paths.")
@@ -269,12 +273,9 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
                     raise HostCatalogConflict(f"The {label} is busy. Retry the operation.")
                 time.sleep(min(0.05, remaining))
 
-        with os.fdopen(os.open(target, os.O_RDONLY | flags), "rb") as current:
-            original = os.fstat(current.fileno())
-            if not stat.S_ISREG(original.st_mode):
-                raise CatalogError(f"The {label} must be a regular file.")
-            payload = current.read()
-        if _host_catalog_revision(payload) != expected_revision:
+        original, payload = _managed_file_snapshot(target, label, create=create)
+        revision = _host_catalog_revision(payload) if original is not None else "missing"
+        if revision != expected_revision:
             raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
 
         updated = prepare(payload)
@@ -284,19 +285,27 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
         try:
             with os.fdopen(descriptor, "wb") as output:
                 metadata = os.fstat(output.fileno())
-                if (metadata.st_uid, metadata.st_gid) != (original.st_uid, original.st_gid):
+                if original is not None and (metadata.st_uid, metadata.st_gid) != (original.st_uid, original.st_gid):
                     os.fchown(output.fileno(), original.st_uid, original.st_gid)
-                os.fchmod(output.fileno(), stat.S_IMODE(original.st_mode))
+                os.fchmod(output.fileno(), stat.S_IMODE(original.st_mode) if original is not None else 0o640)
                 output.write(updated)
                 output.flush()
                 os.fsync(output.fileno())
-            latest = os.stat(target, follow_symlinks=False)
-            if (latest.st_dev, latest.st_ino, latest.st_ctime_ns) != (
-                original.st_dev, original.st_ino, original.st_ctime_ns
-            ):
-                raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
-            os.replace(temporary, target)
-            temporary = None
+            if original is None:
+                try:
+                    os.link(temporary, target)
+                except FileExistsError as error:
+                    raise HostCatalogConflict(f"The {label} changed. Reload before saving.") from error
+                os.unlink(temporary)
+                temporary = None
+            else:
+                latest = os.stat(target, follow_symlinks=False)
+                if (latest.st_dev, latest.st_ino, latest.st_ctime_ns) != (
+                    original.st_dev, original.st_ino, original.st_ctime_ns
+                ):
+                    raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
+                os.replace(temporary, target)
+                temporary = None
             directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(directory_fd)
@@ -306,6 +315,19 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
             if temporary is not None:
                 os.unlink(temporary)
         return _host_catalog_revision(updated)
+
+
+def _managed_file_snapshot(target: str, label: str, *, create: bool = False):
+    try:
+        with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as current:
+            metadata = os.fstat(current.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or (create and metadata.st_nlink != 1):
+                raise CatalogError(f"The {label} must be a regular file with a safe link count.")
+            return metadata, current.read()
+    except FileNotFoundError:
+        if not create:
+            raise
+        return None, None
 
 
 @dataclass(frozen=True)
@@ -617,7 +639,8 @@ def _template_value(name: str, host: dict, values: dict, defaults: dict, install
     return defaults.get(name)
 
 
-def _render_template_preview(source: str, host: dict, template: dict, limit: int, installer: Optional[dict] = None) -> str:
+def _render_template_preview(source: str, host: dict, template: dict, limit: int, installer: Optional[dict] = None,
+                             *, for_publish: bool = False) -> str:
     allowed = template.get("allowed_variables", [])
     required = template.get("required_variables", [])
     defaults = template.get("variable_defaults", {})
@@ -645,6 +668,8 @@ def _render_template_preview(source: str, host: dict, template: dict, limit: int
             if not isinstance(value, TEMPLATE_SCALAR_TYPES):
                 raise ValueError(f"Template variable {chunk} must have a scalar value.")
             if _sensitive_key(chunk):
+                if for_publish:
+                    raise ValueError(f"Publishing is unavailable because template variable {chunk} is sensitive.")
                 chunk = "[redacted]"
             elif isinstance(value, bool):
                 chunk = "true" if value else "false"
@@ -1423,7 +1448,8 @@ _CONFIG_KEYS = {field.name.upper(): field.name for field in fields(Config)}
 _PATH_FIELDS = frozenset(
     name for name in _CONFIG_KEYS.values() if name.endswith(("_file", "_dir", "_root"))
 )
-_BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload", "enable_dhcp_apply", "dhcp_validator_verbose"})
+_BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload", "enable_dhcp_apply",
+                          "dhcp_validator_verbose", "enable_kickstart_publish"})
 _PATH_LIST_FIELDS = frozenset({"installer_roots"})
 _INT_FIELDS = frozenset(
     {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes"}
@@ -2530,6 +2556,162 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")
 
 
+def _kickstart_publish(action, host_id, environ, body, config, identity):
+    title = "Publish Kickstart"
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
+        return page("<p>Host and catalog read access are required.</p>", "403 Forbidden")
+    method = "GET" if action == "kickstart_publish" else "POST"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Publishing Kickstart requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if not host_id:
+        return page("<p>Select a host.</p>", "400 Bad Request")
+    review_query = html.escape(urlencode({"action": "kickstart_publish", "host_id": host_id}), quote=True)
+    detail_query = urlencode({"action": "host_view", "id": host_id})
+    submit_query = html.escape(urlencode({"action": "kickstart_publish_submit", "host_id": host_id}), quote=True)
+
+    def candidate():
+        catalogs, findings = _validated_catalog_snapshot(config)
+        if any(not finding.catalog and finding.severity == "error" for finding in findings):
+            raise CatalogError("A catalog could not be loaded. See Validation.")
+        host = next((item for item in catalogs["hosts"] if item["id"] == host_id), None)
+        if host is None:
+            raise CatalogError("The host was not found.")
+        if host.get("enabled", True) is False or host.get("provisioning_state") not in ("ready", "staged"):
+            raise CatalogError("Kickstart publishing requires an enabled Ready or Staged host.")
+        template = next((item for item in catalogs["templates"] if item["id"] == host.get("kickstart_template_id")), None)
+        installer = next((item for item in catalogs["installers"] if item["id"] == host.get("installer_id")), None)
+        if not template or template.get("template_type") != "kickstart" or not template.get("enabled", True):
+            raise CatalogError("Select an enabled Kickstart template.")
+        locator = _resolve_kickstart_locator(installer.get("kickstart_path"), host) if installer else None
+        if not locator or not installer.get("enabled", True):
+            raise CatalogError("Select an enabled installer with a usable Kickstart retrieval location.")
+        blocked = {("hosts", host_id), ("templates", template["id"]), ("installers", installer["id"])}
+        if any(finding.severity == "error" and (finding.catalog, finding.record_id) in blocked for finding in findings):
+            raise CatalogError("The host, installer, or template has blocking findings. See Validation.")
+        target = _kickstart_publish_target(host, config)
+        protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
+                     config.audit_log_file, config.site_config_file, config.dhcp_hosts_file,
+                     config.dhcp_config_file, config.inventory_output_file]
+        protected.extend(item.get("content_path") for item in catalogs["templates"])
+        if (
+            not target or not os.path.isabs(target)
+            or os.path.realpath(target) != os.path.join(os.path.realpath(config.kickstart_root), os.path.basename(target))
+            or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
+        ):
+            raise CatalogError("The Kickstart publish target is unsafe or overlaps a configured input or output.")
+        source = _read_template_source(template, config)
+        if source is None:
+            raise CatalogError("Kickstart template source is unavailable.")
+        try:
+            rendered = _render_template_preview(source, host, template, config.max_template_bytes, installer, for_publish=True)
+        except ValueError as error:
+            raise CatalogError(str(error)) from error
+        if not rendered.strip() or "\x00" in rendered:
+            raise CatalogError("The rendered Kickstart file is empty or contains a NUL character.")
+        return target, locator, rendered.encode("utf-8")
+
+    def token_for(target, locator, content, revision):
+        reviewed = json.dumps([target, locator, _host_catalog_revision(content), revision])
+        return _host_edit_token(secret, identity.username, host_id, reviewed, "kickstart_publish_submit")
+
+    try:
+        if method == "POST":
+            if len(body) > HOST_FORM_LIMIT:
+                return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
+            if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+                return page("<p>Submit the URL-encoded confirmation form.</p>", "415 Unsupported Media Type")
+            try:
+                fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=2)
+                if set(fields) != {"csrf", "revision"} or any(len(values) != 1 for values in fields.values()):
+                    raise ValueError
+                token, revision = fields["csrf"][0], fields["revision"][0]
+                if not re.fullmatch(r"[0-9a-f]{64}", token) or not re.fullmatch(r"missing|[0-9a-f]{64}", revision):
+                    raise ValueError
+            except (ValueError, UnicodeError):
+                return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
+        target, locator, content = candidate()
+        if method == "GET":
+            _, previous = _managed_file_snapshot(target, "Kickstart target", create=True)
+            revision = _host_catalog_revision(previous) if previous is not None else "missing"
+            confirmation = (
+                '<p>The published file already matches this output.</p>' if previous == content else
+                f'<form method="post" action="?{submit_query}">'
+                f'<input type="hidden" name="revision" value="{revision}">'
+                f'<input type="hidden" name="csrf" value="{token_for(target, locator, content, revision)}">'
+                '<button type="submit">Publish Kickstart</button></form>'
+            )
+            return page(
+                f'<p>Local publish target <code>{html.escape(target)}</code></p>'
+                f'<p>Installer retrieval location <code>{html.escape(locator)}</code></p>'
+                f'<h2>Proposed Kickstart</h2><pre>{html.escape(content.decode("utf-8"))}</pre>{confirmation}'
+            )
+
+        event_id = str(uuid.uuid4())
+        with _open_host_audit(config) as audit:
+            def prepare(previous):
+                latest_target, latest_locator, latest_content = candidate()
+                if target != latest_target or not hmac.compare_digest(
+                    token, token_for(latest_target, latest_locator, latest_content, revision)
+                ):
+                    raise HostCatalogConflict("The Kickstart confirmation is stale or invalid. Review the candidate again.")
+                if previous == latest_content:
+                    return latest_content
+                if previous is not None:
+                    _backup_kickstart(config, target, previous, latest_content, host_id, identity.username)
+                _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
+                return latest_content
+
+            lock_name = f"kickstart-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}.lock"
+            saved = _replace_managed_file(target, config.lock_dir, lock_name, revision, prepare, "Kickstart target", create=True)
+            if saved != revision:
+                _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))} <a href="?{review_query}">Reload review</a>.</p>', "409 Conflict")
+    except CatalogError as error:
+        return page(f'<p role="alert">{html.escape(str(error))}</p>', "400 Bad Request")
+    except OSError:
+        return page("<p>Kickstart publishing could not be confirmed. Check the target, backup and lock directories, and audit log.</p>", "500 Internal Server Error")
+    location = f"?{detail_query}&result=kickstart_published"
+    return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
+
+
+def _backup_kickstart(config, target, previous, content, host_id, actor):
+    if not os.path.isabs(config.backup_dir) or _inside(config.backup_dir, config.kickstart_root):
+        raise CatalogError("BACKUP_DIR must be an absolute path outside KICKSTART_ROOT.")
+    prefix = f"kickstart-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}-"
+    with os.scandir(config.backup_dir) as entries:
+        if sum(entry.name.startswith(prefix) for entry in entries) >= 10:
+            raise CatalogError("This Kickstart target has ten backups. Archive older backups before replacing it.")
+    directory = tempfile.mkdtemp(prefix=prefix, dir=config.backup_dir)
+    manifest = {
+        "timestamp": datetime.now(timezone.utc).isoformat(), "actor": actor, "host_id": host_id, "target": target,
+        "previous_sha256": _host_catalog_revision(previous), "candidate_sha256": _host_catalog_revision(content),
+    }
+    try:
+        for name, data in (("previous.cfg", previous), ("manifest.json", json.dumps(manifest).encode("utf-8"))):
+            with open(os.path.join(directory, name), "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        for path in (directory, config.backup_dir):
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    except OSError:
+        shutil.rmtree(directory)
+        raise
+
+
 def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
     retiring = action == "host_retire"
     title = "Retire host" if retiring else "Restore host"
@@ -3081,6 +3263,8 @@ def dispatch(
         return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in ("apply", "apply_submit") and active.enable_dhcp_apply:
         return _dhcp_apply(action, environ, body, active, identity)
+    if action in ("kickstart_publish", "kickstart_publish_submit") and active.enable_kickstart_publish:
+        return _kickstart_publish(action, _query_value(params, "host_id"), environ, body, active, identity)
     if action == "operations":
         if "hosts_read" not in identity.capabilities:
             return _html_response("Operations", "<p>Host read access is required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
@@ -3161,6 +3345,11 @@ def dispatch(
                 public=False, identity=identity, config=active,
             )
         detail = _record_detail(catalog_action, record, catalogs)
+        if (
+            catalog_action == "hosts" and active.enable_kickstart_publish and "apply" in identity.capabilities
+            and _query_value(params, "result") == "kickstart_published"
+        ):
+            detail = '<p role="status">Kickstart published successfully.</p>' + detail
         if catalog_action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
             edit_query = urlencode({"action": "host_edit", "id": record_id})
             clone_query = urlencode({"action": "host_clone", "id": record_id})
@@ -3278,6 +3467,9 @@ def dispatch(
                 content += f"<p>{html.escape(str(error))}</p>"
             else:
                 content += f"<pre>{html.escape(rendered)}</pre>"
+        if active.enable_kickstart_publish and "apply" in identity.capabilities and host.get("kickstart_template_id"):
+            review = html.escape(urlencode({"action": "kickstart_publish", "host_id": host_id}), quote=True)
+            content += f'<p><a href="?{review}">Review Kickstart for publishing</a></p>'
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "template_preview":
         title = "Rendered template preview"
@@ -3310,7 +3502,11 @@ def dispatch(
         except ValueError as error:
             return _html_response(title, f"<p>{html.escape(str(error))}</p>", "400 Bad Request", public=False, identity=identity, config=active)
         context = "<p>Host {} · Template {}</p>".format(_record_link("hosts", host), _record_link("templates", template))
-        return _html_response(title, context + f"<pre>{html.escape(rendered)}</pre>", public=False, identity=identity, config=active)
+        content = context + f"<pre>{html.escape(rendered)}</pre>"
+        if active.enable_kickstart_publish and "apply" in identity.capabilities and host.get("kickstart_template_id") == template_id:
+            review = html.escape(urlencode({"action": "kickstart_publish", "host_id": host_id}), quote=True)
+            content += f'<p><a href="?{review}">Review Kickstart for publishing</a></p>'
+        return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "validate":
         host_id = _query_value(params, "host_id")
         scope_catalog = _query_value(params, "catalog")

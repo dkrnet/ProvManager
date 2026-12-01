@@ -237,6 +237,68 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     assert b"<li>Added: 1 (replacement.test)</li><li>Changed: 0</li><li>Removed: 1 (example.test)</li>" in renamed.body
 
 
+def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "kickstart"
+    root.mkdir()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    source = root / "template.ks"
+    source.write_text("# {{ hostname }}\n", encoding="utf-8")
+    config = replace(_config(tmp_path), kickstart_root=str(root), backup_dir=str(backups),
+                     audit_log_file=str(audit), lock_dir=str(tmp_path), enable_kickstart_publish=True)
+    host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready",
+            "installer_id": "i", "kickstart_template_id": "ks"}
+    template = {"id": "ks", "template_type": "kickstart", "content_path": str(source), "allowed_variables": ["hostname"]}
+    installer = {"id": "i", "kickstart_path": "https://example.test/ks/{{ short_hostname }}.cfg"}
+    catalogs = {"hosts": [host], "templates": [template], "installers": [installer]}
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: (catalogs, []))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+    target = root / "build.cfg"
+
+    def request(action, method="GET", body=b"", identity=admin, active=config):
+        return dispatch(
+            {"QUERY_STRING": urlencode({"action": action, "host_id": "h"}), "REMOTE_USER": identity.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            body, active, lambda username, current: identity,
+        )
+
+    def confirmation():
+        review = request("kickstart_publish")
+        assert review.status == "200 OK"
+        assert str(target).encode() in review.body and b"https://example.test/ks/build.cfg" in review.body
+        return urlencode({
+            field: re.search(fr'name="{field}" value="([^"]+)"'.encode(), review.body)[1].decode()
+            for field in ("revision", "csrf")
+        }).encode()
+
+    assert request("kickstart_publish", identity=viewer).status.startswith("403")
+    assert request("kickstart_publish", active=replace(config, enable_kickstart_publish=False)).status.startswith("501")
+    reviewed = confirmation()
+    assert not target.exists() and not audit.read_bytes()
+    source.write_text("# changed {{ hostname }}\n", encoding="utf-8")
+    assert request("kickstart_publish_submit", "POST", reviewed).status.startswith("409")
+    assert not target.exists() and not audit.read_bytes()
+    first = request("kickstart_publish_submit", "POST", confirmation())
+    assert ("Location", "?action=host_view&id=h&result=kickstart_published") in first.headers
+    assert target.read_bytes() == b"# changed build.example\n"
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert b"already matches" in request("kickstart_publish").body
+    assert not list(backups.iterdir())
+    source.write_text("# replacement\n", encoding="utf-8")
+    assert request("kickstart_publish_submit", "POST", confirmation()).status.startswith("303")
+    assert target.read_bytes() == b"# replacement\n"
+    backup, = backups.iterdir()
+    assert (backup / "previous.cfg").read_bytes() == b"# changed build.example\n"
+    assert b'"host_id": "h"' in (backup / "manifest.json").read_bytes()
+    assert audit.read_bytes().count(b'"action": "kickstart_publish_submit"') == 4
+    template["content_path"] = str(target)
+    assert b"overlaps a configured input" in request("kickstart_publish").body
+
+
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
     config = _config(tmp_path)
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))

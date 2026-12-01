@@ -173,6 +173,28 @@ DHCP manually. If either service encounters a
 denial, inspect `sudo ausearch -m AVC,USER_AVC -ts recent -i` for its source
 domain, the target type, and the denied permission.
 
+### Publish a per-host Kickstart file
+
+Set `ENABLE_KICKSTART_PUBLISH=true` in the site configuration. Give the CGI
+account permission to create, link, and rename files in `KICKSTART_ROOT`,
+and to write to `LOCK_DIR`, the audit log, and a private `BACKUP_DIR` outside
+the Kickstart root. On SELinux systems, verify that replacements inherit a
+label that the file-serving process can read. New files use mode `0640`.
+
+As a Provisioning Admin or Application Admin, open the Kickstart template
+preview for an enabled **Ready** or **Staged** host and select **Review
+Kickstart for publishing**. Verify the proposed content, local target
+`KICKSTART_ROOT/<short_hostname>.cfg`, and installer retrieval location, then
+confirm. For HTTP(S) retrieval, configure the web server to serve the local
+target at that URL. The installer retrieval setting controls what the
+installer sees. The configured Kickstart root controls where ProvManager writes.
+
+Publishing checks catalog readiness and template rendering. Full Anaconda
+syntax validation and retrieval checks are outside this step. Replacements
+save the previous file and a manifest under `BACKUP_DIR`. Archive older
+backups after ten replacements for the same target to make room for the next
+one.
+
 ## Safety and reliability
 
 The design requires:
