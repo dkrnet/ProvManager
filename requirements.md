@@ -450,6 +450,8 @@ All pages described below shall share the presentation, authorization, error, ca
 
 ## Apply Generated Configuration — `action=apply` / `action=apply_submit`
 
+- The read-only coordinated deployment review shall require Apply permission and host and catalog read access. It shall show the selected host's boot and Kickstart files and the full DHCP and inventory outputs by destination, scope, and status using the direct publishers' candidate validation.
+
 The direct DHCP apply contract extends the read-only initial milestone. It uses `ENABLE_DHCP_APPLY` and the CGI account's filesystem permissions to replace the existing, dedicated `DHCP_HOSTS_FILE`. Preview the exact replacement and confirm by POST. Recompute the reservations on submit and reject changes to the proposed output or current include since confirmation. Validate changed reservations with the configured ISC DHCP executable in configuration test mode against a temporary copy of the main configuration that references the proposed include. Require exactly one standalone include line for the managed file. A failed, unavailable, or timed-out check shall prevent backup and replacement. After a successful check, save a backup under `LOCK_DIR` before replacing the include atomically. This flow has no staged revision. Service reload is manual.
 
 The following requirements govern the complete staged apply workflow, with the same capability and confirmation requirements for direct DHCP apply.

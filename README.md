@@ -251,6 +251,14 @@ Publishing writes the inventory file and records the operation in the audit log.
 **Current**, **Needs publishing**, or **Unable to check**. The status compares
 the saved file with the full inventory ProvManager would publish.
 
+### Review a coordinated deployment
+
+On **Operations**, users with Apply permission can choose **Review a
+coordinated deployment** and select a host. The review shows the destinations
+and current status of its UEFI boot and Kickstart files, plus the DHCP
+reservations and Ansible inventory for all eligible hosts. Review is
+read-only. Use the individual publishing actions to write files.
+
 ## Safety and reliability
 
 The design requires:

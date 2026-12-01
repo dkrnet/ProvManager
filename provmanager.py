@@ -110,6 +110,7 @@ ACTION_CAPABILITIES = {
     "template_source_edit": "catalogs_write",
     "template_source_update": "catalogs_write",
     "operations": "operations_read",
+    "deployment_review": "apply",
     "preview": "preview",
     "dhcp_preview": "preview",
     "template_preview": "preview",
@@ -1803,6 +1804,7 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
         )
         if config.enable_inventory_publish:
             stages.append('<li><a href="?action=inventory_publish">Publish Ansible inventory</a></li>')
+        stages.append('<li><a href="?action=deployment_review">Review a coordinated deployment</a></li>')
     return f'<h2>Host readiness</h2>{readiness}{published}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
 
 
@@ -2728,6 +2730,91 @@ def _inventory_status(config, catalogs, findings) -> str:
         status, explanation = "Unable to check", "The published inventory could not be read."
     detail = f" {html.escape(explanation)}" if explanation else ""
     return f"<h2>Ansible inventory</h2><p><strong>{status}</strong>.{detail}</p>"
+
+
+def _deployment_review(config: Config, host_id: str) -> Tuple[str, str]:
+    catalogs, findings = _validated_catalog_snapshot(config)
+    if any(not finding.catalog and finding.severity == "error" for finding in findings):
+        return '<p>A catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>', "500 Internal Server Error"
+    hosts = sorted(catalogs["hosts"], key=lambda host: (str(host.get("hostname") or host["id"]).casefold(), host["id"]))
+    options = ['<option value="">Select a host</option>']
+    selected = None
+    for host in hosts:
+        record_id = host["id"]
+        is_selected = record_id == host_id
+        if is_selected:
+            selected = host
+        options.append(
+            '<option value="{}"{}>{}</option>'.format(
+                html.escape(record_id, quote=True), " selected" if is_selected else "",
+                html.escape(str(host.get("hostname") or record_id)),
+            )
+        )
+    controls = (
+        '<form method="get"><input type="hidden" name="action" value="deployment_review">'
+        '<label for="deployment-host">Host</label>'
+        f'<select id="deployment-host" name="host_id" required>{"".join(options)}</select> '
+        '<button type="submit">Review deployment</button></form>'
+    )
+    if not host_id:
+        return controls, "200 OK"
+    if selected is None:
+        return controls + "<p>The selected host was not found.</p>", "404 Not Found"
+
+    rows = []
+    for kind, label, target, enabled in (
+        ("boot", "UEFI boot configuration", _boot_publish_target(selected, config), config.enable_boot_publish),
+        ("kickstart", "Kickstart", _kickstart_publish_target(selected, config), config.enable_kickstart_publish),
+        ("dhcp", "DHCP reservations", config.dhcp_hosts_file, config.enable_dhcp_apply),
+        ("inventory", "Ansible inventory", config.inventory_output_file, config.enable_inventory_publish),
+    ):
+        explanation = ""
+        try:
+            if kind in ("boot", "kickstart"):
+                target, _, content = _host_file_candidate(config, kind, host_id, catalogs, findings)
+            elif kind == "dhcp":
+                target = _dhcp_include_target(config)
+                content = _dhcp_candidate(catalogs, findings)
+            else:
+                content = _inventory_candidate(config, catalogs, findings)
+            actual = _read_managed_output(target, label, len(content) + 1)
+            current = actual == content
+            if current and kind == "boot":
+                current = bool(os.stat(target, follow_symlinks=False).st_mode & stat.S_IROTH)
+            status = "Current" if current else "Needs update"
+        except CatalogError as error:
+            status, explanation = "Blocked", str(error)
+        except FileNotFoundError:
+            if kind == "dhcp":
+                status, explanation = "Blocked", "The managed DHCP include must already exist."
+            elif not os.path.isdir(os.path.dirname(target)):
+                status, explanation = "Blocked", "The destination directory must already exist."
+            else:
+                status = "New file"
+        except OSError:
+            status, explanation = "Unable to check", "The destination could not be read."
+        rows.append((kind, label, target, enabled, status, explanation))
+
+    counts = Counter(os.path.realpath(target) for _, _, target, _, _, _ in rows if target)
+    items = []
+    for kind, label, target, enabled, status, explanation in rows:
+        if target and counts[os.path.realpath(target)] > 1:
+            status, explanation = "Blocked", "Multiple deployment files resolve to this destination."
+        if status != "Current" and not enabled:
+            explanation = (explanation + " " if explanation else "") + "Direct publishing is disabled."
+        detail = f" {html.escape(explanation)}" if explanation else ""
+        scope = "Selected host" if kind in ("boot", "kickstart") else "All eligible hosts"
+        items.append(
+            f'<tr><th scope="row">{label}</th><td>{scope}</td><td><code>{html.escape(target or "—")}</code></td>'
+            f'<td><strong>{status}</strong>{detail}</td></tr>'
+        )
+    content = (
+        f'{controls}<p>Proposed files for {_record_link("hosts", selected)}. DHCP and inventory include all eligible hosts.</p>'
+        '<table><thead><tr><th scope="col">File</th><th scope="col">Scope</th>'
+        '<th scope="col">Destination</th><th scope="col">Status</th></tr></thead>'
+        f'<tbody>{"".join(items)}</tbody></table>'
+    )
+    return content, "200 OK"
 
 
 def _publish_inventory(action, environ, body, config, identity):
@@ -4192,6 +4279,15 @@ def dispatch(
             response = _html_response("Operations", "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
             return replace(response, headers=response.headers + (("Allow", "GET"),))
         return _html_response("Operations", _operations_dashboard(active, identity), public=False, identity=identity, config=active)
+    if action == "deployment_review":
+        title = "Coordinated deployment review"
+        if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
+            return _html_response(title, "<p>Host and catalog read access are required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
+        if environ.get("REQUEST_METHOD", "GET") != "GET":
+            response = _html_response(title, "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
+            return replace(response, headers=response.headers + (("Allow", "GET"),))
+        content, status = _deployment_review(active, _query_value(params, "host_id"))
+        return _html_response(title, content, status, public=False, identity=identity, config=active)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
         can_validate = "preview" in identity.capabilities

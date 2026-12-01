@@ -577,6 +577,7 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     audit = tmp_path / "audit.log"
     audit.touch()
     config = replace(_config(tmp_path), tftp_root=str(root), lock_dir=str(tmp_path), backup_dir=str(backups),
+                     dhcp_hosts_file=str(tmp_path / "dhcp-hosts.conf"), inventory_output_file=str(tmp_path / "inventory.yml"),
                      audit_log_file=str(audit), enable_boot_publish=True)
     host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready", "installer_id": "i",
             "boot_template_id": "boot", "provisioning_interface": "eno2", "interfaces": {
@@ -600,6 +601,15 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
 
     combined = request("boot_kickstart_preview")
     assert str(target).encode() in combined.body and b"action=boot_publish&amp;host_id=h" in combined.body
+    deployment = request("deployment_review")
+    assert deployment.status == "200 OK"
+    assert b"<th scope=\"row\">UEFI boot configuration</th><td>Selected host</td>" in deployment.body
+    assert b"<th scope=\"row\">DHCP reservations</th><td>All eligible hosts</td>" in deployment.body
+    assert b"<th scope=\"row\">Ansible inventory</th><td>All eligible hosts</td>" in deployment.body
+    assert str(target).encode() in deployment.body and b"<strong>New file</strong>" in deployment.body
+    assert b"<strong>Blocked</strong>" in deployment.body
+    assert request("deployment_review", "POST").status == "405 Method Not Allowed"
+    assert not target.exists() and not audit.read_bytes()
     installer["efi_path"] = target.name
     assert b"overlaps a configured input" in request("boot_publish").body
     del installer["efi_path"]
@@ -620,6 +630,7 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     assert ("Location", "?action=host_view&id=h&result=boot_published") in result.headers
     assert target.read_bytes() == b"# boot build.example\n"
     assert target.stat().st_mode & 0o777 == 0o644
+    assert b"<strong>Current</strong>" in request("deployment_review").body
     assert audit.read_bytes().count(b'"action": "boot_publish_submit"') == 2
     target.chmod(0o640)
     result = confirm(request("boot_publish"))
