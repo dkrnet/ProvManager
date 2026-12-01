@@ -2327,6 +2327,7 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
         raise CatalogError("Configure DHCP_VALIDATOR_FILE with the absolute path to the ISC dhcpd executable.")
     if not os.path.isabs(config.dhcp_config_file):
         raise CatalogError("DHCP_CONFIG_FILE must be an absolute path.")
+    step = f"read the main configuration at {config.dhcp_config_file}"
     try:
         with open(config.dhcp_config_file, "rb") as main:
             configuration = main.read(4 * 1024 * 1024 + 1)
@@ -2334,6 +2335,7 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
             raise CatalogError("The main DHCP configuration exceeds the 4 MiB validation limit.")
         include_path = config.dhcp_hosts_file.replace("\\", "\\\\").replace('"', '\\"').encode("utf-8")
         include = rb'(?im)^([ \t]*include[ \t]+")' + re.escape(include_path) + rb'("[ \t]*;[ \t]*(?:#[^\r\n]*)?\r?$)'
+        step = f"prepare temporary validation files under {config.lock_dir}"
         with tempfile.TemporaryDirectory(prefix="dhcp-validation-", dir=config.lock_dir) as directory:
             alternate_include = os.path.join(directory, "reservations.conf")
             alternate_main = os.path.join(directory, "dhcpd.conf")
@@ -2346,11 +2348,14 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
             with open(alternate_main, "wb") as stream:
                 stream.write(shadow)
             with tempfile.TemporaryFile(dir=directory) as diagnostics:
+                working_directory = os.path.dirname(config.dhcp_config_file)
+                step = f"start {config.dhcp_validator_file} from {working_directory}"
                 result = subprocess.run(
                     [config.dhcp_validator_file, "-t", "-cf", alternate_main],
-                    cwd=os.path.dirname(config.dhcp_config_file), env={"LC_ALL": "C"},
+                    cwd=working_directory, env={"LC_ALL": "C"},
                     stdin=subprocess.DEVNULL, stdout=diagnostics, stderr=subprocess.STDOUT, timeout=10,
                 )
+                step = "read the validator result and clean up temporary files"
                 if result.returncode:
                     diagnostics.seek(0)
                     output = diagnostics.read(8192)
@@ -2363,7 +2368,8 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
     except subprocess.TimeoutExpired as error:
         raise CatalogError("ISC DHCP validation timed out. The managed include was not changed.") from error
     except OSError as error:
-        raise CatalogError("ISC DHCP validation could not run. Check the configured paths and CGI permissions.") from error
+        reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
+        raise CatalogError(f"ISC DHCP validation could not {step} ({reason}). The managed include was not changed.") from error
 
 
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:

@@ -2,6 +2,7 @@
 """Role-aware navigation and read-only record detail tests."""
 
 import re
+from errno import EACCES
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -186,6 +187,17 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     assert main.read_bytes() == original_main
     assert not list(tmp_path.glob("dhcp-reservations-*.bak")) and not audit.read_bytes()
     assert not list(tmp_path.glob("dhcp-validation-*"))
+
+    def deny_execution(*args, **kwargs):
+        raise PermissionError(EACCES, "Permission denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("provmanager.subprocess.run", deny_execution)
+        denied = request("apply_submit", "POST", confirmation())
+    assert denied.status == "400 Bad Request"
+    assert b"could not start" in denied.body and b"Permission denied" in denied.body
+    assert include.read_bytes() == b"# changed externally\n"
+    assert not list(tmp_path.glob("dhcp-reservations-*.bak")) and not audit.read_bytes()
     reject_candidate = False
     result = request("apply_submit", "POST", confirmation())
     assert ("Location", "?action=apply&result=applied") in result.headers
