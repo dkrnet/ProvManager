@@ -57,6 +57,9 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     original = ("\n".join(json.dumps(event) for event in events) + "\ninvalid log data\n").encode()
     log.write_bytes(original)
     config = replace(_config(tmp_path), audit_log_file=str(log), list_page_size=1)
+    Path(config.roles_file).write_text(
+        'schema_version: 1\nrecords: [{id: role-a, name: "Base <Team>"}]\n', encoding="utf-8"
+    )
     auditor = Identity("auditor", "Auditor", frozenset(), ROLE_CAPABILITIES["application_auditor"])
     denied = replace(auditor, capabilities=ROLE_CAPABILITIES["provisioning_admin"])
     assert _dispatch("action=audit", denied, config).status == "403 Forbidden"
@@ -66,6 +69,8 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert result.body.count(b'<option value="1" selected>1</option>') == 2
     assert result.body.count(b'<option value="3">3</option></select> of 3') == 2
     assert b"&lt;editor&gt;" in result.body
+    assert b"Ansible role role-a (Base &lt;Team&gt;)" in result.body
+    assert b"1 matching audit event" in _dispatch("action=audit&resource=base", auditor, config).body
     assert b"<td><editor></td>" not in result.body and b"invalid log data" not in result.body
     assert b"1 unreadable or unsupported log entries" in result.body
     assert b'<div class="list-summary"><span>3 matching audit event(s)</span><form class="pagination"' in result.body
@@ -73,6 +78,7 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     page_two = _dispatch("action=audit&page=2", auditor, config)
     assert b"revision-a" in page_two.body and b"secret details" not in page_two.body
     assert page_two.body.count(b'<option value="2" selected>2</option>') == 2
+    assert b"Host host-a" in _dispatch("action=audit&page=3", auditor, config).body
     filtered = _dispatch(
         "action=audit&from=2026-11-30&actor=admin&resource=revision-a&event=deployment_apply_submit&outcome=any_failure",
         auditor, config,

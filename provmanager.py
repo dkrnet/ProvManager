@@ -2061,6 +2061,8 @@ def _audit_page(config, params):
 
     matches = []
     skipped = 0
+    name_indexes = {}
+    resource_catalogs = {"Host": "hosts", "Installer": "installers", "Ansible role": "roles", "Template": "templates"}
     try:
         if not os.path.isabs(config.audit_log_file):
             raise OSError
@@ -2089,18 +2091,35 @@ def _audit_page(config, params):
                     (since and timestamp.date() < since) or (until and timestamp.date() > until)
                     or filters["actor"].casefold() not in actor.casefold()
                     or (filters["event"] and action != filters["event"])
-                    or filters["resource"].casefold() not in " ".join((resource, *targets)).casefold()
                     or not outcome_matches
                 ):
                     continue
-                matches.append(record)
+                catalog = resource_catalogs.get(resource)
+                if catalog and catalog not in name_indexes:
+                    path_field = CATALOG_ACTIONS[catalog][1]
+                    name_field = "hostname" if catalog == "hosts" else "name"
+                    try:
+                        name_indexes[catalog] = {
+                            item["id"]: item[name_field] for item in load_catalog(getattr(config, path_field))
+                            if isinstance(item.get(name_field), str) and item[name_field].isprintable()
+                        }
+                    except CatalogError:
+                        name_indexes[catalog] = {}
+                names = name_indexes.get(catalog, {})
+                display_targets = [
+                    f"{target} ({names[target]})" if target in names and names[target] != target else target
+                    for target in targets
+                ]
+                resource_text = f"{resource} {', '.join(display_targets)}"
+                if filters["resource"].casefold() in resource_text.casefold():
+                    matches.append((timestamp, actor, action, outcome, resource_text))
     except OSError:
         return "<p>The audit log could not be read. Check the configured path and CGI read permissions.</p>", "503 Service Unavailable"
 
     controls = ['<form method="get"><input type="hidden" name="action" value="audit">']
     for key, label, kind in (
         ("from", "From date (UTC)", "date"), ("to", "Through date (UTC)", "date"),
-        ("actor", "Actor", "search"), ("resource", "Resource type or ID", "search"),
+        ("actor", "Actor", "search"), ("resource", "Resource type, ID, or name", "search"),
     ):
         value = html.escape(filters[key], quote=True)
         controls.append(f'<label for="audit-{key}">{label}</label><input type="{kind}" id="audit-{key}" name="{key}" value="{value}">')
@@ -2121,9 +2140,9 @@ def _audit_page(config, params):
     page = _page_number(_query_value(params, "page"), pages)
     pagination = _pagination_controls("audit", page, pages, filters)
     rows = []
-    for timestamp, actor, action, outcome, targets in matches[(page - 1) * size:page * size]:
-        resource, summary = AUDIT_ACTIONS[action]
-        columns = (timestamp.isoformat(), actor, action, f"{resource} {', '.join(targets)}", AUDIT_OUTCOMES[outcome], summary)
+    for timestamp, actor, action, outcome, resource in matches[(page - 1) * size:page * size]:
+        summary = AUDIT_ACTIONS[action][1]
+        columns = (timestamp.isoformat(), actor, action, resource, AUDIT_OUTCOMES[outcome], summary)
         rows.append("<tr>" + "".join(f"<td>{html.escape(value)}</td>" for value in columns) + "</tr>")
     headings = "".join(f'<th scope="col">{label}</th>' for label in ("Timestamp (UTC)", "Actor", "Action", "Resource", "Outcome", "Description"))
     notice = f'<p>{skipped} unreadable or unsupported log entries were skipped.</p>' if skipped else ""
