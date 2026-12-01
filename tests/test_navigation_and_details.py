@@ -172,6 +172,7 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
 
     assert request("apply_submit", identity=viewer).status.startswith("403")
     assert request("apply_submit").status.startswith("405")
+    assert b"<strong>Needs apply</strong>" in request("operations").body
     stale = confirmation()
     assert include.read_bytes() == b"# original\n"
     interface["ipv4_address"] = "192.0.2.11"
@@ -218,6 +219,7 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     confirmation_content = saved_page.body.split(b"</h1>", 1)[1].split(b"</main>", 1)[0]
     assert b"<a " not in confirmation_content
     assert include.read_bytes() == b"host example.test {\n    hardware ethernet 02:00:00:00:00:01;\n    fixed-address 192.0.2.11;\n}\n"
+    assert b"<strong>Current</strong>" in request("operations").body
     assert validations == [include.read_bytes()] * 3
     assert list(tmp_path.glob("dhcp-validation-*")) == [retained]
     assert include.stat().st_mode & 0o777 == 0o640
@@ -230,11 +232,16 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     assert b'action="?action=apply_submit"' not in unchanged.body
     assert list(tmp_path.glob("dhcp-reservations-*.bak")) == [backup]
     interface["ipv4_address"] = "192.0.2.12"
+    assert b"<strong>Needs apply</strong>" in request("operations").body
     changed = request("apply")
     assert b"<li>Added: 0</li><li>Changed: 1 (example.test)</li><li>Removed: 0</li>" in changed.body
     host["hostname"] = "replacement.test"
     renamed = request("apply")
     assert b"<li>Added: 1 (replacement.test)</li><li>Changed: 0</li><li>Removed: 1 (example.test)</li>" in renamed.body
+    include.unlink()
+    dashboard = request("operations").body
+    assert b"<strong>Unable to check</strong>" in dashboard
+    assert b"The managed include is missing." in dashboard
 
 
 def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, monkeypatch) -> None:

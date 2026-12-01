@@ -215,6 +215,11 @@ content, then confirm. Existing files are backed up before replacement.
 
 ### Track published host files
 
+Administrators with Apply permission can also see **DHCP reservations** on
+**Operations**. It compares the managed include on disk with the exact output
+of DHCP Apply and reports **Current**, **Needs apply**, or **Unable to check**.
+The running DHCP service is reloaded manually.
+
 Administrators with Apply permission can view **Published host files** on the
 **Operations** page. The table shows the most recent recorded Kickstart and
 UEFI boot publication per host, including its path, status, and timestamp.

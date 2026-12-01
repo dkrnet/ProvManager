@@ -1746,7 +1746,9 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
                 stages.append('<li><a href="?action=apply">Apply DHCP reservations</a></li>')
             else:
                 stages.append(f"<li><strong>{label}</strong> <small>{status}</small></li>")
-    published = _publication_dashboard(config, catalogs, findings) if "apply" in identity.capabilities else ""
+    published = ""
+    if "apply" in identity.capabilities:
+        published = _dhcp_status(config, catalogs, findings) + _publication_dashboard(config, catalogs, findings)
     return f'<h2>Host readiness</h2>{readiness}{published}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
 
 
@@ -2452,6 +2454,62 @@ def _publish_error_detail(config: Config, step: str, error: OSError) -> str:
     return f'<h2>Publishing diagnostics</h2><pre>{html.escape(f"{step}: {reason}{location}")}</pre>'
 
 
+def _dhcp_include_target(config: Config) -> str:
+    target = config.dhcp_hosts_file
+    protected = (
+        config.dhcp_config_file, config.hosts_file, config.installers_file, config.roles_file,
+        config.templates_file, config.audit_log_file, config.site_config_file,
+    )
+    if (
+        not os.path.isabs(target) or not target.isprintable()
+        or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if path)
+    ):
+        raise CatalogError("DHCP_HOSTS_FILE must be a separate, absolute reservations file path.")
+    return target
+
+
+def _read_dhcp_include(target: str, size: int = -1) -> bytes:
+    with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as current:
+        metadata = os.fstat(current.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise CatalogError("The DHCP include must be an existing regular file with one link.")
+        return current.read(size)
+
+
+def _dhcp_candidate(catalogs, findings) -> bytes:
+    if any(not finding.catalog and finding.severity == "error" for finding in findings):
+        raise CatalogError("A catalog could not be loaded. See Validation.")
+    hosts = catalogs["hosts"]
+    reservations, included, _ = _dhcp_reservations(hosts, findings)
+    eligible = sum(
+        host.get("enabled", True) is not False and host.get("provisioning_state") in ("ready", "staged")
+        for host in hosts
+    )
+    if len(included) != eligible:
+        raise CatalogError("An enabled ready or staged host cannot be included. Review Validation and the DHCP preview.")
+    return ("\n\n".join(reservations) + ("\n" if reservations else "")).encode("utf-8")
+
+
+def _dhcp_status(config, catalogs, findings) -> str:
+    explanation = ""
+    try:
+        content = _dhcp_candidate(catalogs, findings)
+        target = _dhcp_include_target(config)
+        published = _read_dhcp_include(target, len(content) + 1)
+        status = "Current" if published == content else "Needs apply"
+    except CatalogError as error:
+        status, explanation = "Unable to check", str(error)
+    except FileNotFoundError:
+        status, explanation = "Unable to check", "The managed include is missing."
+    except OSError:
+        status, explanation = "Unable to check", "The managed include could not be read."
+    detail = f" {html.escape(explanation)}" if explanation else ""
+    return (
+        f"<h2>DHCP reservations</h2><p><strong>{status}</strong>.{detail}</p>"
+        "<p>Status reflects the managed include on disk. Service reload is manual.</p>"
+    )
+
+
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:
     title = "Apply DHCP reservations"
     no_changes = ('<p>The managed DHCP include already matches the proposed reservations.</p>'
@@ -2473,30 +2531,12 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
     if len(secret) < 32:
         return page("<p>Applying DHCP reservations requires a configured CSRF secret.</p>", "503 Service Unavailable")
-    target = config.dhcp_hosts_file
-    protected = (
-        config.dhcp_config_file, config.hosts_file, config.installers_file, config.roles_file,
-        config.templates_file, config.audit_log_file, config.site_config_file,
-    )
-    if (
-        not os.path.isabs(target) or not target.isprintable() or not os.path.isabs(config.lock_dir)
-        or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if path)
-    ):
-        return page("<p>DHCP_HOSTS_FILE must be a separate, absolute reservations file path.</p>", "400 Bad Request")
-
-    def candidate():
-        catalogs, findings = _validated_catalog_snapshot(config)
-        if any(not finding.catalog and finding.severity == "error" for finding in findings):
-            raise CatalogError("A catalog could not be loaded. See Validation.")
-        hosts = catalogs["hosts"]
-        reservations, included, _ = _dhcp_reservations(hosts, findings)
-        eligible = sum(
-            host.get("enabled", True) is not False and host.get("provisioning_state") in ("ready", "staged")
-            for host in hosts
-        )
-        if len(included) != eligible:
-            raise CatalogError("An enabled ready or staged host cannot be included. Review Validation and the DHCP preview.")
-        return ("\n\n".join(reservations) + ("\n" if reservations else "")).encode("utf-8")
+    try:
+        target = _dhcp_include_target(config)
+        if not os.path.isabs(config.lock_dir):
+            raise CatalogError("LOCK_DIR must be an absolute path.")
+    except CatalogError as error:
+        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
 
     def token_for(target_revision, content):
         revision = f"{target_revision}:{_host_catalog_revision(content)}"
@@ -2505,12 +2545,8 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     step = "Read the managed DHCP include"
     try:
         if action == "apply":
-            with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as current:
-                metadata = os.fstat(current.fileno())
-                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-                    raise CatalogError("The DHCP include must be an existing regular file with one link.")
-                previous = current.read()
-            content = candidate()
+            previous = _read_dhcp_include(target)
+            content = _dhcp_candidate(*_validated_catalog_snapshot(config))
             if content == previous:
                 return page(no_changes)
             revision = _host_catalog_revision(previous)
@@ -2544,7 +2580,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
                 nonlocal step
                 if os.stat(target, follow_symlinks=False).st_nlink != 1:
                     raise CatalogError("The DHCP include must have only one link.")
-                content = candidate()
+                content = _dhcp_candidate(*_validated_catalog_snapshot(config))
                 if not hmac.compare_digest(token, token_for(revision, content)):
                     raise HostCatalogConflict("The confirmation is stale or invalid. Review the reservations again.")
                 if content == previous:
