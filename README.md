@@ -213,6 +213,20 @@ whose provisioning interface has MAC address `bc:24:11:60:b4:cc` publishes
 to `TFTP_ROOT/grub.cfg-01-bc-24-11-60-b4-cc`. Review the target and rendered
 content, then confirm. Existing files are backed up before replacement.
 
+### Track published host files
+
+Administrators with Apply permission can view **Published host files** on the
+**Operations** page. The table shows the most recent recorded Kickstart and
+UEFI boot publication per host, including its path, status, and timestamp.
+ProvManager compares the recorded revision with the currently rendered output
+and checks whether the file on disk is present and matches.
+
+Publication records are private JSON files under `LOCK_DIR`. To track a file
+published before this feature, open its publishing review and confirm. When
+the existing file already matches, ProvManager records it without rewriting
+the file. If a hostname or MAC change gives the file a new path, publishing
+to the new path leaves the old file in place for the administrator to review.
+
 ## Safety and reliability
 
 The design requires:

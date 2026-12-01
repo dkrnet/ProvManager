@@ -306,6 +306,27 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     assert (backup / "previous.cfg").read_bytes() == b"# changed build.example\n"
     assert b'"host_id": "h"' in (backup / "manifest.json").read_bytes()
     assert audit.read_bytes().count(b'"action": "kickstart_publish_submit"') == 4
+    saved_record, = tmp_path.glob("published-kickstart-*.json")
+    assert b'"host_id": "h"' in saved_record.read_bytes()
+    assert b"<td>Current</td>" in request("operations").body
+    target.write_bytes(b"# external edit\n")
+    assert b"Published file changed" in request("operations").body
+    target.unlink()
+    assert b"Published file missing" in request("operations").body
+    target.write_bytes(b"# replacement\n")
+    source.write_text("# new candidate\n", encoding="utf-8")
+    assert b"Needs publishing" in request("operations").body
+    source.write_text("# replacement\n", encoding="utf-8")
+    saved_record.unlink()
+    review = request("kickstart_publish")
+    assert b"The existing file matches this output" in review.body
+    inode = target.stat().st_ino
+    assert request("kickstart_publish_submit", "POST", confirmation()).status.startswith("303")
+    assert target.stat().st_ino == inode
+    assert b"<td>Current</td>" in request("operations").body
+    assert b"Published host files" not in request(
+        "operations", identity=replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_user"])
+    ).body
     template["content_path"] = str(target)
     assert b"overlaps a configured input" in request("kickstart_publish").body
 

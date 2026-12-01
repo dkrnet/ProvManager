@@ -408,6 +408,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - A Provisioning User may view non-sensitive previews and readiness information but shall not see privileged execution controls.
 - The initial read-only dashboard shall count total hosts, enabled ready and staged hosts without blocking host findings, and distinct hosts with validation errors. If a catalog could not be loaded, report readiness as unavailable. Until operational records are implemented, show unavailable status for the stages an administrator may access.
 - Display operations as separate `Validate`, `Preview`, `Generate`, `Apply`, and `Execute` stages, never as one ambiguous button.
+- Successful Kickstart and UEFI boot publishes shall record the host, artifact type, target, actor, timestamp, and resolved output revision under `LOCK_DIR`. Update records atomically under the publication lock. Operations shall show whether each recorded file matches current output, differs from disk, is missing, or needs review. A user with Apply permission may confirm recording an existing file that already matches without rewriting it.
 - Each operation shall identify affected hosts, target artifacts, last-change time, requesting user, and result.
 
 ## Validate — `action=validate` / `action=validate_submit`

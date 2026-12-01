@@ -256,7 +256,7 @@ def _save_host_catalog(
 
 
 def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepare, label, lock_timeout=2.0, *,
-                          create=False, required_mode_bits=0):
+                          create=False, required_mode_bits=0, after_save=None):
     directory, filename = os.path.split(target)
     if not os.path.isabs(target) or not filename or not os.path.isabs(lock_dir):
         raise CatalogError(f"The {label} and lock directory must use absolute paths.")
@@ -287,6 +287,8 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
         original_mode = stat.S_IMODE(original.st_mode) if original is not None else 0o640
         mode = original_mode | required_mode_bits
         if updated == payload and mode == original_mode:
+            if after_save is not None:
+                after_save()
             return expected_revision
         descriptor, temporary = tempfile.mkstemp(prefix=".provmanager-", dir=directory)
         try:
@@ -321,16 +323,21 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
         finally:
             if temporary is not None:
                 os.unlink(temporary)
+        if after_save is not None:
+            after_save()
         return _host_catalog_revision(updated)
 
 
-def _managed_file_snapshot(target: str, label: str, *, create: bool = False):
+def _managed_file_snapshot(target: str, label: str, *, create: bool = False, max_bytes: Optional[int] = None):
     try:
         with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as current:
             metadata = os.fstat(current.fileno())
             if not stat.S_ISREG(metadata.st_mode) or (create and metadata.st_nlink != 1):
                 raise CatalogError(f"The {label} must be a regular file with a safe link count.")
-            return metadata, current.read()
+            content = current.read(max_bytes + 1) if max_bytes is not None else current.read()
+            if max_bytes is not None and len(content) > max_bytes:
+                raise CatalogError(f"The {label} exceeds the inspection limit.")
+            return metadata, content
     except FileNotFoundError:
         if not create:
             raise
@@ -1731,7 +1738,7 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
         ))
     for capability, label, status in (
         ("generate", "Generate", "Staged revisions and generation history are unavailable."),
-        ("apply", "Apply", "Deployment history and stale artifact status are unavailable."),
+        ("apply", "Apply", "Direct publishing is available from host previews when enabled."),
         ("execute", "Execute", "Job tracking is unavailable."),
     ):
         if capability in identity.capabilities:
@@ -1739,7 +1746,8 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
                 stages.append('<li><a href="?action=apply">Apply DHCP reservations</a></li>')
             else:
                 stages.append(f"<li><strong>{label}</strong> <small>{status}</small></li>")
-    return f'<h2>Host readiness</h2>{readiness}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
+    published = _publication_dashboard(config, catalogs, findings) if "apply" in identity.capabilities else ""
+    return f'<h2>Host readiness</h2>{readiness}{published}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
 
 
 def _navigation(identity: Identity) -> str:
@@ -2587,11 +2595,170 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
     return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")
 
 
+def _publication_path(config, kind, host_id):
+    identifier = _host_catalog_revision(host_id.encode("utf-8"))
+    return os.path.join(config.lock_dir, f"published-{kind}-{identifier}.json")
+
+
+def _read_publication(config, kind, host_id):
+    _, payload = _managed_file_snapshot(
+        _publication_path(config, kind, host_id), "publication record", create=True, max_bytes=16384
+    )
+    if payload is None:
+        return None
+    try:
+        record = json.loads(payload)
+        if (
+            not isinstance(record, dict) or record.get("host_id") != host_id or record.get("kind") != kind
+            or any(not isinstance(record.get(field), str) for field in ("target", "revision", "published_at"))
+        ):
+            raise ValueError
+        return record
+    except (ValueError, UnicodeError) as error:
+        raise CatalogError("The publication record is invalid.") from error
+
+
+def _publication_revision(target, locator, content):
+    return _host_catalog_revision(
+        json.dumps([target, locator, _host_catalog_revision(content)]).encode("utf-8")
+    )
+
+
+def _record_publication(config, kind, host_id, actor, target, locator, content):
+    record = {
+        "host_id": host_id, "kind": kind, "actor": actor, "target": target,
+        "revision": _publication_revision(target, locator, content),
+        "sha256": _host_catalog_revision(content), "published_at": datetime.now(timezone.utc).isoformat(),
+    }
+    descriptor, temporary = tempfile.mkstemp(prefix=".publication-", dir=config.lock_dir)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, _publication_path(config, kind, host_id))
+        temporary = None
+        directory = os.open(config.lock_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+
+
+def _publication_dashboard(config, catalogs, findings):
+    heading = "<h2>Published host files</h2>"
+    if any(not finding.catalog and finding.severity == "error" for finding in findings):
+        return heading + "<p>Status is unavailable until the catalogs can be loaded.</p>"
+    rows = []
+    for host in catalogs["hosts"]:
+        for kind, label in (("kickstart", "Kickstart"), ("boot", "UEFI boot")):
+            record = None
+            try:
+                record = _read_publication(config, kind, host["id"])
+            except (CatalogError, OSError):
+                status = "Publication record unavailable"
+            else:
+                if record is None:
+                    continue
+                try:
+                    target, locator, content = _host_file_candidate(config, kind, host["id"], catalogs, findings)
+                    if record["revision"] != _publication_revision(target, locator, content):
+                        status = "Needs publishing"
+                    else:
+                        metadata, actual = _managed_file_snapshot(
+                            target, label, create=True, max_bytes=config.max_template_bytes
+                        )
+                        if actual is None:
+                            status = "Published file missing"
+                        elif actual != content or (kind == "boot" and not metadata.st_mode & stat.S_IROTH):
+                            status = "Published file changed"
+                        else:
+                            status = "Current"
+                except CatalogError:
+                    status = "Needs review"
+                except OSError:
+                    status = "Published file unavailable"
+            target_text = html.escape(record["target"]) if record else "—"
+            timestamp = html.escape(record["published_at"]) if record else "—"
+            rows.append(
+                f"<tr><th scope=\"row\">{_record_link('hosts', host)}</th><td>{label}</td>"
+                f"<td><code>{target_text}</code></td><td>{status}</td><td>{timestamp}</td></tr>"
+            )
+    if not rows:
+        return heading + "<p>No host publications have been recorded.</p>"
+    return (
+        heading + '<table aria-label="Published host files"><thead><tr><th scope="col">Host</th>'
+        '<th scope="col">File</th><th scope="col">Published path</th><th scope="col">Status</th>'
+        f'<th scope="col">Last published (UTC)</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
+    )
+
+
+def _host_file_candidate(config, kind, host_id, catalogs, findings):
+    boot = kind == "boot"
+    label = "UEFI boot configuration" if boot else "Kickstart"
+    root = config.tftp_root if boot else config.kickstart_root
+    if any(not finding.catalog and finding.severity == "error" for finding in findings):
+        raise CatalogError("A catalog could not be loaded. See Validation.")
+    host = next((item for item in catalogs["hosts"] if item["id"] == host_id), None)
+    if host is None:
+        raise CatalogError("The host was not found.")
+    if host.get("enabled", True) is False or host.get("provisioning_state") not in ("ready", "staged"):
+        raise CatalogError("Publishing requires an enabled Ready or Staged host.")
+    template = next((item for item in catalogs["templates"] if item["id"] == host.get(f"{kind}_template_id")), None)
+    installer = next((item for item in catalogs["installers"] if item["id"] == host.get("installer_id")), None)
+    if not template or template.get("template_type") != kind or not template.get("enabled", True):
+        raise CatalogError(f"Select an enabled {label} template.")
+    if not installer or not installer.get("enabled", True):
+        raise CatalogError("Select an enabled installer.")
+    locator = None if boot else _resolve_kickstart_locator(installer.get("kickstart_path"), host)
+    if not boot and not locator:
+        raise CatalogError("The installer must supply a usable Kickstart retrieval location.")
+    blocked = {("hosts", host_id), ("templates", template["id"]), ("installers", installer["id"])}
+    if any(finding.severity == "error" and (finding.catalog, finding.record_id) in blocked for finding in findings):
+        raise CatalogError("The host, installer, or template has blocking findings. See Validation.")
+    target = _boot_publish_target(host, config) if boot else _kickstart_publish_target(host, config)
+    if boot and not target:
+        raise CatalogError("The provisioning interface must have a valid MAC address.")
+    protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
+                 config.audit_log_file, config.site_config_file, config.dhcp_hosts_file,
+                 config.dhcp_config_file, config.inventory_output_file]
+    protected.extend(item.get("content_path") for item in catalogs["templates"])
+    if boot:
+        protected.extend(
+            os.path.join(config.tftp_root, item[field])
+            for item in catalogs["installers"] for field in ("kernel_path", "initrd_path", "efi_path")
+            if isinstance(item.get(field), str) and item[field]
+        )
+        if any(
+            item["id"] != host_id and item.get("enabled", True) is not False
+            and _boot_publish_target(item, config) == target for item in catalogs["hosts"]
+        ):
+            raise CatalogError("Another enabled host uses this provisioning MAC address.")
+    if (
+        not target or not os.path.isabs(target)
+        or os.path.realpath(target) != os.path.join(os.path.realpath(root), os.path.basename(target))
+        or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
+    ):
+        raise CatalogError(f"The {label} publish target is unsafe or overlaps a configured input or output.")
+    source = _read_template_source(template, config)
+    if source is None:
+        raise CatalogError(f"The {label} template source is unavailable.")
+    try:
+        rendered = _render_template_preview(source, host, template, config.max_template_bytes, installer, for_publish=True)
+    except ValueError as error:
+        raise CatalogError(str(error)) from error
+    if not rendered.strip() or "\x00" in rendered:
+        raise CatalogError(f"The rendered {label} file is empty or contains a NUL character.")
+    return target, locator, rendered.encode("utf-8")
+
+
+
 def _publish_host_file(action, host_id, environ, body, config, identity):
     boot = action.startswith("boot_")
-    kind, label, root = ("boot", "UEFI boot configuration", config.tftp_root) if boot else (
-        "kickstart", "Kickstart", config.kickstart_root
-    )
+    kind, label = ("boot", "UEFI boot configuration") if boot else ("kickstart", "Kickstart")
     required_mode_bits = stat.S_IROTH if boot else 0
     review_action = f"{kind}_publish"
     submit_action = f"{kind}_publish_submit"
@@ -2617,63 +2784,15 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
 
     def candidate():
         catalogs, findings = _validated_catalog_snapshot(config)
-        if any(not finding.catalog and finding.severity == "error" for finding in findings):
-            raise CatalogError("A catalog could not be loaded. See Validation.")
-        host = next((item for item in catalogs["hosts"] if item["id"] == host_id), None)
-        if host is None:
-            raise CatalogError("The host was not found.")
-        if host.get("enabled", True) is False or host.get("provisioning_state") not in ("ready", "staged"):
-            raise CatalogError("Publishing requires an enabled Ready or Staged host.")
-        template = next((item for item in catalogs["templates"] if item["id"] == host.get(f"{kind}_template_id")), None)
-        installer = next((item for item in catalogs["installers"] if item["id"] == host.get("installer_id")), None)
-        if not template or template.get("template_type") != kind or not template.get("enabled", True):
-            raise CatalogError(f"Select an enabled {label} template.")
-        if not installer or not installer.get("enabled", True):
-            raise CatalogError("Select an enabled installer.")
-        locator = None if boot else _resolve_kickstart_locator(installer.get("kickstart_path"), host)
-        if not boot and not locator:
-            raise CatalogError("The installer must supply a usable Kickstart retrieval location.")
-        blocked = {("hosts", host_id), ("templates", template["id"]), ("installers", installer["id"])}
-        if any(finding.severity == "error" and (finding.catalog, finding.record_id) in blocked for finding in findings):
-            raise CatalogError("The host, installer, or template has blocking findings. See Validation.")
-        target = _boot_publish_target(host, config) if boot else _kickstart_publish_target(host, config)
-        if boot and not target:
-            raise CatalogError("The provisioning interface must have a valid MAC address.")
-        protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
-                     config.audit_log_file, config.site_config_file, config.dhcp_hosts_file,
-                     config.dhcp_config_file, config.inventory_output_file]
-        protected.extend(item.get("content_path") for item in catalogs["templates"])
-        if boot:
-            protected.extend(
-                os.path.join(config.tftp_root, item[field])
-                for item in catalogs["installers"] for field in ("kernel_path", "initrd_path", "efi_path")
-                if isinstance(item.get(field), str) and item[field]
-            )
-            if any(
-                item["id"] != host_id and item.get("enabled", True) is not False
-                and _boot_publish_target(item, config) == target for item in catalogs["hosts"]
-            ):
-                raise CatalogError("Another enabled host uses this provisioning MAC address.")
-        if (
-            not target or not os.path.isabs(target)
-            or os.path.realpath(target) != os.path.join(os.path.realpath(root), os.path.basename(target))
-            or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
-        ):
-            raise CatalogError(f"The {label} publish target is unsafe or overlaps a configured input or output.")
-        source = _read_template_source(template, config)
-        if source is None:
-            raise CatalogError(f"The {label} template source is unavailable.")
-        try:
-            rendered = _render_template_preview(source, host, template, config.max_template_bytes, installer, for_publish=True)
-        except ValueError as error:
-            raise CatalogError(str(error)) from error
-        if not rendered.strip() or "\x00" in rendered:
-            raise CatalogError(f"The rendered {label} file is empty or contains a NUL character.")
-        return target, locator, rendered.encode("utf-8")
+        return _host_file_candidate(config, kind, host_id, catalogs, findings)
 
     def token_for(target, locator, content, revision):
-        reviewed = json.dumps([target, locator, _host_catalog_revision(content), revision])
+        reviewed = json.dumps([_publication_revision(target, locator, content), revision])
         return _host_edit_token(secret, identity.username, host_id, reviewed, submit_action)
+
+    def is_recorded(target, locator, content):
+        record = _read_publication(config, kind, host_id)
+        return record is not None and record["revision"] == _publication_revision(target, locator, content)
 
     step = f"Prepare the {label} candidate"
     try:
@@ -2697,8 +2816,15 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
             metadata, previous = _managed_file_snapshot(target, f"{label} target", create=True)
             revision = _host_catalog_revision(previous) if previous is not None else "missing"
             needs_read_permission = boot and metadata is not None and not metadata.st_mode & stat.S_IROTH
+            current = previous == content and not needs_read_permission
+            recorded = current and is_recorded(target, locator, content)
+            adopt_notice = (
+                '<p>The existing file matches this output. Confirm to record it without rewriting it.</p>'
+                if current and not recorded else ""
+            )
             confirmation = (
-                '<p>The published file already matches this output.</p>' if previous == content and not needs_read_permission else
+                '<p>The published file already matches this output.</p>' if recorded else
+                f'{adopt_notice}'
                 f'<form method="post" action="?{submit_query}">'
                 f'<input type="hidden" name="revision" value="{revision}">'
                 f'<input type="hidden" name="csrf" value="{token_for(target, locator, content, revision)}">'
@@ -2725,9 +2851,10 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                 needs_read_permission = boot and previous is not None and not (
                     os.stat(target, follow_symlinks=False).st_mode & stat.S_IROTH
                 )
-                if previous == latest_content and not needs_read_permission:
+                unchanged = previous == latest_content and not needs_read_permission
+                if unchanged and is_recorded(latest_target, latest_locator, latest_content):
                     return latest_content
-                if previous is not None:
+                if previous is not None and not unchanged:
                     step = f"Back up the {label} target"
                     _backup_host_file(config, kind, target, previous, latest_content, host_id, identity.username)
                 step = "Write the audit record"
@@ -2736,13 +2863,17 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                 publishing = True
                 return latest_content
 
-            lock_name = f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}.lock"
+            def record_success():
+                nonlocal step
+                if publishing:
+                    step = "Record the published file"
+                    _record_publication(config, kind, host_id, identity.username, target, locator, content)
+                    step = "Record the completed publish"
+                    _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
+
             step = f"Lock and read the {label} target"
-            _replace_managed_file(target, config.lock_dir, lock_name, revision, prepare, f"{label} target",
-                                  create=True, required_mode_bits=required_mode_bits)
-            if publishing:
-                step = "Record the completed publish"
-                _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
+            _replace_managed_file(target, config.lock_dir, "host-publications.lock", revision, prepare, f"{label} target",
+                                  create=True, required_mode_bits=required_mode_bits, after_save=record_success)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?{review_query}">Reload review</a>.</p>', "409 Conflict")
     except CatalogError as error:
