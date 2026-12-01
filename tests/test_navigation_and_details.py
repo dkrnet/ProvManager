@@ -44,6 +44,38 @@ def test_viewer_navigation_excludes_privileged_destinations(tmp_path: Path) -> N
     assert b">Audit Log</a>" not in response.body
 
 
+def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
+    log = tmp_path / "audit.log"
+    events = [
+        {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "deployment_apply_submit",
+         "target_ids": ["revision-a"], "outcome": "rolled_back", "summary": "secret details"},
+        {"timestamp": "2026-11-28T12:00:00+00:00", "actor": "old-admin", "action": "host_update",
+         "target_ids": ["host-a"], "outcome": "saved", "summary": "ignored"},
+        {"timestamp": "2026-11-30T15:30:00Z", "actor": "<editor>", "action": "role_update",
+         "target_ids": ["role-a"], "outcome": "saved", "summary": "ignored"},
+    ]
+    original = ("\n".join(json.dumps(event) for event in events) + "\ninvalid log data\n").encode()
+    log.write_bytes(original)
+    config = replace(_config(tmp_path), audit_log_file=str(log), list_page_size=1)
+    auditor = Identity("auditor", "Auditor", frozenset(), ROLE_CAPABILITIES["application_auditor"])
+    denied = replace(auditor, capabilities=ROLE_CAPABILITIES["provisioning_admin"])
+    assert _dispatch("action=audit", denied, config).status == "403 Forbidden"
+    result = _dispatch("action=audit", auditor, config)
+    assert result.status == "200 OK"
+    assert b"Page 1 of 3" in result.body and b"&lt;editor&gt;" in result.body
+    assert b"<td><editor></td>" not in result.body and b"invalid log data" not in result.body
+    assert b"1 unreadable or unsupported log entries" in result.body
+    page_two = _dispatch("action=audit&page=2", auditor, config)
+    assert b"revision-a" in page_two.body and b"secret details" not in page_two.body
+    filtered = _dispatch(
+        "action=audit&from=2026-11-30&actor=admin&resource=revision-a&event=deployment_apply_submit&outcome=any_failure",
+        auditor, config,
+    )
+    assert b"1 matching audit event" in filtered.body and b"Rolled back" in filtered.body
+    assert _dispatch("action=audit&from=2026-12-01&to=2026-11-30", auditor, config).status.startswith("400")
+    assert log.read_bytes() == original
+
+
 def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path) -> None:
     tftp = tmp_path / "tftp"
     tftp.mkdir()

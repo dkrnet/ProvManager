@@ -273,6 +273,13 @@ during Apply, it attempts to restore the previous files and reports any
 destinations that could not be restored. Reload DHCP manually after a
 successful reservation change.
 
+### Browse the audit log
+
+Application Admins and Application Auditors can open **Audit Log** to see
+events newest first. Filter by UTC dates, actor, action, resource, or
+outcome. The CGI account needs read permission on `AUDIT_LOG_FILE` for this
+page. Rotate the log as part of regular administration.
+
 ## Safety and reliability
 
 The design requires:

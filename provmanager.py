@@ -24,7 +24,7 @@ import uuid
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -251,30 +251,39 @@ def _host_edit_token(secret: str, actor: str, record_id: str, revision: str, act
     return hmac.new(secret.encode("utf-8"), data, hashlib.sha256).hexdigest()
 
 
+AUDIT_ACTIONS = {
+    "host_create_submit": ("Host", "Host creation"),
+    "host_clone_submit": ("Host", "Host cloning"),
+    "host_update": ("Host", "Host details and provisioning selections edit"),
+    "host_retire": ("Host", "Host retirement"),
+    "host_restore": ("Host", "Host restoration"),
+    "apply_submit": ("DHCP include", "DHCP reservations apply"),
+    "kickstart_publish_submit": ("Host", "Kickstart publish"),
+    "boot_publish_submit": ("Host", "UEFI boot configuration publish"),
+    "inventory_publish_submit": ("Ansible inventory", "Ansible inventory publish"),
+    "installer_create_submit": ("Installer", "Installer creation"),
+    "installer_update": ("Installer", "Installer edit"),
+    "role_create_submit": ("Ansible role", "Ansible role creation"),
+    "role_update": ("Ansible role", "Ansible role edit"),
+    "template_create_submit": ("Template", "Template creation"),
+    "template_update": ("Template", "Template edit"),
+    "template_source_update": ("Template", "Template source edit"),
+    "deployment_stage": ("Host", "Coordinated deployment staging"),
+    "deployment_apply_submit": ("Deployment revision", "Coordinated deployment apply"),
+}
+
+AUDIT_OUTCOMES = {
+    "prepared": "Prepared", "saved": "Saved", "failed": "Failed", "denied": "Denied",
+    "rolled_back": "Rolled back", "rollback_incomplete": "Rollback incomplete",
+}
+
+
 def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update") -> None:
     event = {
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
         "actor": identity.username, "roles": sorted(identity.roles), "capability": ACTION_CAPABILITIES[action],
         "action": action, "target_ids": [record_id], "outcome": outcome,
-        "summary": {
-            "host_create_submit": "Host creation",
-            "host_clone_submit": "Host cloning",
-            "host_retire": "Host retirement",
-            "host_restore": "Host restoration",
-            "apply_submit": "DHCP reservations apply",
-            "kickstart_publish_submit": "Kickstart publish",
-            "boot_publish_submit": "UEFI boot configuration publish",
-            "inventory_publish_submit": "Ansible inventory publish",
-            "installer_create_submit": "Installer creation",
-            "installer_update": "Installer edit",
-            "role_create_submit": "Ansible role creation",
-            "role_update": "Ansible role edit",
-            "template_create_submit": "Template creation",
-            "template_update": "Template edit",
-            "template_source_update": "Template source edit",
-            "deployment_stage": "Coordinated deployment staging",
-            "deployment_apply_submit": "Coordinated deployment apply",
-        }.get(action, "Host details and provisioning selections edit"),
+        "summary": AUDIT_ACTIONS[action][1],
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -1982,6 +1991,127 @@ def _page_number(raw_value: str, page_count: int) -> int:
     except (TypeError, ValueError):
         requested = 1
     return min(max(requested, 1), max(page_count, 1))
+
+
+def _audit_record(line):
+    try:
+        event = json.loads(line)
+        if not isinstance(event, dict):
+            return None
+        actor, action, outcome, timestamp, targets = (
+            event.get(key) for key in ("actor", "action", "outcome", "timestamp", "target_ids")
+        )
+        if (
+            not isinstance(actor, str) or not actor or len(actor) > 256 or not actor.isprintable()
+            or not isinstance(action, str) or action not in AUDIT_ACTIONS
+            or not isinstance(outcome, str) or outcome not in AUDIT_OUTCOMES
+            or not isinstance(timestamp, str) or not _is_utc_timestamp(timestamp)
+            or not isinstance(targets, list) or not 1 <= len(targets) <= 32
+            or any(not isinstance(item, str) or not item or len(item) > 4096 or not item.isprintable() for item in targets)
+        ):
+            return None
+        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        return parsed, actor, action, outcome, targets
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+
+
+def _audit_page(config, params):
+    filters = {name: _query_value(params, name) for name in ("from", "to", "actor", "event", "resource", "outcome")}
+    outcome_choices = {**AUDIT_OUTCOMES, "any_failure": "Any failure"}
+    failures = {"failed", "denied", "rolled_back", "rollback_incomplete"}
+    try:
+        since = date.fromisoformat(filters["from"]) if filters["from"] else None
+        until = date.fromisoformat(filters["to"]) if filters["to"] else None
+        if since and until and since > until:
+            raise ValueError
+        if filters["event"] and filters["event"] not in AUDIT_ACTIONS:
+            raise ValueError
+        if filters["outcome"] and filters["outcome"] not in outcome_choices:
+            raise ValueError
+    except ValueError:
+        return '<p>Choose valid audit filters and an ordered date range. <a href="?action=audit">Reset filters</a>.</p>', "400 Bad Request"
+
+    matches = []
+    skipped = 0
+    try:
+        if not os.path.isabs(config.audit_log_file):
+            raise OSError
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(config.audit_log_file, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError
+            while line := stream.readline(65537):
+                if len(line) > 65536:
+                    while line and not line.endswith(b"\n"):
+                        line = stream.readline(65537)
+                    skipped += 1
+                    continue
+                record = _audit_record(line) if line.endswith(b"\n") else None
+                if record is None:
+                    skipped += 1
+                    continue
+                timestamp, actor, action, outcome, targets = record
+                resource = AUDIT_ACTIONS[action][0]
+                selected_outcome = filters["outcome"]
+                outcome_matches = (
+                    outcome in failures if selected_outcome == "any_failure"
+                    else not selected_outcome or outcome == selected_outcome
+                )
+                if (
+                    (since and timestamp.date() < since) or (until and timestamp.date() > until)
+                    or filters["actor"].casefold() not in actor.casefold()
+                    or (filters["event"] and action != filters["event"])
+                    or filters["resource"].casefold() not in " ".join((resource, *targets)).casefold()
+                    or not outcome_matches
+                ):
+                    continue
+                matches.append(record)
+    except OSError:
+        return "<p>The audit log could not be read. Check the configured path and CGI read permissions.</p>", "503 Service Unavailable"
+
+    controls = ['<form method="get"><input type="hidden" name="action" value="audit">']
+    for key, label, kind in (
+        ("from", "From date (UTC)", "date"), ("to", "Through date (UTC)", "date"),
+        ("actor", "Actor", "search"), ("resource", "Resource type or ID", "search"),
+    ):
+        value = html.escape(filters[key], quote=True)
+        controls.append(f'<label for="audit-{key}">{label}</label><input type="{kind}" id="audit-{key}" name="{key}" value="{value}">')
+    for key, label, values in (
+        ("event", "Action", {action: details[1] for action, details in AUDIT_ACTIONS.items()}),
+        ("outcome", "Outcome", outcome_choices),
+    ):
+        options = '<option value="">All</option>' + "".join(
+            f'<option value="{value}"{" selected" if filters[key] == value else ""}>{html.escape(text)}</option>'
+            for value, text in values.items()
+        )
+        controls.append(f'<label for="audit-{key}">{label}</label><select id="audit-{key}" name="{key}">{options}</select>')
+    controls.append('<p><button type="submit">Filter</button> <a href="?action=audit">Clear filters</a></p></form>')
+    matches.reverse()
+    matches.sort(key=lambda item: item[0], reverse=True)
+    size = config.list_page_size
+    pages = max(1, (len(matches) + size - 1) // size)
+    page = _page_number(_query_value(params, "page"), pages)
+    page_links = [f"Page {page} of {pages}"]
+    for label, number in (("Previous", page - 1), ("Next", page + 1)):
+        if 1 <= number <= pages:
+            query = urlencode({"action": "audit", "page": number, **{key: value for key, value in filters.items() if value}})
+            page_links.append(f'<a href="?{html.escape(query, quote=True)}">{label}</a>')
+    pagination = '<div class="pagination">' + " · ".join(page_links) + "</div>"
+    rows = []
+    for timestamp, actor, action, outcome, targets in matches[(page - 1) * size:page * size]:
+        resource, summary = AUDIT_ACTIONS[action]
+        columns = (timestamp.isoformat(), actor, action, f"{resource} {', '.join(targets)}", AUDIT_OUTCOMES[outcome], summary)
+        rows.append("<tr>" + "".join(f"<td>{html.escape(value)}</td>" for value in columns) + "</tr>")
+    headings = "".join(f'<th scope="col">{label}</th>' for label in ("Timestamp (UTC)", "Actor", "Action", "Resource", "Outcome", "Description"))
+    result = f'<p>{len(matches)} matching audit event(s).</p>'
+    if skipped:
+        result += f'<p>{skipped} unreadable or unsupported log entries were skipped.</p>'
+    return (
+        "".join(controls) + result + pagination
+        + f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>' + pagination,
+        "200 OK",
+    )
 
 
 def _catalog_search_controls(action: str, params: Mapping[str, List[str]]) -> str:
@@ -4673,6 +4803,13 @@ def dispatch(
             response = _html_response("Operations", "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
             return replace(response, headers=response.headers + (("Allow", "GET"),))
         return _html_response("Operations", _operations_dashboard(active, identity), public=False, identity=identity, config=active)
+    if action == "audit":
+        if environ.get("REQUEST_METHOD", "GET") != "GET":
+            response = _html_response("Audit Log", "<p>This action requires GET.</p>", "405 Method Not Allowed",
+                                      public=False, identity=identity, config=active)
+            return replace(response, headers=response.headers + (("Allow", "GET"),))
+        content, status = _audit_page(active, params)
+        return _html_response("Audit Log", content, status, public=False, identity=identity, config=active)
     if action == "deployment_review":
         title = "Coordinated deployment review"
         if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
