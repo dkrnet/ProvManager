@@ -13,6 +13,8 @@ import math
 import os
 import pwd
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -193,9 +195,10 @@ class HostCatalogConflict(Exception):
 
 
 class DhcpValidationRejected(CatalogError):
-    def __init__(self, message: str, diagnostics: str):
+    def __init__(self, message: str, diagnostics: str, reproduce_command: str):
         super().__init__(message)
         self.diagnostics = diagnostics
+        self.reproduce_command = reproduce_command
 
 
 class MissingHostTemplateValues(CatalogError):
@@ -2343,7 +2346,9 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
         include_path = config.dhcp_hosts_file.replace("\\", "\\\\").replace('"', '\\"').encode("utf-8")
         include = rb'(?im)^([ \t]*include[ \t]+")' + re.escape(include_path) + rb'("[ \t]*;[ \t]*(?:#[^\r\n]*)?\r?$)'
         step = f"prepare temporary validation files under {config.lock_dir}"
-        with tempfile.TemporaryDirectory(prefix="dhcp-validation-", dir=config.lock_dir) as directory:
+        directory = tempfile.mkdtemp(prefix="dhcp-validation-", dir=config.lock_dir)
+        retain = False
+        try:
             alternate_include = os.path.join(directory, "reservations.conf")
             alternate_main = os.path.join(directory, "dhcpd.conf")
             temporary_path = alternate_include.replace("\\", "\\\\").replace('"', '\\"').encode("utf-8")
@@ -2357,8 +2362,9 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
             with tempfile.TemporaryFile(dir=directory) as diagnostics:
                 working_directory = os.path.dirname(config.dhcp_config_file)
                 step = f"start {config.dhcp_validator_file} from {working_directory}"
+                command = [config.dhcp_validator_file, "-t", "-cf", alternate_main]
                 result = subprocess.run(
-                    [config.dhcp_validator_file, "-t", "-cf", alternate_main],
+                    command,
                     cwd=working_directory, env={"LC_ALL": "C"},
                     stdin=subprocess.DEVNULL, stdout=diagnostics, stderr=subprocess.STDOUT, timeout=10,
                 )
@@ -2376,8 +2382,13 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
                         text = output[:8192].decode("utf-8", errors="replace")
                         if len(output) > 8192:
                             text += "\n[Validator output truncated]"
-                        raise DhcpValidationRejected(message, text or "(No validator output.)")
+                        reproduce = f"cd {shlex.quote(working_directory)} && LC_ALL=C {shlex.join(command)}"
+                        retain = True
+                        raise DhcpValidationRejected(message, text or "(No validator output.)", reproduce)
                     raise CatalogError(message)
+        finally:
+            if not retain:
+                shutil.rmtree(directory)
     except subprocess.TimeoutExpired as error:
         raise CatalogError("ISC DHCP validation timed out. The managed include was not changed.") from error
     except OSError as error:
@@ -2506,6 +2517,9 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
         return page(
             f'<p role="alert">{html.escape(str(error))}</p>'
             f'<h2>ISC DHCP validator output</h2><pre>{html.escape(error.diagnostics)}</pre>'
+            '<h2>Repeat the configuration test</h2>'
+            '<p>The rejected files are in a private directory under LOCK_DIR. Remove that directory after troubleshooting.</p>'
+            f'<pre>{html.escape(error.reproduce_command)}</pre>'
             '<p><a href="?action=apply">Review DHCP reservations</a></p>',
             "400 Bad Request",
         )

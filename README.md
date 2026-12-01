@@ -125,8 +125,11 @@ stays in place. On success the previous include is backed up as
 
 For temporary troubleshooting, set `DHCP_VALIDATOR_VERBOSE=true` in the site
 configuration and retry Apply. The error page shows up to 8 KiB of combined
-validator output to the authorized user. This output can contain configuration
-text. Set the option back to `false` after diagnosing the failure.
+validator output and the command to rerun the test. A rejected configuration
+and its proposed reservations are kept in a private `dhcp-validation-*`
+directory under `LOCK_DIR`. They may contain configuration text. Remove
+the specific diagnostic directory after use and set the option back to
+`false`.
 
 The review page shows the complete proposed include and summarizes additions,
 changes, and removals when the current include uses ProvManager's output format.

@@ -184,15 +184,21 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     blocked = request("apply_submit", "POST", confirmation())
     assert blocked.status == "400 Bad Request"
     assert b"proposed reservations line 2" in blocked.body and b"private configuration excerpt" not in blocked.body
+    assert not list(tmp_path.glob("dhcp-validation-*"))
     verbose = request("apply_submit", "POST", confirmation(), active_config=replace(config, dhcp_validator_verbose=True))
     assert verbose.status == "400 Bad Request"
     assert b"ISC DHCP validator output" in verbose.body
     assert b"private configuration excerpt &lt;example&gt;" in verbose.body
     assert b"[Validator output truncated]" in verbose.body
+    retained, = tmp_path.glob("dhcp-validation-*")
+    assert retained.stat().st_mode & 0o777 == 0o700
+    assert f"-t -cf {retained / 'dhcpd.conf'}".encode() in verbose.body
+    assert (retained / "dhcpd.conf").read_bytes() == f'include "{retained / "reservations.conf"}";\n'.encode()
+    assert (retained / "reservations.conf").read_bytes() == validations[-1]
     assert include.read_bytes() == b"# changed externally\n"
     assert main.read_bytes() == original_main
     assert not list(tmp_path.glob("dhcp-reservations-*.bak")) and not audit.read_bytes()
-    assert not list(tmp_path.glob("dhcp-validation-*"))
+    assert list(tmp_path.glob("dhcp-validation-*")) == [retained]
 
     def deny_execution(*args, **kwargs):
         raise PermissionError(EACCES, "Permission denied")
@@ -213,7 +219,7 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     assert b"<a " not in confirmation_content
     assert include.read_bytes() == b"host example.test {\n    hardware ethernet 02:00:00:00:00:01;\n    fixed-address 192.0.2.11;\n}\n"
     assert validations == [include.read_bytes()] * 3
-    assert not list(tmp_path.glob("dhcp-validation-*"))
+    assert list(tmp_path.glob("dhcp-validation-*")) == [retained]
     assert include.stat().st_mode & 0o777 == 0o640
     backup, = tmp_path.glob("dhcp-reservations-*.bak")
     assert backup.read_bytes() == b"# changed externally\n"
