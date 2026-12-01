@@ -460,6 +460,8 @@ The following requirements govern the complete staged apply workflow, with the s
 
 ## Execute Provisioning / Ansible — `action=execute`, `action=execute_submit`
 
+Controlled Ansible execution, including job review, submission, worker integration, and job tracking, is deferred to a future release. For the initial complete release, administrators run Ansible manually with the published inventory. The execution actions shall remain unavailable regardless of the setting below until the future workflow is implemented.
+
 - Execution shall be unavailable unless `ENABLE_PROVISIONING_EXECUTION=True`, and shall require provisioning-admin/admin permission.
 - The request shall identify an explicit target scope and a configured, allowlisted operation; no arbitrary script, shell fragment, or playbook path shall be accepted from the client.
 - Show a pre-execution summary of hosts, installer/template/roles, environment, expected changes, and confirmations.
@@ -555,6 +557,8 @@ The following requirements govern the complete staged apply workflow, with the s
 # Acceptance Criteria for Initial Complete Release
 
 An initial complete release shall be accepted when an authorized user can log in, navigate uniform list/detail/form pages, create and edit valid hosts, link installer/role/template records, see accurate readiness validation, preview generated boot and inventory artifacts, and have an authorized administrator explicitly stage and apply an audited configuration without unintended writes. Read-only roles must be incapable of mutation even with crafted requests. All file writes must be concurrency-safe, all advertised security boundaries must be regression-tested, and the application must deploy in a disconnected internal environment using Python 3.9–3.12 and the documented dependencies.
+
+The initial complete release includes Ansible inventory publication for manual use. Controlled Ansible execution is outside its acceptance criteria.
 
 # Default Filesystem Paths Summary
 

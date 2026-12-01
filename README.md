@@ -41,9 +41,9 @@ Provisioning is organized into separate stages:
 2. **Preview** the proposed inventory, DHCP, boot, and Kickstart content without applying changes.
 3. **Generate/stage** validated artifacts with a revision manifest.
 4. **Apply** a selected staged revision after confirmation, backups, and revalidation.
-5. **Execute** an explicitly authorized provisioning or Ansible operation, if execution is enabled.
+5. **Run Ansible manually** using the published inventory. In-app job submission, execution, and tracking are planned for a future release.
 
-Apply and execution are separate, permission-controlled operations. Service reloads and provisioning execution are disabled by default. Failures are to be reported accurately, with rollback attempted where practical.
+Apply requires explicit permission and confirmation. DHCP service reload is manual.
 
 ## Access control
 
@@ -283,9 +283,12 @@ The project maintains three complementary documents:
 
 The planned regression suite uses `pytest` and must run without Apache, root privileges, real provisioning operations, or production accounts and services. Test expectations are defined by the requirements rather than inferred solely from current code.
 
-### Initial read-only milestone
+### Current implementation
 
-The current implementation provides the CGI foundation, external-identity role checks, safe catalog browsing, record details, and read-only validation. It reads configured system files and directories but does not modify system-managed paths or run external commands. Apply, execution, service reload, settings mutation, and catalog editing are intentionally unavailable, including when their configuration gates are set to true.
+ProvManager supports host management, catalog browsing and validation, and
+opt-in publishing for DHCP reservations, Kickstart files, UEFI GRUB files, and
+Ansible inventory. Use the published inventory to run Ansible outside
+ProvManager. The execution setting cannot enable job submission in this release.
 
 ### Dependencies and local tests
 
