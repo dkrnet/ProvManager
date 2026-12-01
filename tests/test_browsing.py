@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Read-only filtering, sorting, and pagination tests."""
 
+import json
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -195,7 +196,7 @@ def test_catalog_views_are_saved_explicitly_and_isolated_by_account(tmp_path: Pa
         tmp_path,
         "  - {id: a, hostname: alpha.example, provisioning_state: ready}\n"
         "  - {id: b, hostname: beta.example, provisioning_state: staged}\n",
-    ), per_user_config_dir=str(directory), lock_dir=str(tmp_path))
+    ), per_user_config_dir=str(directory), lock_dir=str(tmp_path), search_history_limit=2)
     other = replace(READER, username="other")
 
     def request(query, identity=READER, method="GET", body=b""):
@@ -233,6 +234,31 @@ def test_catalog_views_are_saved_explicitly_and_isolated_by_account(tmp_path: Pa
     cleared = view_form("action=hosts&reset=1")
     assert request("action=save_catalog_view", method="POST", body=cleared).status == "303 See Other"
     assert b">beta.example</a>" in request("action=hosts").body
+    search_form = request("action=hosts&provisioning_state=ready").body.split(
+        b'action="?action=record_catalog_search">', 1,
+    )[1].split(b"</form>", 1)[0]
+    search_fields = {
+        key.decode(): value.decode()
+        for key, value in re.findall(rb'name="([^"]+)" value="([^"]*)"', search_form)
+    }
+    before = preference.read_bytes()
+    request("action=hosts&q=ordinary-get")
+    assert preference.read_bytes() == before
+    for term in ("first", 'second "<tag>"', "FIRST", ""):
+        response = request(
+            "action=record_catalog_search", method="POST",
+            body=urlencode({**search_fields, "q": term}).encode(),
+        )
+        assert response.status == "303 See Other"
+        assert "provisioning_state=ready" in dict(response.headers)["Location"]
+    assert json.loads(preference.read_bytes())["search_history"] == ["FIRST", 'second "<tag>"']
+    history = request("action=hosts").body
+    assert b'list="catalog-search-history"' in history
+    assert b'<option value="FIRST"></option><option value="second &quot;&lt;tag&gt;&quot;"></option>' in history
+    assert b'<datalist id="catalog-search-history">' not in request("action=hosts", other).body
+    fresh_view = view_form(query)
+    assert request("action=save_catalog_view", method="POST", body=fresh_view).status == "303 See Other"
+    assert json.loads(preference.read_bytes())["search_history"] == ["FIRST", 'second "<tag>"']
 
 
 def test_search_controls_share_utility_row_with_welcome(tmp_path: Path) -> None:

@@ -518,6 +518,10 @@ the saved view with the default, reset and save it. For this feature, give
 the CGI account write access to private `PER_USER_CONFIG_DIR` and to
 `LOCK_DIR`.
 
+With the preferences directory configured, the catalog search box suggests
+your recent searches. Each search you submit moves to the top of the list.
+`SEARCH_HISTORY_LIMIT` controls how many distinct terms are remembered.
+
 Use **Add host** below the Hosts list to create a host. Enter its hostname,
 first interface name, and MAC address. Use **Add another interface** to
 enter more NICs before saving. New hosts start as `unconfigured` and

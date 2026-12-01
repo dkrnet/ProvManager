@@ -82,6 +82,7 @@ ROLE_CAPABILITIES = {
 ACTION_CAPABILITIES = {
     "hosts": "hosts_read",
     "save_catalog_view": "hosts_read",
+    "record_catalog_search": "hosts_read",
     "host_view": "hosts_read",
     "host_edit": "hosts_write",
     "host_update": "hosts_write",
@@ -317,7 +318,7 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
     with _managed_file_lock(lock_dir, lock_name, label, lock_timeout):
         original, payload = _managed_file_snapshot(target, label, create=create)
         revision = _host_catalog_revision(payload) if original is not None else "missing"
-        if revision != expected_revision:
+        if expected_revision is not None and revision != expected_revision:
             raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
 
         updated = prepare(payload)
@@ -326,7 +327,7 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
         if updated == payload and mode == original_mode:
             if after_save is not None:
                 after_save()
-            return expected_revision
+            return revision
         _install_managed_file(target, label, original, updated, mode)
         if after_save is not None:
             after_save()
@@ -2422,7 +2423,7 @@ def _catalog_preferences_path(config, identity):
     return os.path.join(config.per_user_config_dir, f"catalog-views-{identifier}.json"), identifier
 
 
-def _catalog_preferences(payload):
+def _catalog_preferences(payload, history_limit):
     if payload is None:
         return {}
     try:
@@ -2431,39 +2432,56 @@ def _catalog_preferences(payload):
         return {}
     if not isinstance(values, dict):
         return {}
-    return {
+    preferences = {
         action: _clean_catalog_view(action, view) for action, view in values.items()
         if action in CATALOG_ACTIONS and isinstance(view, dict)
     }
+    history = values.get("search_history")
+    if isinstance(history, list):
+        distinct = {}
+        for term in history:
+            if isinstance(term, str) and term.strip() and term.isprintable():
+                distinct.setdefault(term.strip().casefold(), term.strip())
+        if distinct:
+            preferences["search_history"] = list(distinct.values())[:history_limit]
+    return preferences
 
 
 def _catalog_view_controls(config, identity, action, params, secret):
     try:
         target, _ = _catalog_preferences_path(config, identity)
         if not os.path.isdir(config.per_user_config_dir):
-            return params, ""
+            return params, "", _catalog_search_controls(action, params)
         _, payload = _managed_file_snapshot(target, "catalog preferences", create=True, max_bytes=VIEW_PREFERENCES_LIMIT)
     except (CatalogError, OSError):
-        return params, ""
-    view = _catalog_preferences(payload).get(action, {})
+        return params, "", _catalog_search_controls(action, params)
+    preferences = _catalog_preferences(payload, config.search_history_limit)
+    view = preferences.get(action, {})
     if "reset" not in params and not any(key in params for key in _catalog_view_keys(action)):
         params = {**params, **{key: [value] for key, value in view.items()}}
     if len(secret) < 32:
-        return params, ""
+        return params, "", _catalog_search_controls(action, params)
     revision = _host_catalog_revision(payload) if payload is not None else "missing"
     token = _host_edit_token(secret, identity.username, action, revision, "save_catalog_view")
     current = _clean_catalog_view(action, {key: _query_value(params, key) for key in _catalog_view_keys(action)})
     hidden = _hidden_query_inputs({"catalog": action, "revision": revision, "csrf": token, **current})
     notice = '<p role="status">Catalog view saved.</p>' if _query_value(params, "view_saved") == "1" else ""
+    if _query_value(params, "history_failed") == "1":
+        notice += '<p role="status">The search ran, but its history could not be saved.</p>'
+    search_token = _host_edit_token(secret, identity.username, action, "history", "record_catalog_search")
+    search = _catalog_search_controls(action, params, search_token, preferences.get("search_history", []))
     return params, (
         f'{notice}<form method="post" action="?action=save_catalog_view">{hidden}'
         '<p><button type="submit">Save this view</button></p></form>'
-    )
+    ), search
 
 
-def _save_catalog_view(config, identity, environ, body):
+def _save_catalog_view(config, identity, environ, body, operation):
+    recording = operation == "record_catalog_search"
+
     def page(content, status):
-        return _html_response("Save catalog view", content, status, public=False, identity=identity, config=config)
+        title = "Search catalog" if recording else "Save catalog view"
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
 
     if environ.get("REQUEST_METHOD", "GET") != "POST":
         response = page("<p>This action requires POST.</p>", "405 Method Not Allowed")
@@ -2476,22 +2494,28 @@ def _save_catalog_view(config, identity, environ, body):
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded view form.</p>", "415 Unsupported Media Type")
     try:
-        fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=11)
-        if any(len(values) != 1 for values in fields.values()) or not {"catalog", "revision", "csrf"}.issubset(fields):
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=recording, strict_parsing=True, errors="strict", max_num_fields=11)
+        required = {"catalog", "csrf", "q" if recording else "revision"}
+        if any(len(values) != 1 for values in fields.values()) or not required.issubset(fields):
             raise ValueError
         values = {key: items[0] for key, items in fields.items()}
-        action, revision, token = (values.pop(key) for key in ("catalog", "revision", "csrf"))
+        action, token = (values.pop(key) for key in ("catalog", "csrf"))
+        revision = None if recording else values.pop("revision")
         if action not in CATALOG_ACTIONS or set(values) - set(_catalog_view_keys(action)):
             raise ValueError
-        if not re.fullmatch(r"missing|[0-9a-f]{64}", revision) or not re.fullmatch(r"[0-9a-f]{64}", token):
+        if (revision is not None and not re.fullmatch(r"missing|[0-9a-f]{64}", revision)) or not re.fullmatch(r"[0-9a-f]{64}", token):
             raise ValueError
     except (ValueError, UnicodeError):
         return page("<p>The catalog view form is invalid.</p>", "400 Bad Request")
     if ACTION_CAPABILITIES[action] not in identity.capabilities or not hmac.compare_digest(
-        token, _host_edit_token(secret, identity.username, action, revision, "save_catalog_view"),
+        token, _host_edit_token(secret, identity.username, action, "history" if recording else revision, operation),
     ):
         return page("<p>The catalog view could not be verified.</p>", "403 Forbidden")
-    step = "Lock and read saved catalog views"
+    view = _clean_catalog_view(action, {key: value.strip() for key, value in values.items()})
+    search_query = {"action": action, **view, "q": view.get("q", "")}
+    if recording and not view.get("q"):
+        return Response("303 See Other", (("Location", "?" + urlencode(search_query)), ("Cache-Control", "no-store")), b"")
+    step = "Lock and read catalog preferences"
     try:
         target, identifier = _catalog_preferences_path(config, identity)
 
@@ -2499,27 +2523,39 @@ def _save_catalog_view(config, identity, environ, body):
             nonlocal step
             if previous is not None and len(previous) > VIEW_PREFERENCES_LIMIT:
                 raise CatalogError("The saved catalog views are too large.")
-            preferences = _catalog_preferences(previous)
-            view = _clean_catalog_view(action, values)
-            if view:
+            preferences = _catalog_preferences(previous, config.search_history_limit)
+            if recording:
+                term = view["q"]
+                history = [item for item in preferences.get("search_history", []) if item.casefold() != term.casefold()]
+                preferences["search_history"] = [term, *history][:config.search_history_limit]
+            elif view:
                 preferences[action] = view
             else:
                 preferences.pop(action, None)
             updated = json.dumps(preferences, ensure_ascii=True, sort_keys=True).encode("utf-8")
             if len(updated) > VIEW_PREFERENCES_LIMIT:
                 raise CatalogError("The saved catalog views are too large.")
-            step = "Write saved catalog views"
+            step = "Write catalog preferences"
             return updated
 
         _replace_managed_file(target, config.lock_dir, f"catalog-view-{identifier}.lock", revision,
                               prepare, "catalog preferences", create=True, new_mode=0o600)
-    except HostCatalogConflict:
-        return page(f'<p>Saved views changed. <a href="?action={action}">Reload the catalog</a> before saving.</p>', "409 Conflict")
-    except CatalogError as error:
-        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
-    except OSError as error:
+    except (CatalogError, HostCatalogConflict, OSError) as error:
+        if recording:
+            if isinstance(error, OSError) and config.publish_verbose:
+                link = html.escape(urlencode(search_query), quote=True)
+                return page(f'<p>Search history could not be saved. <a href="?{link}">Open results</a>.</p>'
+                            + _file_error_detail(config, step, error), "500 Internal Server Error")
+            search_query["history_failed"] = "1"
+            return Response("303 See Other", (("Location", "?" + urlencode(search_query)), ("Cache-Control", "no-store")), b"")
+        if isinstance(error, HostCatalogConflict):
+            return page(f'<p>Saved views changed. <a href="?action={action}">Reload the catalog</a> before saving.</p>', "409 Conflict")
+        if isinstance(error, CatalogError):
+            return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
         return page("<p>The catalog view could not be saved. Check the preferences and lock directories.</p>"
                     + _file_error_detail(config, step, error), "500 Internal Server Error")
+    if recording:
+        return Response("303 See Other", (("Location", "?" + urlencode(search_query)), ("Cache-Control", "no-store")), b"")
     return Response("303 See Other", (("Location", f"?action={action}&view_saved=1"), ("Cache-Control", "no-store")), b"")
 
 
@@ -2530,14 +2566,21 @@ def _hidden_query_inputs(values):
     )
 
 
-def _catalog_search_controls(action: str, params: Mapping[str, List[str]]) -> str:
+def _catalog_search_controls(action: str, params: Mapping[str, List[str]], token: str = "", history=()) -> str:
     query = _query_value(params, "q")
     filters = _catalog_filters(action, params)
     filters.pop("q", None)
     filters.update({key: _query_value(params, key) for key in ("sort", "direction")})
-    return """<form class="catalog-search" method="get"><input type="hidden" name="action" value="{action}">{hidden}
-<label class="visually-hidden" for="catalog-search">Search</label><input id="catalog-search" name="q" value="{query}" placeholder="Search" type="search"></form>""".format(
-        action=action, hidden=_hidden_query_inputs(filters), query=html.escape(query, quote=True)
+    attributes = 'method="post" action="?action=record_catalog_search"' if token else 'method="get"'
+    target = {"catalog": action, "csrf": token} if token else {"action": action}
+    options = "".join(f'<option value="{html.escape(term, quote=True)}"></option>' for term in history)
+    datalist = f'<datalist id="catalog-search-history">{options}</datalist>' if options else ""
+    list_attribute = ' list="catalog-search-history"' if datalist else ""
+    return (
+        f'<form class="catalog-search" {attributes}>{_hidden_query_inputs({**target, **filters})}'
+        '<label class="visually-hidden" for="catalog-search">Search</label>'
+        f'<input id="catalog-search" name="q" value="{html.escape(query, quote=True)}" placeholder="Search" type="search"'
+        f'{list_attribute}>{datalist}</form>'
     )
 
 
@@ -5475,11 +5518,11 @@ def dispatch(
         return _stage_deployment(active, _query_value(params, "host_id"), environ, body, identity)
     if action in ("deployment_apply", "deployment_apply_submit"):
         return _apply_staged_deployment(action, _query_value(params, "revision"), environ, body, active, identity)
-    if action == "save_catalog_view":
-        return _save_catalog_view(active, identity, environ, body)
+    if action in ("save_catalog_view", "record_catalog_search"):
+        return _save_catalog_view(active, identity, environ, body, action)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
-        params, view_controls = _catalog_view_controls(
+        params, view_controls, search_controls = _catalog_view_controls(
             active, identity, action, params, environ.get("PROVMANAGER_CSRF_SECRET", "")
         )
         can_validate = "preview" in identity.capabilities
@@ -5529,7 +5572,7 @@ def dispatch(
             public=False,
             identity=identity,
             config=active,
-            top_controls=_catalog_search_controls(action, params),
+            top_controls=search_controls,
         )
     if action in DETAIL_ACTIONS:
         catalog_action, singular_title = DETAIL_ACTIONS[action]
