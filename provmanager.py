@@ -151,7 +151,7 @@ class Config:
     dhcp_config_file: str = "/etc/dhcp/dhcpd.conf"
     dhcp_hosts_file: str = "/etc/dhcp/provmanager-hosts.conf"
     dhcp_validator_file: str = ""
-    dhcp_validator_verbose: bool = False
+    publish_verbose: bool = False
     kickstart_root: str = "/data/provisioning/kickstart/"
     ansible_root: str = "/data/provisioning/ansible/"
     inventory_output_file: str = "/data/provisioning/ansible/inventory/hosts.yml"
@@ -1459,7 +1459,7 @@ _PATH_FIELDS = frozenset(
     name for name in _CONFIG_KEYS.values() if name.endswith(("_file", "_dir", "_root"))
 )
 _BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reload", "enable_dhcp_apply",
-                          "dhcp_validator_verbose", "enable_kickstart_publish", "enable_boot_publish"})
+                          "publish_verbose", "enable_kickstart_publish", "enable_boot_publish"})
 _PATH_LIST_FIELDS = frozenset({"installer_roots"})
 _INT_FIELDS = frozenset(
     {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes"}
@@ -2414,7 +2414,7 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
                         locations.extend(f"{label} line {line.decode('ascii')}" for line in dict.fromkeys(lines))
                     detail = " (" + ", ".join(locations[:5]) + ")" if locations else ""
                     message = f"ISC DHCP rejected the proposed configuration{detail}. Check the DHCP configuration and validator permissions."
-                    if config.dhcp_validator_verbose:
+                    if config.publish_verbose:
                         text = output[:8192].decode("utf-8", errors="replace")
                         if len(output) > 8192:
                             text += "\n[Validator output truncated]"
@@ -2430,6 +2430,15 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
     except OSError as error:
         reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
         raise CatalogError(f"ISC DHCP validation could not {step} ({reason}). The managed include was not changed.") from error
+
+
+def _publish_error_detail(config: Config, step: str, error: OSError) -> str:
+    if not config.publish_verbose:
+        return ""
+    reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
+    paths = [os.fsdecode(path) for path in (error.filename, error.filename2) if path is not None]
+    location = " (" + " → ".join(paths) + ")" if paths else ""
+    return f'<h2>Publishing diagnostics</h2><pre>{html.escape(f"{step}: {reason}{location}")}</pre>'
 
 
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:
@@ -2482,6 +2491,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
         revision = f"{target_revision}:{_host_catalog_revision(content)}"
         return _host_edit_token(secret, identity.username, target, revision, "apply_submit")
 
+    step = "Read the managed DHCP include"
     try:
         if action == "apply":
             with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as current:
@@ -2517,8 +2527,10 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
         except (ValueError, UnicodeError):
             return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
         event_id = str(uuid.uuid4())
+        step = "Open the audit log"
         with _open_host_audit(config) as audit:
             def prepare(previous):
+                nonlocal step
                 if os.stat(target, follow_symlinks=False).st_nlink != 1:
                     raise CatalogError("The DHCP include must have only one link.")
                 content = candidate()
@@ -2527,6 +2539,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
                 if content == previous:
                     return previous
                 _validate_dhcp_candidate(config, content)
+                step = "Back up the DHCP include"
                 with tempfile.NamedTemporaryFile(
                     prefix="dhcp-reservations-", suffix=".bak", dir=config.lock_dir, delete=False
                 ) as backup:
@@ -2538,14 +2551,18 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
                     os.fsync(directory)
                 finally:
                     os.close(directory)
+                step = "Write the audit record"
                 _host_edit_audit(audit, identity, event_id, target, "prepared", action)
+                step = "Replace the DHCP include"
                 return content
 
+            step = "Lock and read the DHCP include"
             saved_revision = _replace_managed_file(
                 target, config.lock_dir, "dhcp-reservations.lock", revision, prepare, "DHCP include"
             )
             if saved_revision == revision:
                 return page(no_changes)
+            step = "Record the completed DHCP update"
             _host_edit_audit(audit, identity, event_id, target, "saved", action)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?action=apply">Review DHCP reservations</a>.</p>', "409 Conflict")
@@ -2561,8 +2578,9 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
         )
     except CatalogError as error:
         return page(f'<p role="alert">{html.escape(str(error))}</p><p><a href="?action=apply">Review DHCP reservations</a></p>', "400 Bad Request")
-    except OSError:
-        return page("<p>The DHCP update could not be confirmed. Check the include and audit log before reloading DHCP.</p>", "500 Internal Server Error")
+    except OSError as error:
+        return page("<p>The DHCP update could not be confirmed. Check the include and audit log before reloading DHCP.</p>"
+                    + _publish_error_detail(config, step, error), "500 Internal Server Error")
     return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")
 
 
@@ -2653,6 +2671,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
         reviewed = json.dumps([target, locator, _host_catalog_revision(content), revision])
         return _host_edit_token(secret, identity.username, host_id, reviewed, submit_action)
 
+    step = f"Prepare the {label} candidate"
     try:
         if method == "POST":
             if len(body) > HOST_FORM_LIMIT:
@@ -2670,6 +2689,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                 return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
         target, locator, content = candidate()
         if method == "GET":
+            step = f"Read the {label} target"
             _, previous = _managed_file_snapshot(target, f"{label} target", create=True)
             revision = _host_catalog_revision(previous) if previous is not None else "missing"
             confirmation = (
@@ -2686,8 +2706,11 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
             )
 
         event_id = str(uuid.uuid4())
+        step = "Open the audit log"
         with _open_host_audit(config) as audit:
             def prepare(previous):
+                nonlocal step
+                step = f"Recheck the {label} candidate"
                 latest_target, latest_locator, latest_content = candidate()
                 if target != latest_target or not hmac.compare_digest(
                     token, token_for(latest_target, latest_locator, latest_content, revision)
@@ -2696,20 +2719,26 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                 if previous == latest_content:
                     return latest_content
                 if previous is not None:
+                    step = f"Back up the {label} target"
                     _backup_host_file(config, kind, target, previous, latest_content, host_id, identity.username)
+                step = "Write the audit record"
                 _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
+                step = f"Write the {label} target"
                 return latest_content
 
             lock_name = f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}.lock"
+            step = f"Lock and read the {label} target"
             saved = _replace_managed_file(target, config.lock_dir, lock_name, revision, prepare, f"{label} target", create=True)
             if saved != revision:
+                step = "Record the completed publish"
                 _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?{review_query}">Reload review</a>.</p>', "409 Conflict")
     except CatalogError as error:
         return page(f'<p role="alert">{html.escape(str(error))}</p>', "400 Bad Request")
-    except OSError:
-        return page("<p>Publishing could not be confirmed. Check the target, backup and lock directories, and audit log.</p>", "500 Internal Server Error")
+    except OSError as error:
+        return page("<p>Publishing could not be confirmed. Check the target, backup and lock directories, and audit log.</p>"
+                    + _publish_error_detail(config, step, error), "500 Internal Server Error")
     location = f"?{detail_query}&result={kind}_published"
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 

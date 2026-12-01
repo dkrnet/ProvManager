@@ -19,18 +19,20 @@ def test_missing_configuration_uses_safe_defaults(tmp_path: Path) -> None:
     assert config.tftp_root == "/var/lib/tftpboot/efi/"
     assert config.enable_service_reload is False
     assert config.enable_provisioning_execution is False
+    assert config.publish_verbose is False
     assert diagnostics == ()
 
 
 def test_configuration_parses_supported_values_and_rejects_unsafe_ones(tmp_path: Path) -> None:
     path = tmp_path / "provmanager.conf"
     path.write_text(
-        "LIST_PAGE_SIZE=25\nENABLE_SERVICE_RELOAD=yes\nINSTALLER_ROOTS=/mnt/installers, /srv/installers\nHOSTS_FILE=relative.yaml\nUNKNOWN_KEY=value\n",
+        "LIST_PAGE_SIZE=25\nENABLE_SERVICE_RELOAD=yes\nPUBLISH_VERBOSE=true\nINSTALLER_ROOTS=/mnt/installers, /srv/installers\nHOSTS_FILE=relative.yaml\nUNKNOWN_KEY=value\n",
         encoding="utf-8",
     )
     config, diagnostics = load_config(str(path))
     assert config.list_page_size == 25
     assert config.enable_service_reload is True
+    assert config.publish_verbose is True
     assert config.installer_roots == ("/mnt/installers", "/srv/installers")
     assert config.hosts_file == Config().hosts_file
     assert diagnostics == ("Ignored invalid value for HOSTS_FILE.",)

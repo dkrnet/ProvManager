@@ -185,7 +185,7 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     assert blocked.status == "400 Bad Request"
     assert b"proposed reservations line 2" in blocked.body and b"private configuration excerpt" not in blocked.body
     assert not list(tmp_path.glob("dhcp-validation-*"))
-    verbose = request("apply_submit", "POST", confirmation(), active_config=replace(config, dhcp_validator_verbose=True))
+    verbose = request("apply_submit", "POST", confirmation(), active_config=replace(config, publish_verbose=True))
     assert verbose.status == "400 Bad Request"
     assert b"ISC DHCP validator output" in verbose.body
     assert b"private configuration excerpt &lt;example&gt;" in verbose.body
@@ -279,6 +279,17 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     assert request("kickstart_publish", active=replace(config, enable_kickstart_publish=False)).status.startswith("501")
     reviewed = confirmation()
     assert not target.exists() and not audit.read_bytes()
+    with monkeypatch.context() as patch:
+        def deny_write(*args, **kwargs):
+            raise PermissionError(EACCES, "Permission denied", str(target))
+
+        patch.setattr("provmanager._replace_managed_file", deny_write)
+        quiet = request("kickstart_publish_submit", "POST", reviewed)
+        verbose = request("kickstart_publish_submit", "POST", reviewed, active=replace(config, publish_verbose=True))
+    assert quiet.status == verbose.status == "500 Internal Server Error"
+    assert b"Publishing diagnostics" not in quiet.body
+    assert b"Lock and read the Kickstart target: Permission denied" in verbose.body
+    assert str(target).encode() in verbose.body
     source.write_text("# changed {{ hostname }}\n", encoding="utf-8")
     assert request("kickstart_publish_submit", "POST", reviewed).status.startswith("409")
     assert not target.exists() and not audit.read_bytes()
