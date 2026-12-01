@@ -81,6 +81,7 @@ ROLE_CAPABILITIES = {
 
 ACTION_CAPABILITIES = {
     "hosts": "hosts_read",
+    "save_catalog_view": "hosts_read",
     "host_view": "hosts_read",
     "host_edit": "hosts_write",
     "host_update": "hosts_write",
@@ -307,7 +308,7 @@ def _save_host_catalog(
 
 
 def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepare, label, lock_timeout=2.0, *,
-                          create=False, required_mode_bits=0, after_save=None):
+                          create=False, required_mode_bits=0, after_save=None, new_mode=0o640):
     directory, filename = os.path.split(target)
     if not os.path.isabs(target) or not filename or not os.path.isabs(lock_dir):
         raise CatalogError(f"The {label} and lock directory must use absolute paths.")
@@ -320,7 +321,7 @@ def _replace_managed_file(target, lock_dir, lock_name, expected_revision, prepar
             raise HostCatalogConflict(f"The {label} changed. Reload before saving.")
 
         updated = prepare(payload)
-        original_mode = stat.S_IMODE(original.st_mode) if original is not None else 0o640
+        original_mode = stat.S_IMODE(original.st_mode) if original is not None else new_mode
         mode = original_mode | required_mode_bits
         if updated == payload and mode == original_mode:
             if after_save is not None:
@@ -2386,11 +2387,140 @@ def _edit_settings(action, environ, body, config, identity, config_path):
 
 
 HOST_LIST_FILTERS = ("provisioning_state", "installer_id", "template_id", "role_id")
+VIEW_PREFERENCES_LIMIT = 65536
 
 
 def _catalog_filters(action, params):
     keys = ("q", "enabled", *(HOST_LIST_FILTERS if action == "hosts" else ()))
     return {key: value for key in keys if (value := _query_value(params, key))}
+
+
+def _catalog_view_keys(action):
+    return ("q", "enabled", "sort", "direction", *(HOST_LIST_FILTERS if action == "hosts" else ()))
+
+
+def _clean_catalog_view(action, values):
+    result = {
+        key: values[key] for key in _catalog_view_keys(action)
+        if isinstance(values.get(key), str) and values[key] and values[key].isprintable()
+    }
+    if result.get("enabled") not in {"true", "false"}:
+        result.pop("enabled", None)
+    if result.get("direction") not in {"asc", "desc"}:
+        result.pop("direction", None)
+    if result.get("sort") not in (*CATALOG_ACTIONS[action][3], "validation"):
+        result.pop("sort", None)
+    if result.get("provisioning_state") not in HOST_PROVISIONING_STATES:
+        result.pop("provisioning_state", None)
+    return result
+
+
+def _catalog_preferences_path(config, identity):
+    if not os.path.isabs(config.per_user_config_dir):
+        raise CatalogError("PER_USER_CONFIG_DIR must be an absolute directory path.")
+    identifier = _host_catalog_revision(identity.username.encode("utf-8"))
+    return os.path.join(config.per_user_config_dir, f"catalog-views-{identifier}.json"), identifier
+
+
+def _catalog_preferences(payload):
+    if payload is None:
+        return {}
+    try:
+        values = json.loads(payload)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(values, dict):
+        return {}
+    return {
+        action: _clean_catalog_view(action, view) for action, view in values.items()
+        if action in CATALOG_ACTIONS and isinstance(view, dict)
+    }
+
+
+def _catalog_view_controls(config, identity, action, params, secret):
+    try:
+        target, _ = _catalog_preferences_path(config, identity)
+        if not os.path.isdir(config.per_user_config_dir):
+            return params, ""
+        _, payload = _managed_file_snapshot(target, "catalog preferences", create=True, max_bytes=VIEW_PREFERENCES_LIMIT)
+    except (CatalogError, OSError):
+        return params, ""
+    view = _catalog_preferences(payload).get(action, {})
+    if "reset" not in params and not any(key in params for key in _catalog_view_keys(action)):
+        params = {**params, **{key: [value] for key, value in view.items()}}
+    if len(secret) < 32:
+        return params, ""
+    revision = _host_catalog_revision(payload) if payload is not None else "missing"
+    token = _host_edit_token(secret, identity.username, action, revision, "save_catalog_view")
+    current = _clean_catalog_view(action, {key: _query_value(params, key) for key in _catalog_view_keys(action)})
+    hidden = _hidden_query_inputs({"catalog": action, "revision": revision, "csrf": token, **current})
+    notice = '<p role="status">Catalog view saved.</p>' if _query_value(params, "view_saved") == "1" else ""
+    return params, (
+        f'{notice}<form method="post" action="?action=save_catalog_view">{hidden}'
+        '<p><button type="submit">Save this view</button></p></form>'
+    )
+
+
+def _save_catalog_view(config, identity, environ, body):
+    def page(content, status):
+        return _html_response("Save catalog view", content, status, public=False, identity=identity, config=config)
+
+    if environ.get("REQUEST_METHOD", "GET") != "POST":
+        response = page("<p>This action requires POST.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", "POST"),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Saving a view requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if len(body) > VIEW_PREFERENCES_LIMIT:
+        return page("<p>The catalog view is too large.</p>", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("<p>Submit the URL-encoded view form.</p>", "415 Unsupported Media Type")
+    try:
+        fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=11)
+        if any(len(values) != 1 for values in fields.values()) or not {"catalog", "revision", "csrf"}.issubset(fields):
+            raise ValueError
+        values = {key: items[0] for key, items in fields.items()}
+        action, revision, token = (values.pop(key) for key in ("catalog", "revision", "csrf"))
+        if action not in CATALOG_ACTIONS or set(values) - set(_catalog_view_keys(action)):
+            raise ValueError
+        if not re.fullmatch(r"missing|[0-9a-f]{64}", revision) or not re.fullmatch(r"[0-9a-f]{64}", token):
+            raise ValueError
+    except (ValueError, UnicodeError):
+        return page("<p>The catalog view form is invalid.</p>", "400 Bad Request")
+    if ACTION_CAPABILITIES[action] not in identity.capabilities or not hmac.compare_digest(
+        token, _host_edit_token(secret, identity.username, action, revision, "save_catalog_view"),
+    ):
+        return page("<p>The catalog view could not be verified.</p>", "403 Forbidden")
+    step = "Lock and read saved catalog views"
+    try:
+        target, identifier = _catalog_preferences_path(config, identity)
+
+        def prepare(previous):
+            nonlocal step
+            if previous is not None and len(previous) > VIEW_PREFERENCES_LIMIT:
+                raise CatalogError("The saved catalog views are too large.")
+            preferences = _catalog_preferences(previous)
+            view = _clean_catalog_view(action, values)
+            if view:
+                preferences[action] = view
+            else:
+                preferences.pop(action, None)
+            updated = json.dumps(preferences, ensure_ascii=True, sort_keys=True).encode("utf-8")
+            if len(updated) > VIEW_PREFERENCES_LIMIT:
+                raise CatalogError("The saved catalog views are too large.")
+            step = "Write saved catalog views"
+            return updated
+
+        _replace_managed_file(target, config.lock_dir, f"catalog-view-{identifier}.lock", revision,
+                              prepare, "catalog preferences", create=True, new_mode=0o600)
+    except HostCatalogConflict:
+        return page(f'<p>Saved views changed. <a href="?action={action}">Reload the catalog</a> before saving.</p>', "409 Conflict")
+    except CatalogError as error:
+        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
+    except OSError as error:
+        return page("<p>The catalog view could not be saved. Check the preferences and lock directories.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
+    return Response("303 See Other", (("Location", f"?action={action}&view_saved=1"), ("Cache-Control", "no-store")), b"")
 
 
 def _hidden_query_inputs(values):
@@ -2444,7 +2574,7 @@ def _catalog_status_controls(action: str, params: Mapping[str, List[str]], catal
     return """<form class="status-filter" method="get"{style}><input type="hidden" name="action" value="{action}">{hidden}
 <label for="enabled-filter">Status</label><select id="enabled-filter" name="enabled">
 <option value="">All</option><option value="true"{true_selected}>Enabled</option><option value="false"{false_selected}>Disabled</option>
-</select>{host_filters}<button type="submit">Filter</button><a href="?action={action}">Reset</a></form>""".format(
+</select>{host_filters}<button type="submit">Filter</button><a href="?action={action}&amp;reset=1">Reset</a></form>""".format(
         action=action,
         style=' style="flex-wrap:wrap"' if action == "hosts" else "",
         hidden=_hidden_query_inputs({"q": query, **preserved}),
@@ -5345,8 +5475,13 @@ def dispatch(
         return _stage_deployment(active, _query_value(params, "host_id"), environ, body, identity)
     if action in ("deployment_apply", "deployment_apply_submit"):
         return _apply_staged_deployment(action, _query_value(params, "revision"), environ, body, active, identity)
+    if action == "save_catalog_view":
+        return _save_catalog_view(active, identity, environ, body)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
+        params, view_controls = _catalog_view_controls(
+            active, identity, action, params, environ.get("PROVMANAGER_CSRF_SECRET", "")
+        )
         can_validate = "preview" in identity.capabilities
         try:
             if can_validate:
@@ -5383,7 +5518,7 @@ def dispatch(
                         pass
         content = _catalog_table(
             action, records, params, active, finding_counts, can_add_record, filter_catalogs=filter_catalogs
-        )
+        ) + view_controls
         if action == "hosts" and can_validate:
             content = '<p><a href="?action=dhcp_preview">DHCP preview</a></p>' + content
         if action == "roles" and {"preview", "hosts_read"}.issubset(identity.capabilities):

@@ -511,6 +511,13 @@ template, or Ansible role. Role filtering includes roles assigned directly
 and those inherited from selected templates. Filters combine with search
 and stay in effect when you sort or change pages.
 
+Select **Save this view** below a catalog list to remember its filters and
+sort order for your account. Opening that list again restores the saved
+view. **Reset** shows the default view for the current visit. To replace
+the saved view with the default, reset and save it. For this feature, give
+the CGI account write access to private `PER_USER_CONFIG_DIR` and to
+`LOCK_DIR`.
+
 Use **Add host** below the Hosts list to create a host. Enter its hostname,
 first interface name, and MAC address. Use **Add another interface** to
 enter more NICs before saving. New hosts start as `unconfigured` and

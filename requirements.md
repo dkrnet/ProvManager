@@ -178,6 +178,7 @@ Membership in the following OS groups determines effective permissions. The appl
 - Search shall not expose content that the user cannot view. Filters shall be combined predictably, preserved across paging, and easy to reset.
 - Per-user filter and view preferences shall be stored under `PER_USER_CONFIG_DIR` using safely mapped per-account file names and atomic writes.
 - Per-user preferences shall remember applicable filters, sort direction, display columns where supported, and auto-refresh preference. Malformed or missing preference files shall safely revert to defaults.
+- Saving a catalog view shall use an explicit CSRF-protected POST. Opening a catalog without explicit filters restores the user's saved view. Reset shows the default view without writing preferences.
 - Search history shall store at most `SEARCH_HISTORY_LIMIT` distinct nonempty terms newest-first. Search history controls shall be keyboard-accessible and must never render unescaped input.
 - Auto-refresh, when enabled, shall apply only to read-only list/dashboard views, shall retain the current filter state, and shall never resubmit a POST or interrupt an edit form.
 - Pagination controls shall appear consistently at the same place above or below tables and preserve current filters.

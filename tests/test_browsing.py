@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Read-only filtering, sorting, and pagination tests."""
 
+import re
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlencode
 
 from provmanager import Config, Identity, dispatch
 
@@ -184,6 +186,53 @@ def test_host_filters_combine_and_are_preserved_across_navigation(tmp_path: Path
     second = _request(config, filters + "&page=2").body
     assert b">beta.example</a>" in second and b">charlie.example</a>" not in second
     assert b"5 matching record(s)" in _request(config, "role_id=base").body
+
+
+def test_catalog_views_are_saved_explicitly_and_isolated_by_account(tmp_path: Path) -> None:
+    directory = tmp_path / "preferences"
+    directory.mkdir()
+    config = replace(_config(
+        tmp_path,
+        "  - {id: a, hostname: alpha.example, provisioning_state: ready}\n"
+        "  - {id: b, hostname: beta.example, provisioning_state: staged}\n",
+    ), per_user_config_dir=str(directory), lock_dir=str(tmp_path))
+    other = replace(READER, username="other")
+
+    def request(query, identity=READER, method="GET", body=b""):
+        return dispatch(
+            {"QUERY_STRING": query, "REMOTE_USER": identity.username, "REQUEST_METHOD": method,
+             "CONTENT_TYPE": "application/x-www-form-urlencoded", "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            body, config, lambda username, active: identity,
+        )
+
+    def view_form(query):
+        response = request(query)
+        form = response.body.split(b'action="?action=save_catalog_view">', 1)[1].split(b"</form>", 1)[0]
+        return urlencode({
+            key.decode(): value.decode()
+            for key, value in re.findall(rb'name="([^"]+)" value="([^"]*)"', form)
+        }).encode()
+
+    query = "action=hosts&q=alpha&provisioning_state=ready&sort=hostname&direction=desc"
+    save = view_form(query)
+    assert not list(directory.iterdir())
+    assert request("action=save_catalog_view").status == "405 Method Not Allowed"
+    assert request("action=save_catalog_view", other, "POST", save).status == "403 Forbidden"
+    result = request("action=save_catalog_view", method="POST", body=save)
+    assert ("Location", "?action=hosts&view_saved=1") in result.headers
+    preference, = directory.iterdir()
+    assert preference.stat().st_mode & 0o777 == 0o600
+    assert b'"provisioning_state": "ready"' in preference.read_bytes()
+    restored = request("action=hosts").body
+    assert b">alpha.example</a>" in restored and b">beta.example</a>" not in restored
+    assert b'<input type="hidden" name="direction" value="desc">' in restored
+    assert b">beta.example</a>" in request("action=hosts", other).body
+    assert b">beta.example</a>" in request("action=hosts&reset=1").body
+    assert b">beta.example</a>" in request("action=hosts&q=beta").body
+    assert request("action=save_catalog_view", method="POST", body=save).status == "409 Conflict"
+    cleared = view_form("action=hosts&reset=1")
+    assert request("action=save_catalog_view", method="POST", body=cleared).status == "303 See Other"
+    assert b">beta.example</a>" in request("action=hosts").body
 
 
 def test_search_controls_share_utility_row_with_welcome(tmp_path: Path) -> None:
