@@ -75,6 +75,55 @@ def test_settings_shows_effective_values_and_limits_sensitive_details(tmp_path: 
     assert request("application_admin", "POST").status == "405 Method Not Allowed"
 
 
+def test_settings_edit_only_updates_allowlisted_values(tmp_path: Path) -> None:
+    site = tmp_path / "active.conf"
+    original = b"# Site settings\nLIST_PAGE_SIZE = 25 # keep this\nUNRECOGNIZED=keep\nENABLE_BOOT_PUBLISH=true\n"
+    site.write_bytes(original)
+    site.chmod(0o640)
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    config = replace(_config(tmp_path), audit_log_file=str(audit), lock_dir=str(tmp_path), backup_dir=str(backups))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["application_admin"])
+
+    def request(action, method="GET", data=None, identity=admin):
+        return dispatch(
+            {"QUERY_STRING": f"action={action}", "REMOTE_USER": identity.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            urlencode(data or {}).encode(), config, lambda username, active: identity, site_config_path=str(site),
+        )
+
+    auditor = replace(admin, capabilities=ROLE_CAPABILITIES["application_auditor"])
+    assert request("settings_edit", identity=auditor).status == "403 Forbidden"
+    assert request("settings_update").status == "405 Method Not Allowed"
+    assert b"Edit settings</a>" in request("settings").body
+    edit = request("settings_edit")
+    assert b'name="LIST_PAGE_SIZE" value="25"' in edit.body
+    assert b"ENABLE_BOOT_PUBLISH" not in edit.body
+    fields = {
+        name: re.search(fr'name="{name}" value="([0-9a-f]+)"'.encode(), edit.body)[1].decode()
+        for name in ("revision", "csrf")
+    }
+    fields.update({"LIST_PAGE_SIZE": "30", "MAX_DESCRIPTION_CHARS": "65536",
+                   "MAX_TEMPLATE_BYTES": "1048576", "PUBLISH_VERBOSE": "true"})
+    assert request("settings_update", "POST", {**fields, "ENABLE_BOOT_PUBLISH": "false"}).status.startswith("400")
+    assert request("settings_update", "POST", {**fields, "LIST_PAGE_SIZE": "0"}).status.startswith("400")
+    assert request("settings_update", "POST", {**fields, "csrf": "0" * 64}).status.startswith("403")
+    assert site.read_bytes() == original and not audit.read_bytes()
+    saved = request("settings_update", "POST", fields)
+    assert ("Location", "?action=settings&result=saved") in saved.headers
+    assert site.read_bytes() == original.replace(b"= 25", b"= 30") + b"PUBLISH_VERBOSE=true\n"
+    active, _ = load_config(str(site))
+    assert active.list_page_size == 30 and active.publish_verbose and active.enable_boot_publish
+    assert site.stat().st_mode & 0o777 == 0o640
+    backup, = backups.glob("settings-*")
+    assert (backup / "previous.conf").read_bytes() == original
+    assert audit.read_bytes().count(b'"action": "settings_update"') == 2
+    assert request("settings_update", "POST", fields).status.startswith("409")
+
+
 def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     log = tmp_path / "audit.log"
     events = [

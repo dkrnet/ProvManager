@@ -483,6 +483,7 @@ Controlled Ansible execution, including job review, submission, worker integrati
 - Application Admin alone may edit operational settings. Provisioning Admin and Auditor may view settings; viewer/user visibility is limited to harmless status when appropriate.
 - Settings shall show effective value, whether default or overridden, and a safe explanation; sensitive command internals and secrets shall be withheld from unauthorized readers.
 - Only explicitly editable keys shall be offered. Validation shall include path safety, value types, directory access, cross-setting consistency, and known feature gates.
+- The initial web settings editor shall allow only `LIST_PAGE_SIZE`, `MAX_DESCRIPTION_CHARS`, `MAX_TEMPLATE_BYTES`, and `PUBLISH_VERBOSE`. Use the revision of the active site configuration and a CSRF-protected POST. Preserve comments and unrelated entries.
 - Changes shall write the supported site configuration safely with locking, backup, and audit; preserve comments/unknown lines where possible rather than deleting unrelated configuration.
 - Settings updates that require a new request/process or service action shall say so explicitly and shall not silently reload services.
 

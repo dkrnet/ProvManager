@@ -132,6 +132,7 @@ ACTION_CAPABILITIES = {
     "execute": "execute",
     "execute_submit": "execute",
     "settings": "settings_read",
+    "settings_edit": "settings_write",
     "settings_update": "settings_write",
     "audit": "audit_read",
     "markdown_help": "hosts_read",
@@ -270,6 +271,7 @@ AUDIT_ACTIONS = {
     "template_source_update": ("Template", "Template source edit"),
     "deployment_stage": ("Host", "Coordinated deployment staging"),
     "deployment_apply_submit": ("Deployment revision", "Coordinated deployment apply"),
+    "settings_update": ("Site configuration", "Settings edit"),
 }
 
 AUDIT_OUTCOMES = {
@@ -1556,7 +1558,6 @@ def load_config(path: Optional[str] = None, defaults: Optional[Config] = None, *
     """Load supported KEY=value settings without evaluating file content."""
     config = defaults or Config()
     config_path = path if path is not None else config.site_config_file
-    diagnostics = []
     try:
         with open(config_path, "r", encoding="utf-8") as stream:
             lines = stream.readlines()
@@ -1565,6 +1566,14 @@ def load_config(path: Optional[str] = None, defaults: Optional[Config] = None, *
     except OSError:
         return config, ("Site configuration could not be read; safe defaults are active.",)
 
+    updates, diagnostics = _config_updates(lines)
+    if overridden is not None:
+        overridden.update(updates)
+    return replace(config, **updates), diagnostics
+
+
+def _config_updates(lines):
+    diagnostics = []
     updates = {}
     for number, raw_line in enumerate(lines, 1):
         line = raw_line.strip()
@@ -1605,9 +1614,7 @@ def load_config(path: Optional[str] = None, defaults: Optional[Config] = None, *
             diagnostics.append("Ignored invalid value for {}.".format(key.strip()))
             continue
         updates[field_name] = parsed
-    if overridden is not None:
-        overridden.update(updates)
-    return replace(config, **updates), tuple(diagnostics)
+    return updates, tuple(diagnostics)
 
 
 @dataclass(frozen=True)
@@ -2157,7 +2164,15 @@ def _audit_page(config, params):
     )
 
 
-def _settings_page(config: Config, identity: Identity, overridden: Optional[FrozenSet[str]]) -> str:
+EDITABLE_SETTINGS = {
+    "LIST_PAGE_SIZE": "Records per page",
+    "MAX_DESCRIPTION_CHARS": "Maximum description characters",
+    "MAX_TEMPLATE_BYTES": "Maximum template bytes",
+    "PUBLISH_VERBOSE": "Verbose file-save diagnostics",
+}
+
+
+def _settings_page(config: Config, identity: Identity, overridden: Optional[FrozenSet[str]], can_edit: bool) -> str:
     descriptions = {
         "list_page_size": "Default number of records displayed per page.",
         "search_history_limit": "Configured limit for saved searches.",
@@ -2226,10 +2241,146 @@ def _settings_page(config: Config, identity: Identity, overridden: Optional[Froz
             f'<td>{source}</td><td>{html.escape(description)}</td></tr>'
         )
     return (
-        '<table><thead><tr><th scope="col">Setting</th><th scope="col">Effective value</th>'
+        ('<p><a href="?action=settings_edit">Edit settings</a></p>' if can_edit else "")
+        + '<table><thead><tr><th scope="col">Setting</th><th scope="col">Effective value</th>'
         '<th scope="col">Source</th><th scope="col">Description</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table>'
     )
+
+
+def _update_config_lines(lines, changes):
+    updated = list(lines)
+    newline = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
+    for key, value in changes.items():
+        pattern = re.compile(r"^([ \t]*" + key + r"[ \t]*=[ \t]*)([^\r\n]*)(\r?\n)?$")
+        for index in range(len(updated) - 1, -1, -1):
+            match = pattern.fullmatch(updated[index])
+            if match:
+                comment = re.search(r"[ \t]+#.*$", match[2])
+                suffix = comment[0] if comment else (" " + match[2] if match[2].startswith("#") else "")
+                updated[index] = f"{match[1]}{value}{suffix}{match[3] or ''}"
+                break
+        else:
+            if updated and not updated[-1].endswith("\n"):
+                updated[-1] += newline
+            updated.append(f"{key}={value}{newline}")
+    return "".join(updated).encode("utf-8")
+
+
+def _edit_settings(action, environ, body, config, identity, config_path):
+    def page(content, status="200 OK"):
+        return _html_response("Edit settings", content, status, public=False, identity=identity, config=config)
+
+    method = "GET" if action == "settings_edit" else "POST"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Settings editing requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    target = config_path or config.site_config_file
+    protected = (
+        config.hosts_file, config.installers_file, config.roles_file, config.templates_file, config.audit_log_file,
+        config.dhcp_config_file, config.dhcp_hosts_file, config.inventory_output_file, config.dhcp_validator_file,
+    )
+    if not os.path.isabs(target) or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if path):
+        return page("<p>The site configuration must be a separate, absolute file path.</p>", "400 Bad Request")
+
+    def token_for(revision):
+        return _host_edit_token(secret, identity.username, target, revision, "settings_update")
+
+    def form(values, revision, error=""):
+        inputs = []
+        for key, label in EDITABLE_SETTINGS.items():
+            value = values[key]
+            inputs.append(f'<label for="{key}">{label}</label>')
+            if key == "PUBLISH_VERBOSE":
+                choices = "".join(
+                    f'<option value="{choice}"{" selected" if value == choice else ""}>{text}</option>'
+                    for choice, text in (("false", "Off"), ("true", "On"))
+                )
+                inputs.append(f'<select id="{key}" name="{key}">{choices}</select>')
+            else:
+                inputs.append(f'<input type="number" min="1" required id="{key}" name="{key}" value="{html.escape(value, quote=True)}">')
+        message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
+        return (
+            f'{message}<form method="post" action="?action=settings_update">'
+            f'<input type="hidden" name="revision" value="{revision}">'
+            f'<input type="hidden" name="csrf" value="{token_for(revision)}">{"".join(inputs)}'
+            '<p><button type="submit">Save settings</button> <a href="?action=settings">Cancel</a></p></form>'
+        )
+
+    step = "Read the site configuration"
+    try:
+        if method == "GET":
+            payload = _read_managed_output(target, "site configuration", HOST_FORM_LIMIT + 1)
+            if len(payload) > HOST_FORM_LIMIT:
+                raise CatalogError("The site configuration is too large to edit.")
+            parsed, _ = _config_updates(payload.decode("utf-8").splitlines())
+            current = replace(Config(), **parsed)
+            values = {key: str(getattr(current, key.lower())).lower() for key in EDITABLE_SETTINGS}
+            return page(form(values, _host_catalog_revision(payload)))
+        if len(body) > HOST_FORM_LIMIT:
+            return page("<p>The settings form is too large.</p>", "413 Payload Too Large")
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded settings form.</p>", "415 Unsupported Media Type")
+        try:
+            fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=len(EDITABLE_SETTINGS) + 2)
+            if set(fields) != {*EDITABLE_SETTINGS, "revision", "csrf"} or any(len(values) != 1 for values in fields.values()):
+                raise ValueError
+            revision, token = fields["revision"][0], fields["csrf"][0]
+            if any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in (revision, token)):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            return page("<p>The settings form is invalid.</p>", "400 Bad Request")
+        if not hmac.compare_digest(token, token_for(revision)):
+            return page("<p>The settings form could not be verified.</p>", "403 Forbidden")
+        values = {key: fields[key][0] for key in EDITABLE_SETTINGS}
+        updates, diagnostics = _config_updates(f"{key}={value}" for key, value in values.items() if value.isprintable())
+        if (
+            diagnostics or set(updates) != {key.lower() for key in EDITABLE_SETTINGS}
+            or any(not re.fullmatch(r"[0-9]+", value) for key, value in values.items() if key != "PUBLISH_VERBOSE")
+            or values["PUBLISH_VERBOSE"] not in {"true", "false"}
+        ):
+            return page(form(values, revision, "Enter positive whole numbers and a valid diagnostic setting."), "400 Bad Request")
+        event_id = str(uuid.uuid4())
+        step = "Open the audit log"
+        with _open_host_audit(config, target) as audit:
+            def prepare(previous):
+                nonlocal step
+                if os.stat(target, follow_symlinks=False).st_nlink != 1 or len(previous) > HOST_FORM_LIMIT:
+                    raise CatalogError("The site configuration is too large or has an unsafe link count.")
+                lines = previous.decode("utf-8").splitlines(keepends=True)
+                parsed, _ = _config_updates(lines)
+                current = replace(Config(), **parsed)
+                changes = {
+                    key: str(updates[key.lower()]).lower() for key in EDITABLE_SETTINGS
+                    if updates[key.lower()] != getattr(current, key.lower())
+                }
+                if not changes:
+                    return previous
+                updated = _update_config_lines(lines, changes)
+                step = "Back up the site configuration"
+                _backup_published_file(config, "settings", target, previous, updated, None, identity.username)
+                step = "Write the settings audit record"
+                _host_edit_audit(audit, identity, event_id, target, "prepared", "settings_update")
+                step = "Replace the site configuration"
+                return updated
+
+            step = "Lock and read the site configuration"
+            saved = _replace_managed_file(target, config.lock_dir, "settings.lock", revision, prepare, "site configuration")
+            if saved != revision:
+                step = "Record the completed settings save"
+                _host_edit_audit(audit, identity, event_id, target, "saved", "settings_update")
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))} <a href="?action=settings_edit">Reload settings</a>.</p>', "409 Conflict")
+    except (CatalogError, UnicodeError) as error:
+        message = str(error) if isinstance(error, CatalogError) else "The site configuration must be UTF-8."
+        return page(f'<p role="alert">{html.escape(message)}</p>', "400 Bad Request")
+    except OSError as error:
+        return page("<p>The settings save could not be confirmed. Check the configuration, backups, and audit log.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
+    return Response("303 See Other", (("Location", "?action=settings&result=saved"), ("Cache-Control", "no-store")), b"")
 
 
 def _catalog_search_controls(action: str, params: Mapping[str, List[str]]) -> str:
@@ -3818,7 +3969,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
 
 def _backup_published_file(config, kind, target, previous, content, host_id, actor):
     roots = (config.kickstart_root, config.tftp_root)
-    if kind == "template-source":
+    if kind in ("template-source", "settings"):
         roots += (config.ansible_root,)
     if not os.path.isabs(config.backup_dir) or any(_inside(config.backup_dir, root) for root in roots):
         raise CatalogError("BACKUP_DIR must be an absolute path outside the applicable provisioning roots.")
@@ -3833,7 +3984,7 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
         "previous_sha256": _host_catalog_revision(previous), "candidate_sha256": _host_catalog_revision(content),
     }
     try:
-        previous_name = "previous.yml" if kind == "inventory" else "previous.cfg"
+        previous_name = {"inventory": "previous.yml", "settings": "previous.conf"}.get(kind, "previous.cfg")
         for name, data in ((previous_name, previous), ("manifest.json", json.dumps(manifest).encode("utf-8"))):
             with open(os.path.join(directory, name), "wb") as stream:
                 stream.write(data)
@@ -4843,6 +4994,7 @@ def dispatch(
     identity_resolver: Callable[[str, Config], Optional[Identity]] = resolve_identity,
     *,
     config_overrides: Optional[FrozenSet[str]] = None,
+    site_config_path: Optional[str] = None,
 ) -> Response:
     """Dispatch an authenticated CGI request."""
     active = config or Config()
@@ -4913,8 +5065,13 @@ def dispatch(
             response = _html_response("Settings", "<p>This action requires GET.</p>", "405 Method Not Allowed",
                                       public=False, identity=identity, config=active)
             return replace(response, headers=response.headers + (("Allow", "GET"),))
-        return _html_response("Settings", _settings_page(active, identity, config_overrides),
-                              public=False, identity=identity, config=active)
+        can_edit = "settings_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32
+        content = _settings_page(active, identity, config_overrides, can_edit)
+        if can_edit and _query_value(params, "result") == "saved":
+            content = '<p role="status">Settings saved. Changes take effect on the next request.</p>' + content
+        return _html_response("Settings", content, public=False, identity=identity, config=active)
+    if action in ("settings_edit", "settings_update"):
+        return _edit_settings(action, environ, body, active, identity, site_config_path)
     if action == "deployment_review":
         title = "Coordinated deployment review"
         if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
@@ -5252,7 +5409,10 @@ def run_cgi(environ: Optional[Mapping[str, str]] = None) -> bytes:
             action = _query_value(parse_qs(source.get("QUERY_STRING", "")), "action")
             limit = _template_source_form_limit(config) if action == "template_source_update" else HOST_FORM_LIMIT
             body = sys.stdin.buffer.read(min(int(length), limit + 1))
-    return dispatch(source, body=body, config=config, config_overrides=frozenset(overridden)).to_cgi()
+    return dispatch(
+        source, body=body, config=config, config_overrides=frozenset(overridden),
+        site_config_path=source.get("PROVMANAGER_CONFIG") or Config().site_config_file,
+    ).to_cgi()
 
 
 # Keep the embedded image after executable source; production icons can be much larger.

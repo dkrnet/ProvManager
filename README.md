@@ -284,8 +284,17 @@ page. Rotate the log as part of regular administration.
 
 Open **Settings** to see effective values, their descriptions, and whether
 they came from the site configuration or built-in defaults. The page uses
-your role to determine which settings to display. To change a value, edit
-the site configuration file.
+your role to determine which settings to display. Application Admins can
+select **Edit settings** to change the page size, description and template
+limits, or verbose file diagnostics. Other settings are managed directly
+in the site configuration.
+
+For web editing, use a dedicated site configuration directory and point
+`PROVMANAGER_CONFIG` in the CGI environment to the existing configuration
+file. The CGI account needs permission to replace that file in its parent
+directory and write to `LOCK_DIR`, `BACKUP_DIR`, and the audit log. Backups
+include a copy of the configuration. Keep the backup directory private.
+Changes take effect on the next CGI request.
 
 ## Safety and reliability
 
