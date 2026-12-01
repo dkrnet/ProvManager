@@ -435,6 +435,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Generated artifacts shall be deterministic for identical inputs, subject to explicitly documented timestamp/version fields.
 - Generation shall be blocked on readiness errors, unsafe paths, conflicting target paths, or stale edited input.
 - A generated revision remains staged until explicitly applied.
+- Coordinated staging shall save the reviewed host and shared outputs as an immutable revision in `GENERATED_OUTPUT_DIR`. Require Generate permission and a CSRF-protected POST. Recompute candidates and destination revisions before staging, reject stale reviews, and record file checksums, destination revisions, scope, actor, and validation status. Staging shall not change live destinations.
 
 ## Inventory Generation
 

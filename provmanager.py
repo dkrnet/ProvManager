@@ -111,6 +111,7 @@ ACTION_CAPABILITIES = {
     "template_source_update": "catalogs_write",
     "operations": "operations_read",
     "deployment_review": "apply",
+    "deployment_stage": "generate",
     "preview": "preview",
     "dhcp_preview": "preview",
     "template_preview": "preview",
@@ -268,6 +269,7 @@ def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, 
             "template_create_submit": "Template creation",
             "template_update": "Template edit",
             "template_source_update": "Template source edit",
+            "deployment_stage": "Coordinated deployment staging",
         }.get(action, "Host details and provisioning selections edit"),
     }
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2732,7 +2734,96 @@ def _inventory_status(config, catalogs, findings) -> str:
     return f"<h2>Ansible inventory</h2><p><strong>{status}</strong>.{detail}</p>"
 
 
-def _deployment_review(config: Config, host_id: str) -> Tuple[str, str]:
+def _deployment_target_revision(target: str, label: str) -> dict:
+    with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise CatalogError(f"The {label} destination must be a regular file with one link.")
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+        if os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns:
+            raise CatalogError(f"The {label} destination changed during review.")
+        return {"sha256": digest.hexdigest(), "mode": stat.S_IMODE(before.st_mode),
+                "uid": before.st_uid, "gid": before.st_gid}
+
+
+@dataclass(frozen=True)
+class DeploymentFile:
+    kind: str
+    label: str
+    target: Optional[str]
+    enabled: bool
+    status: str
+    explanation: str
+    content: Optional[bytes]
+    baseline: Optional[dict]
+
+
+def _deployment_plan(config, selected, catalogs, findings) -> List[DeploymentFile]:
+    host_id = selected["id"]
+    rows = []
+    for kind, label, target, enabled in (
+        ("boot", "UEFI boot configuration", _boot_publish_target(selected, config), config.enable_boot_publish),
+        ("kickstart", "Kickstart", _kickstart_publish_target(selected, config), config.enable_kickstart_publish),
+        ("dhcp", "DHCP reservations", config.dhcp_hosts_file, config.enable_dhcp_apply),
+        ("inventory", "Ansible inventory", config.inventory_output_file, config.enable_inventory_publish),
+    ):
+        explanation = ""
+        content = None
+        baseline = None
+        try:
+            if kind in ("boot", "kickstart"):
+                target, _, content = _host_file_candidate(config, kind, host_id, catalogs, findings)
+            elif kind == "dhcp":
+                target = _dhcp_include_target(config)
+                content = _dhcp_candidate(catalogs, findings)
+            else:
+                content = _inventory_candidate(config, catalogs, findings)
+            baseline = _deployment_target_revision(target, label)
+            current = baseline["sha256"] == _host_catalog_revision(content)
+            if current and kind == "boot":
+                current = bool(baseline["mode"] & stat.S_IROTH)
+            status = "Current" if current else "Needs update"
+        except CatalogError as error:
+            status, explanation = "Blocked", str(error)
+        except FileNotFoundError:
+            if kind == "dhcp":
+                status, explanation = "Blocked", "The managed DHCP include must already exist."
+            elif not os.path.isdir(os.path.dirname(target)):
+                status, explanation = "Blocked", "The destination directory must already exist."
+            else:
+                status = "New file"
+        except OSError:
+            status, explanation = "Unable to check", "The destination could not be read."
+        rows.append(DeploymentFile(kind, label, target, enabled, status, explanation, content, baseline))
+
+    counts = Counter(os.path.realpath(row.target) for row in rows if row.target)
+    return [
+        replace(row, status="Blocked", explanation="Multiple deployment files resolve to this destination.")
+        if row.target and counts[os.path.realpath(row.target)] > 1 else row
+        for row in rows
+    ]
+
+
+def _deployment_manifest(plan):
+    names = {"boot": "boot.cfg", "kickstart": "kickstart.cfg", "dhcp": "dhcp.conf", "inventory": "inventory.yml"}
+    if any(row.status in ("Blocked", "Unable to check") or row.content is None or not row.target for row in plan):
+        raise CatalogError("Resolve all blocked or unavailable deployment files before staging.")
+    return [
+        {"kind": row.kind, "file": names[row.kind], "target": row.target, "target_revision": row.baseline,
+         "sha256": _host_catalog_revision(row.content),
+         "scope": "all_eligible_hosts" if row.kind in ("dhcp", "inventory") else "selected_host"}
+        for row in plan
+    ]
+
+
+def _deployment_review_token(secret, identity, host_id, artifacts):
+    revision = _host_catalog_revision(json.dumps(artifacts, sort_keys=True).encode("utf-8"))
+    return _host_edit_token(secret, identity.username, host_id, revision, "deployment_stage")
+
+
+def _deployment_review(config: Config, host_id: str, identity: Identity, secret: str, revision: str) -> Tuple[str, str]:
     catalogs, findings = _validated_catalog_snapshot(config)
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
         return '<p>A catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>', "500 Internal Server Error"
@@ -2761,52 +2852,17 @@ def _deployment_review(config: Config, host_id: str) -> Tuple[str, str]:
     if selected is None:
         return controls + "<p>The selected host was not found.</p>", "404 Not Found"
 
-    rows = []
-    for kind, label, target, enabled in (
-        ("boot", "UEFI boot configuration", _boot_publish_target(selected, config), config.enable_boot_publish),
-        ("kickstart", "Kickstart", _kickstart_publish_target(selected, config), config.enable_kickstart_publish),
-        ("dhcp", "DHCP reservations", config.dhcp_hosts_file, config.enable_dhcp_apply),
-        ("inventory", "Ansible inventory", config.inventory_output_file, config.enable_inventory_publish),
-    ):
-        explanation = ""
-        try:
-            if kind in ("boot", "kickstart"):
-                target, _, content = _host_file_candidate(config, kind, host_id, catalogs, findings)
-            elif kind == "dhcp":
-                target = _dhcp_include_target(config)
-                content = _dhcp_candidate(catalogs, findings)
-            else:
-                content = _inventory_candidate(config, catalogs, findings)
-            actual = _read_managed_output(target, label, len(content) + 1)
-            current = actual == content
-            if current and kind == "boot":
-                current = bool(os.stat(target, follow_symlinks=False).st_mode & stat.S_IROTH)
-            status = "Current" if current else "Needs update"
-        except CatalogError as error:
-            status, explanation = "Blocked", str(error)
-        except FileNotFoundError:
-            if kind == "dhcp":
-                status, explanation = "Blocked", "The managed DHCP include must already exist."
-            elif not os.path.isdir(os.path.dirname(target)):
-                status, explanation = "Blocked", "The destination directory must already exist."
-            else:
-                status = "New file"
-        except OSError:
-            status, explanation = "Unable to check", "The destination could not be read."
-        rows.append((kind, label, target, enabled, status, explanation))
-
-    counts = Counter(os.path.realpath(target) for _, _, target, _, _, _ in rows if target)
+    rows = _deployment_plan(config, selected, catalogs, findings)
     items = []
-    for kind, label, target, enabled, status, explanation in rows:
-        if target and counts[os.path.realpath(target)] > 1:
-            status, explanation = "Blocked", "Multiple deployment files resolve to this destination."
-        if status != "Current" and not enabled:
+    for row in rows:
+        explanation = row.explanation
+        if row.status != "Current" and not row.enabled:
             explanation = (explanation + " " if explanation else "") + "Direct publishing is disabled."
         detail = f" {html.escape(explanation)}" if explanation else ""
-        scope = "Selected host" if kind in ("boot", "kickstart") else "All eligible hosts"
+        scope = "Selected host" if row.kind in ("boot", "kickstart") else "All eligible hosts"
         items.append(
-            f'<tr><th scope="row">{label}</th><td>{scope}</td><td><code>{html.escape(target or "—")}</code></td>'
-            f'<td><strong>{status}</strong>{detail}</td></tr>'
+            f'<tr><th scope="row">{row.label}</th><td>{scope}</td><td><code>{html.escape(row.target or "—")}</code></td>'
+            f'<td><strong>{row.status}</strong>{detail}</td></tr>'
         )
     content = (
         f'{controls}<p>Proposed files for {_record_link("hosts", selected)}. DHCP and inventory include all eligible hosts.</p>'
@@ -2814,7 +2870,119 @@ def _deployment_review(config: Config, host_id: str) -> Tuple[str, str]:
         '<th scope="col">Destination</th><th scope="col">Status</th></tr></thead>'
         f'<tbody>{"".join(items)}</tbody></table>'
     )
+    if re.fullmatch(r"[0-9a-f]{32}", revision) and os.path.isabs(config.generated_output_dir):
+        manifest_path = os.path.join(config.generated_output_dir, f"deployment-{revision}", "manifest.json")
+        try:
+            manifest = json.loads(_read_managed_output(manifest_path, "deployment manifest", 32768))
+        except (CatalogError, OSError, ValueError):
+            manifest = None
+        if isinstance(manifest, dict) and manifest.get("host_id") == host_id and manifest.get("revision") == revision:
+            content = f'<p role="status">Deployment revision <code>{revision}</code> staged successfully.</p>' + content
+    if "generate" in identity.capabilities and len(secret) >= 32:
+        try:
+            artifacts = _deployment_manifest(rows)
+        except CatalogError:
+            pass
+        else:
+            submit = html.escape(urlencode({"action": "deployment_stage", "host_id": host_id}), quote=True)
+            token = _deployment_review_token(secret, identity, host_id, artifacts)
+            content += (
+                f'<form method="post" action="?{submit}">'
+                f'<input type="hidden" name="csrf" value="{token}">'
+                '<button type="submit">Stage deployment</button></form>'
+            )
     return content, "200 OK"
+
+
+def _stage_deployment(config, host_id, environ, body, identity):
+    def page(content, status):
+        return _html_response("Stage deployment", content, status, public=False, identity=identity, config=config)
+
+    if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
+        return page("<p>Host and catalog read access are required.</p>", "403 Forbidden")
+    if environ.get("REQUEST_METHOD", "GET") != "POST":
+        response = page("<p>This action requires POST.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", "POST"),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Staging requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if len(body) > HOST_FORM_LIMIT:
+        return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("<p>Submit the URL-encoded staging form.</p>", "415 Unsupported Media Type")
+    try:
+        fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=1)
+        if set(fields) != {"csrf"} or len(fields["csrf"]) != 1 or not re.fullmatch(r"[0-9a-f]{64}", fields["csrf"][0]):
+            raise ValueError
+        token = fields["csrf"][0]
+    except (ValueError, UnicodeError):
+        return page("<p>The staging form is invalid.</p>", "400 Bad Request")
+    catalogs, findings = _validated_catalog_snapshot(config)
+    host = next((item for item in catalogs["hosts"] if item["id"] == host_id), None)
+    if not host:
+        return page("<p>The selected host was not found.</p>", "404 Not Found")
+    review = html.escape(urlencode({"action": "deployment_review", "host_id": host_id}), quote=True)
+    step = "Recheck proposed files and destinations"
+    try:
+        plan = _deployment_plan(config, host, catalogs, findings)
+        artifacts = _deployment_manifest(plan)
+        if not hmac.compare_digest(token, _deployment_review_token(secret, identity, host_id, artifacts)):
+            return page(f'<p>The deployment changed since review. <a href="?{review}">Review again</a>.</p>', "409 Conflict")
+        root = config.generated_output_dir
+        if not os.path.isabs(root) or any(
+            _inside(root, path) or _inside(path, root)
+            for path in (config.tftp_root, config.kickstart_root, config.ansible_root, config.backup_dir, config.lock_dir,
+                         *(item["target"] for item in artifacts))
+        ):
+            raise CatalogError("GENERATED_OUTPUT_DIR must be separate from live destinations and provisioning roots.")
+        revision = uuid.uuid4().hex
+        event_id = str(uuid.uuid4())
+        manifest = {
+            "revision": revision, "host_id": host_id, "created_by": identity.username,
+            "created_at": datetime.now(timezone.utc).isoformat(), "audit_event_id": event_id,
+            "source_revision": _host_catalog_revision(json.dumps(
+                [(item["kind"], item["target"], item["sha256"]) for item in artifacts]
+            ).encode("utf-8")),
+            "validation": {"candidate_checks": "passed"}, "artifacts": artifacts,
+        }
+        step = "Open the audit log"
+        with _open_host_audit(config) as audit:
+            _host_edit_audit(audit, identity, event_id, host_id, "prepared", "deployment_stage")
+            step = "Write the staged revision"
+            temporary = tempfile.mkdtemp(prefix=".deployment-", dir=root)
+            try:
+                for filename, content in [
+                    *((item["file"], row.content) for item, row in zip(artifacts, plan)),
+                    ("manifest.json", json.dumps(manifest, indent=2).encode("utf-8")),
+                ]:
+                    with open(os.path.join(temporary, filename), "wb") as stream:
+                        stream.write(content)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                descriptor = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                os.rename(temporary, os.path.join(root, f"deployment-{revision}"))
+                temporary = None
+                descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+            finally:
+                if temporary is not None:
+                    shutil.rmtree(temporary)
+            step = "Record the staged revision in the audit log"
+            _host_edit_audit(audit, identity, event_id, host_id, "saved", "deployment_stage")
+    except CatalogError as error:
+        return page(f'<p role="alert">{html.escape(str(error))}</p><p><a href="?{review}">Review deployment</a></p>', "400 Bad Request")
+    except OSError as error:
+        return page("<p>Staging could not be confirmed. Check the generated-output directory and audit log.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
+    query = urlencode({"action": "deployment_review", "host_id": host_id, "revision": revision})
+    return Response("303 See Other", (("Location", f"?{query}"), ("Cache-Control", "no-store")), b"")
 
 
 def _publish_inventory(action, environ, body, config, identity):
@@ -4286,8 +4454,13 @@ def dispatch(
         if environ.get("REQUEST_METHOD", "GET") != "GET":
             response = _html_response(title, "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
             return replace(response, headers=response.headers + (("Allow", "GET"),))
-        content, status = _deployment_review(active, _query_value(params, "host_id"))
+        content, status = _deployment_review(
+            active, _query_value(params, "host_id"), identity,
+            environ.get("PROVMANAGER_CSRF_SECRET", ""), _query_value(params, "revision"),
+        )
         return _html_response(title, content, status, public=False, identity=identity, config=active)
+    if action == "deployment_stage":
+        return _stage_deployment(active, _query_value(params, "host_id"), environ, body, identity)
     if action in CATALOG_ACTIONS:
         title, path_field, _sort_field, _columns = CATALOG_ACTIONS[action]
         can_validate = "preview" in identity.capabilities

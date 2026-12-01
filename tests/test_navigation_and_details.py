@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Role-aware navigation and read-only record detail tests."""
 
+import hashlib
+import json
 import re
 from errno import EACCES
 from dataclasses import replace
@@ -639,6 +641,80 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     assert target.stat().st_mode & 0o777 == 0o644
     assert audit.read_bytes().count(b'"action": "boot_publish_submit"') == 4
     assert b"already matches" in request("boot_publish").body
+
+
+def test_stage_coordinated_deployment_writes_only_the_revision(tmp_path: Path, monkeypatch) -> None:
+    directories = {name: tmp_path / name for name in ("efi", "kickstart", "ansible", "locks", "backups", "generated")}
+    for directory in directories.values():
+        directory.mkdir()
+    boot = directories["efi"] / "boot.template"
+    boot.write_text("# {{ hostname }}\n", encoding="utf-8")
+    kickstart = directories["kickstart"] / "setup.template"
+    kickstart.write_text("# setup\n", encoding="utf-8")
+    dhcp = tmp_path / "dhcp-hosts.conf"
+    dhcp.write_bytes(b"# previous DHCP\n")
+    inventory = directories["ansible"] / "hosts.yml"
+    inventory.write_bytes(b"# previous inventory\n")
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    config = replace(
+        _config(tmp_path), tftp_root=str(directories["efi"]), kickstart_root=str(directories["kickstart"]),
+        ansible_root=str(directories["ansible"]), generated_output_dir=str(directories["generated"]),
+        lock_dir=str(directories["locks"]), backup_dir=str(directories["backups"]), dhcp_hosts_file=str(dhcp),
+        inventory_output_file=str(inventory), audit_log_file=str(audit),
+    )
+    host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready", "installer_id": "i",
+            "boot_template_id": "boot", "kickstart_template_id": "ks", "provisioning_interface": "eno1",
+            "interfaces": {"eno1": {"mac_address": "02:00:00:00:00:01", "ipv4_address": "192.0.2.10"}}}
+    catalogs = {
+        "hosts": [host], "roles": [],
+        "installers": [{"id": "i", "kickstart_path": "https://example.test/ks/{{ short_hostname }}.cfg"}],
+        "templates": [
+            {"id": "boot", "template_type": "boot", "content_path": str(boot), "allowed_variables": ["hostname"]},
+            {"id": "ks", "template_type": "kickstart", "content_path": str(kickstart)},
+        ],
+    }
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: (catalogs, []))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+
+    def request(action, method="GET", body=b"", identity=admin):
+        return dispatch(
+            {"QUERY_STRING": action, "REMOTE_USER": identity.username, "REQUEST_METHOD": method,
+             "CONTENT_TYPE": "application/x-www-form-urlencoded", "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            body, config, lambda username, active: identity,
+        )
+
+    def confirmation():
+        reviewed = request("action=deployment_review&host_id=h")
+        assert b">Stage deployment</button>" in reviewed.body
+        token = re.search(rb'name="csrf" value="([0-9a-f]+)"', reviewed.body)[1].decode()
+        return urlencode({"csrf": token}).encode()
+
+    submit = "action=deployment_stage&host_id=h"
+    stale = confirmation()
+    assert request(submit).status == "405 Method Not Allowed"
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+    assert request(submit, "POST", stale, viewer).status.startswith("403")
+    dhcp.write_bytes(b"# external edit\n")
+    assert request(submit, "POST", stale).status.startswith("409")
+    assert not list(directories["generated"].iterdir()) and not audit.read_bytes()
+    staged = request(submit, "POST", confirmation())
+    assert staged.status == "303 See Other"
+    revision_dir, = directories["generated"].iterdir()
+    assert revision_dir.stat().st_mode & 0o777 == 0o700
+    manifest = json.loads((revision_dir / "manifest.json").read_bytes())
+    assert manifest["host_id"] == "h" and manifest["created_by"] == "admin"
+    assert manifest["validation"] == {"candidate_checks": "passed"}
+    artifacts = {artifact["kind"]: artifact for artifact in manifest["artifacts"]}
+    assert set(artifacts) == {"boot", "kickstart", "dhcp", "inventory"}
+    for artifact in artifacts.values():
+        assert hashlib.sha256((revision_dir / artifact["file"]).read_bytes()).hexdigest() == artifact["sha256"]
+    assert artifacts["dhcp"]["target_revision"]["sha256"] == hashlib.sha256(dhcp.read_bytes()).hexdigest()
+    assert dhcp.read_bytes() == b"# external edit\n" and inventory.read_bytes() == b"# previous inventory\n"
+    assert not Path(artifacts["boot"]["target"]).exists() and not Path(artifacts["kickstart"]["target"]).exists()
+    assert audit.read_bytes().count(b'"action": "deployment_stage"') == 2
+    location = dict(staged.headers)["Location"]
+    assert b"staged successfully" in request(location[1:]).body
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
