@@ -136,6 +136,11 @@ DETAIL_ACTIONS = {
     "template_view": ("templates", "Template"),
 }
 
+CATALOG_ADD_LINKS = {
+    "hosts": ("host_create", "Add host"),
+    "installers": ("installer_create", "Add installer"),
+}
+
 SEARCH_FIELDS = {
     "hosts": ("hostname", "description", "ipv4_address", "ipv6_address", "mac_addresses", "tags"),
     "installers": ("name", "description", "os_family", "os_version", "architecture", "source_type"),
@@ -1978,7 +1983,7 @@ def _host_list_record(record: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[str, List[str]], config: Config, finding_counts: Optional[Mapping[str, int]] = None, can_add_host: bool = False) -> str:
+def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[str, List[str]], config: Config, finding_counts: Optional[Mapping[str, int]] = None, can_add_record: bool = False) -> str:
     title, _path_field, sort_field, columns = CATALOG_ACTIONS[action]
     if action == "hosts":
         records = [_host_list_record(record) for record in records]
@@ -2069,8 +2074,9 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
     )
     summary = '<div class="list-summary"><span>{} matching record(s)</span>{}</div>'.format(len(sorted_records), page_controls)
     footer = page_controls
-    if can_add_host:
-        footer = '<div class="list-summary"><a href="?action=host_create">Add host</a>{}</div>'.format(page_controls)
+    if can_add_record and action in CATALOG_ADD_LINKS:
+        create_action, label = CATALOG_ADD_LINKS[action]
+        footer = f'<div class="list-summary"><a href="?action={create_action}">{label}</a>{page_controls}</div>'
     return '{}{}<table><thead><tr>{}</tr></thead><tbody>{}</tbody></table>{}'.format(
         _catalog_status_controls(action, params), summary, headings, rows, footer
     )
@@ -2474,13 +2480,13 @@ def _validate_dhcp_candidate(config: Config, content: bytes) -> None:
         raise CatalogError(f"ISC DHCP validation could not {step} ({reason}). The managed include was not changed.") from error
 
 
-def _publish_error_detail(config: Config, step: str, error: OSError) -> str:
+def _file_error_detail(config: Config, step: str, error: OSError) -> str:
     if not config.publish_verbose:
         return ""
     reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
     paths = [os.fsdecode(path) for path in (error.filename, error.filename2) if path is not None]
     location = " (" + " → ".join(paths) + ")" if paths else ""
-    return f'<h2>Publishing diagnostics</h2><pre>{html.escape(f"{step}: {reason}{location}")}</pre>'
+    return f'<h2>File operation diagnostics</h2><pre>{html.escape(f"{step}: {reason}{location}")}</pre>'
 
 
 def _dhcp_include_target(config: Config) -> str:
@@ -2656,7 +2662,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
         return page(f'<p role="alert">{html.escape(str(error))}</p><p><a href="?action=apply">Review DHCP reservations</a></p>', "400 Bad Request")
     except OSError as error:
         return page("<p>The DHCP update could not be confirmed. Check the include and audit log before reloading DHCP.</p>"
-                    + _publish_error_detail(config, step, error), "500 Internal Server Error")
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
     return Response("303 See Other", (("Location", "?action=apply&result=applied"), ("Cache-Control", "no-store")), b"")
 
 
@@ -2784,7 +2790,7 @@ def _publish_inventory(action, environ, body, config, identity):
         return page(f'<p role="alert">{html.escape(str(error))}</p>', "400 Bad Request")
     except OSError as error:
         return page("<p>Inventory publishing could not be confirmed. Check the target, backup, and audit log.</p>"
-                    + _publish_error_detail(config, step, error), "500 Internal Server Error")
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
     return Response("303 See Other", (("Location", "?action=preview&result=inventory_published"), ("Cache-Control", "no-store")), b"")
 
 
@@ -3073,7 +3079,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
         return page(f'<p role="alert">{html.escape(str(error))}</p>', "400 Bad Request")
     except OSError as error:
         return page("<p>Publishing could not be confirmed. Check the target, backup and lock directories, and audit log.</p>"
-                    + _publish_error_detail(config, step, error), "500 Internal Server Error")
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
     location = f"?{detail_query}&result={kind}_published"
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
@@ -3209,9 +3215,12 @@ def _installer_editor(action, environ, body, record_id, config, identity):
         return page("<p>The installer form could not be verified.</p>", "403 Forbidden")
     values = {name: fields[name][0].strip() if name != "description" else fields[name][0] for name in labels}
     event_id = str(uuid.uuid4())
+    step = f"Open the audit log at {config.audit_log_file}"
     try:
         with _open_host_audit(config, target) as audit:
             def prepare(payload):
+                nonlocal step
+                step = "Validate the updated installer catalog"
                 if os.stat(target, follow_symlinks=False).st_nlink != 1:
                     raise CatalogError("The installer catalog must have only one link.")
                 document = _parse_catalog_document(payload)
@@ -3250,17 +3259,22 @@ def _installer_editor(action, environ, body, record_id, config, identity):
                     }
                     if downstream - previous:
                         raise CatalogError("This edit introduces validation errors on a dependent host or template.")
+                step = "Write the installer audit record"
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared", submit)
+                step = f"Replace the installer catalog at {target}"
                 return updated
 
+            step = f"Lock and read the installer catalog at {target}"
             _replace_managed_file(target, config.lock_dir, "installers.yaml.lock", revision, prepare, "installer catalog")
+            step = "Record the completed installer save"
             _host_edit_audit(audit, identity, event_id, record_id, "saved", submit)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(reload_url, quote=True)}">Reload form</a>.</p>', "409 Conflict")
     except CatalogError as error:
         return page(form(values, revision, str(error)), "400 Bad Request")
-    except OSError:
-        return page("<p>The save could not be confirmed. Check the installer catalog and audit log before retrying.</p>", "500 Internal Server Error")
+    except OSError as error:
+        return page("<p>The save could not be confirmed. Check the installer catalog and audit log before retrying.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
     return Response("303 See Other", (("Location", detail_url), ("Cache-Control", "no-store")), b"")
 
 
@@ -3320,9 +3334,11 @@ def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record
     ):
         return page("<p>The confirmation could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     event_id = str(uuid.uuid4())
+    step = f"Open the audit log at {config.audit_log_file}"
     try:
         with _open_host_audit(config) as audit:
             def prepare(payload):
+                nonlocal step
                 document = _parse_catalog_document(payload)
                 record = next((item for item in document["records"] if item["id"] == record_id), None)
                 if record is None:
@@ -3337,20 +3353,26 @@ def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record
                     updated_at=datetime.now(timezone.utc).isoformat(), updated_by=identity.username,
                 )
                 updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
+                step = "Write the host lifecycle audit record"
                 _host_edit_audit(audit, identity, event_id, record_id, "prepared", action)
+                step = f"Replace the host catalog at {config.hosts_file}"
                 return updated
 
+            step = f"Lock and read the host catalog at {config.hosts_file}"
             _save_host_catalog(config, revision, prepare)
             try:
                 _host_edit_audit(audit, identity, event_id, record_id, "saved", action)
-            except OSError:
-                return page("<p>The host was saved, but its audit completion could not be recorded.</p>", "500 Internal Server Error")
+            except OSError as error:
+                return page("<p>The host was saved, but its audit completion could not be recorded.</p>"
+                            + _file_error_detail(config, "Record the completed host lifecycle change", error),
+                            "500 Internal Server Error")
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(action_url, quote=True)}">Reload confirmation</a>.</p>', "409 Conflict")
     except CatalogError as error:
         return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
-    except OSError:
-        return page("<p>The save could not be confirmed. Check the host catalog and audit log before retrying.</p>", "500 Internal Server Error")
+    except OSError as error:
+        return page("<p>The save could not be confirmed. Check the host catalog and audit log before retrying.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
     result = "retired" if retiring else "restored"
     location = f"{detail_url}&result={result}"
     return Response("303 See Other", (("Location", location), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
@@ -3681,10 +3703,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                          interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     event_id = str(uuid.uuid4())
     dhcp_changed = False
+    step = f"Open the audit log at {config.audit_log_file}"
     try:
         with _open_host_audit(config) as audit:
             def prepare(payload):
-                nonlocal dhcp_changed
+                nonlocal dhcp_changed, step
+                step = "Validate the updated host catalog"
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
                 changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
                 aliases = {}
@@ -3750,14 +3774,19 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     before, _, _ = _dhcp_reservations(previous_catalogs["hosts"], previous_findings)
                     after, _, _ = _dhcp_reservations(current_catalogs["hosts"], current_findings)
                     dhcp_changed = before != after
+                step = "Write the host audit record"
                 _host_edit_audit(audit, identity, event_id, target_id, "prepared", submit_action)
+                step = f"Replace the host catalog at {config.hosts_file}"
                 return updated
 
+            step = f"Lock and read the host catalog at {config.hosts_file}"
             _save_host_catalog(config, revision, prepare)
             try:
                 _host_edit_audit(audit, identity, event_id, target_id, "saved", submit_action)
-            except OSError:
-                return page("<p>The host was saved, but its audit completion could not be recorded.</p>", "500 Internal Server Error")
+            except OSError as error:
+                return page("<p>The host was saved, but its audit completion could not be recorded.</p>"
+                            + _file_error_detail(config, "Record the completed host save", error),
+                            "500 Internal Server Error")
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{html.escape(edit_url, quote=True)}">Reload edit form</a>.</p>', "409 Conflict")
     except MissingHostTemplateValues as error:
@@ -3768,8 +3797,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     except CatalogError as error:
         return page(form(hostname, description, tags, roles, references, revision,
                          str(error), interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
-    except OSError:
-        return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>", "500 Internal Server Error")
+    except OSError as error:
+        return page("<p>The save could not be confirmed. Reload the host and check the catalog and audit log before retrying.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
     location = f"{detail_url}&result=dhcp_update" if dhcp_changed else detail_url
     return Response("303 See Other", (("Location", location), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
 
@@ -3852,10 +3882,12 @@ def dispatch(
             for finding in findings:
                 if finding.catalog == action:
                     finding_counts[finding.record_id] = finding_counts.get(finding.record_id, 0) + 1
-        can_add_host = action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32
-        content = _catalog_table(action, records, params, active, finding_counts, can_add_host)
-        if action == "installers" and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
-            content += '<p><a href="?action=installer_create">Add installer</a></p>'
+        add_link = CATALOG_ADD_LINKS.get(action)
+        can_add_record = (
+            add_link is not None and ACTION_CAPABILITIES[add_link[0]] in identity.capabilities
+            and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32
+        )
+        content = _catalog_table(action, records, params, active, finding_counts, can_add_record)
         if action == "hosts" and can_validate:
             content = '<p><a href="?action=dhcp_preview">DHCP preview</a></p>' + content
         if action == "roles" and {"preview", "hosts_read"}.issubset(identity.capabilities):

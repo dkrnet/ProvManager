@@ -13,7 +13,7 @@ DHCP_CONFIG_FILE=/etc/dhcp/dhcpd.conf
 DHCP_HOSTS_FILE=/etc/dhcp/provmanager-hosts.conf
 # Required for direct DHCP Apply. Set the absolute path to ISC dhcpd.
 DHCP_VALIDATOR_FILE=
-# Show publishing diagnostics and retain rejected DHCP configurations for troubleshooting.
+# Show file-save diagnostics and retain rejected DHCP configurations for troubleshooting.
 PUBLISH_VERBOSE=false
 KICKSTART_ROOT=/data/provisioning/kickstart/
 ANSIBLE_ROOT=/data/provisioning/ansible/

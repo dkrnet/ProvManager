@@ -54,12 +54,12 @@ def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path
     admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
     viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
 
-    def request(action, method="GET", record_id="", data=None, identity=admin):
+    def request(action, method="GET", record_id="", data=None, identity=admin, active=config):
         return dispatch(
             {"QUERY_STRING": urlencode({"action": action, "id": record_id}), "REMOTE_USER": identity.username,
              "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
              "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
-            urlencode(data or {}).encode(), config, lambda username, active: identity,
+            urlencode(data or {}).encode(), active, lambda username, current: identity,
         )
 
     def confirmation(response):
@@ -69,7 +69,11 @@ def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path
             for field in ("revision", "csrf")
         }
 
-    assert b"Add installer" in request("installers").body
+    assert (
+        b'</table><div class="list-summary"><a href="?action=installer_create">Add installer</a>'
+        b'<form class="pagination"'
+    ) in request("installers").body
+    assert b"Add installer" not in request("installers", identity=viewer).body
     assert request("installer_create", identity=viewer).status.startswith("403")
     create = request("installer_create")
     record_id = re.search(rb'action=installer_create_submit&amp;id=([0-9a-f-]+)', create.body)[1].decode()
@@ -81,6 +85,13 @@ def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path
     }
     assert request("installer_create_submit", record_id=record_id).status.startswith("405")
     assert request("installer_create_submit", "POST", record_id, {**fields, "csrf": "0" * 64}).status.startswith("403")
+    missing_audit = replace(config, audit_log_file=str(tmp_path / "missing.log"))
+    quiet = request("installer_create_submit", "POST", record_id, fields, active=missing_audit)
+    verbose = request("installer_create_submit", "POST", record_id, fields, active=replace(missing_audit, publish_verbose=True))
+    assert quiet.status == verbose.status == "500 Internal Server Error"
+    assert b"File operation diagnostics" not in quiet.body
+    assert b"File operation diagnostics" in verbose.body and b"Open the audit log" in verbose.body
+    assert b"No such file or directory" in verbose.body
     invalid = request("installer_create_submit", "POST", record_id, {**fields, "kernel_path": "/vmlinuz"})
     assert invalid.status.startswith("400") and b"kernel path must be relative" in invalid.body
     assert catalog.read_bytes() == original and not audit.read_bytes()
@@ -354,7 +365,7 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
         quiet = request("kickstart_publish_submit", "POST", reviewed)
         verbose = request("kickstart_publish_submit", "POST", reviewed, active=replace(config, publish_verbose=True))
     assert quiet.status == verbose.status == "500 Internal Server Error"
-    assert b"Publishing diagnostics" not in quiet.body
+    assert b"File operation diagnostics" not in quiet.body
     assert b"Lock and read the Kickstart target: Permission denied" in verbose.body
     assert str(target).encode() in verbose.body
     source.write_text("# changed {{ hostname }}\n", encoding="utf-8")
