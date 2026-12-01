@@ -3132,7 +3132,10 @@ def _inventory_status(config, catalogs, findings) -> str:
 
 def _deployment_history(config, params):
     selected = _query_value(params, "status")
-    choices = {"": "All", "staged": "Staged", "applied": "Applied", "unavailable": "Unable to check"}
+    choices = {
+        "": "All", "staged": "Staged", "applied": "Applied", "recovery": "Apply pending or interrupted",
+        "unavailable": "Unable to check",
+    }
     if selected not in choices:
         return "<p>Choose a valid deployment status.</p>", "400 Bad Request"
     root = config.generated_output_dir
@@ -3176,7 +3179,11 @@ def _deployment_history(config, params):
                         raise ValueError
                     status = "applied"
                 except FileNotFoundError:
-                    pass
+                    try:
+                        if _deployment_recovery_record(entry.path, revision) is not None:
+                            status = "recovery"
+                    except (CatalogError, OSError):
+                        status = "unavailable"
                 except (CatalogError, OSError, ValueError, RecursionError):
                     status = "unavailable"
                     applied = None
@@ -3553,6 +3560,55 @@ def _rollback_deployment(attempted):
     return failed
 
 
+def _deployment_recovery_record(directory, revision):
+    try:
+        payload = _read_managed_output(os.path.join(directory, "pending.json"), "deployment recovery record", 65537)
+    except FileNotFoundError:
+        return None
+    try:
+        record = json.loads(payload)
+        if (
+            len(payload) > 65536 or not isinstance(record, dict) or record.get("revision") != revision
+            or not isinstance(record.get("files"), list) or not 1 <= len(record["files"]) <= 4
+        ):
+            raise ValueError
+        for item in record["files"]:
+            if (
+                not isinstance(item, dict)
+                or any(not isinstance(item.get(key), str) or not item[key].isprintable()
+                       for key in ("target", "proposed_sha256"))
+                or item.get("backup") is not None and (
+                    not isinstance(item["backup"], str) or not item["backup"].isprintable()
+                )
+            ):
+                raise ValueError
+        return record
+    except (ValueError, RecursionError) as error:
+        raise CatalogError("The deployment recovery record is invalid. Inspect the revision directory before retrying.") from error
+
+
+def _deployment_recovery_notice(record):
+    rows = []
+    for item in record["files"]:
+        backup = f'<code>{html.escape(item["backup"])}</code>' if item.get("backup") else "Destination did not exist"
+        target = html.escape(item["target"])
+        rows.append(f"<li><code>{target}</code> · {backup}</li>")
+    return (
+        '<p role="alert">This Apply is in progress or was interrupted. Verify the live files and backups before retrying.</p>'
+        '<h2>Recovery files</h2><ul>' + "".join(rows) + '</ul>'
+        '<p><a href="?action=deployment_history">Deployment history</a></p>'
+    )
+
+
+def _clear_deployment_recovery(path):
+    os.unlink(path)
+    directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def _apply_staged_deployment(action, revision, environ, body, config, identity):
     title = "Apply staged deployment"
 
@@ -3573,6 +3629,7 @@ def _apply_staged_deployment(action, revision, environ, body, config, identity):
     directory = os.path.join(config.generated_output_dir, f"deployment-{revision}")
     manifest_path = os.path.join(directory, "manifest.json")
     result_path = os.path.join(directory, "applied.json")
+    pending_path = os.path.join(directory, "pending.json")
     step = "Read the staged manifest"
     try:
         if os.path.islink(directory):
@@ -3596,6 +3653,9 @@ def _apply_staged_deployment(action, revision, environ, body, config, identity):
                     f'<p role="status">Deployment revision <code>{revision}</code> applied successfully.</p>'
                     '<p>Reload DHCP manually if reservations changed.</p><p><a href="?action=operations">Operations</a></p>'
                 )
+            pending = _deployment_recovery_record(directory, revision)
+            if pending is not None:
+                return page(_deployment_recovery_notice(pending))
             plan = _deployment_apply_plan(config, revision, manifest)
             items = "".join(
                 f'<li>{row.label} <code>{html.escape(row.target)}</code> ({row.status})</li>' for row in plan
@@ -3625,6 +3685,9 @@ def _apply_staged_deployment(action, revision, environ, body, config, identity):
             result, _ = _managed_file_snapshot(result_path, "deployment result", create=True)
             if result is not None:
                 raise HostCatalogConflict("This revision was already applied.")
+            pending = _deployment_recovery_record(directory, revision)
+            if pending is not None:
+                return page(_deployment_recovery_notice(pending), "409 Conflict")
             if _read_managed_output(manifest_path, "deployment manifest", 32768) != payload:
                 raise HostCatalogConflict("The staged manifest changed. Review it again.")
             step = "Recheck the staged files and live destinations"
@@ -3645,10 +3708,25 @@ def _apply_staged_deployment(action, revision, environ, body, config, identity):
             event_id = str(uuid.uuid4())
             step = "Open the audit log and back up live destinations"
             with _open_host_audit(config) as audit:
-                for row, _, previous, _ in changes:
+                recovery_files = []
+                for row, _, previous, mode in changes:
+                    backup_file = None
                     if previous is not None:
-                        _backup_published_file(config, row.kind, row.target, previous, row.content, manifest["host_id"], identity.username)
+                        backup_file = _backup_published_file(
+                            config, row.kind, row.target, previous, row.content, manifest["host_id"], identity.username
+                        )
+                    recovery_files.append({
+                        "target": row.target, "backup": backup_file, "previous": row.baseline,
+                        "proposed_sha256": _host_catalog_revision(row.content), "proposed_mode": mode,
+                    })
                 _host_edit_audit(audit, identity, event_id, revision, "prepared", action)
+                if changes:
+                    step = "Record deployment recovery information"
+                    recovery = {"revision": revision, "actor": identity.username, "audit_event_id": event_id,
+                                "started_at": datetime.now(timezone.utc).isoformat(), "files": recovery_files}
+                    _install_managed_file(
+                        pending_path, "deployment recovery record", None, json.dumps(recovery).encode("utf-8"), 0o600
+                    )
                 attempted = []
                 try:
                     for row, original, previous, mode in changes:
@@ -3660,6 +3738,8 @@ def _apply_staged_deployment(action, revision, environ, body, config, identity):
                     outcome = "rollback_incomplete" if failed else "rolled_back"
                     try:
                         _host_edit_audit(audit, identity, event_id, revision, outcome, action)
+                        if not failed:
+                            _clear_deployment_recovery(pending_path)
                     except OSError:
                         pass
                     detail = (
@@ -3677,6 +3757,8 @@ def _apply_staged_deployment(action, revision, environ, body, config, identity):
                     if row.kind in ("boot", "kickstart"):
                         _record_publication(config, row.kind, manifest["host_id"], identity.username, row.target, row.locator, row.content)
                 _host_edit_audit(audit, identity, event_id, revision, "saved", action)
+                if changes:
+                    _clear_deployment_recovery(pending_path)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))}</p><p><a href="?action=deployment_review">Review deployment</a></p>', "409 Conflict")
     except CatalogError as error:
@@ -4101,6 +4183,7 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
     except OSError:
         shutil.rmtree(directory)
         raise
+    return os.path.join(directory, previous_name)
 
 
 def _ready_catalog_dependents(catalog, record_id, catalogs):

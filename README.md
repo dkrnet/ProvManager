@@ -278,6 +278,25 @@ see when it was staged or applied and by whom, and reopen its review later.
 The CGI account needs read access to the revision directories under
 `GENERATED_OUTPUT_DIR`.
 
+#### Recover an interrupted Apply
+
+An Apply writes `pending.json` in the revision directory before changing
+live files. If the request stops before Apply or rollback completes,
+Deployment history shows **Apply pending or interrupted**. Open the revision
+to see the destinations and backup locations. ProvManager blocks retrying
+that revision while the recovery record exists.
+
+Wait for any active Apply request to finish, then pause other publishing
+operations while you investigate. Compare the live files with the previous
+and proposed SHA-256 values in `pending.json`. To roll back, restore a
+changed destination from its listed backup. For a destination that did not
+previously exist, remove the new file only after verifying it matches the
+recorded proposed checksum. Investigate any other difference before
+overwriting it. Restore the recorded owner, group, and mode, and verify
+SELinux labels. Once all destinations match the previous state, archive the
+recovery record outside the revision directory and stage a fresh review.
+Keep DHCP reload manual.
+
 ### Browse the audit log
 
 Application Admins and Application Auditors can open **Audit Log** to see

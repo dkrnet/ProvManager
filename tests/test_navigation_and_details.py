@@ -881,6 +881,33 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     validations = []
     monkeypatch.setattr(provmanager, "_validate_dhcp_candidate", lambda active, content: validations.append(content))
     install = provmanager._install_managed_file
+
+    class InterruptedApply(BaseException):
+        pass
+
+    with monkeypatch.context() as patch:
+        def interrupt_apply(target, label, original, content, mode):
+            if target == artifacts["kickstart"]["target"]:
+                raise InterruptedApply
+            return install(target, label, original, content, mode)
+
+        patch.setattr(provmanager, "_install_managed_file", interrupt_apply)
+        with pytest.raises(InterruptedApply):
+            request(apply, "POST", apply_body)
+    pending = revision_dir / "pending.json"
+    recovery = json.loads(pending.read_bytes())
+    assert pending.stat().st_mode & 0o777 == 0o600
+    assert recovery["revision"] == revision and len(recovery["files"]) == 4
+    by_target = {item["target"]: item for item in recovery["files"]}
+    assert Path(by_target[str(dhcp)]["backup"]).read_bytes() == b"# external edit\n"
+    assert by_target[artifacts["boot"]["target"]]["backup"] is None
+    assert Path(artifacts["boot"]["target"]).read_bytes() == expected_boot
+    assert b"Apply pending or interrupted" in request(history + "&status=recovery").body
+    assert b"Recovery files" in request(review).body
+    assert request(apply, "POST", apply_body).status.startswith("409")
+    Path(artifacts["boot"]["target"]).unlink()
+    pending.unlink()
+
     with monkeypatch.context() as patch:
         def fail_dhcp_write(target, label, original, content, mode):
             if target == str(dhcp):
@@ -893,6 +920,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert inventory.read_bytes() == b"# previous inventory\n" and dhcp.read_bytes() == b"# external edit\n"
     assert not Path(artifacts["boot"]["target"]).exists() and not Path(artifacts["kickstart"]["target"]).exists()
     assert not (revision_dir / "applied.json").exists()
+    assert not pending.exists()
     assert b'"outcome": "rolled_back"' in audit.read_bytes()
 
     applied = request(apply, "POST", apply_body)
@@ -900,10 +928,11 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     for item in artifacts.values():
         assert Path(item["target"]).read_bytes() == (revision_dir / item["file"]).read_bytes()
     assert Path(artifacts["boot"]["target"]).stat().st_mode & 0o777 == 0o644
-    assert validations == [dhcp.read_bytes()] * 2
+    assert validations == [dhcp.read_bytes()] * 3
     assert b"applied successfully" in request(review).body
     assert request(apply, "POST", apply_body).status.startswith("409")
     assert (revision_dir / "applied.json").is_file()
+    assert not pending.exists()
     index = request(history + "&status=applied")
     assert b"build.example</a></td><td>Applied</td>" in index.body
     assert index.body.count(b'<input type="hidden" name="status" value="applied">') == 2
