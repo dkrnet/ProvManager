@@ -4908,7 +4908,7 @@ def _publication_dashboard(config, catalogs, findings, identity):
     if not rows:
         return heading + "<p>No host publications have been recorded.</p>", 0
     return (
-        heading + f"<details><summary>{len(rows) - issues} current · {issues} needing attention</summary>"
+        heading + f'<details{" open" if issues else ""}><summary>{len(rows) - issues} current · {issues} needing attention</summary>'
         + "<p>File status compares the published files with the output from current host settings and templates.</p>"
         + '<table aria-label="Published host files"><thead><tr><th scope="col">Host</th>'
         '<th scope="col">File</th><th scope="col">Published path</th><th scope="col">Status</th>'

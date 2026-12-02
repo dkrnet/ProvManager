@@ -782,9 +782,13 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     assert audit.read_bytes().count(b'"action": "kickstart_publish_submit"') == 4
     saved_record, = tmp_path.glob("published-kickstart-*.json")
     assert b'"host_id": "h"' in saved_record.read_bytes()
-    assert b"<td>Current</td>" in request("operations").body
+    current = request("operations").body
+    assert b"<td>Current</td>" in current
+    assert "<details><summary>1 current · 0 needing attention</summary>".encode() in current
     target.write_bytes(b"# external edit\n")
-    assert b"Published file changed" in request("operations").body
+    changed = request("operations").body
+    assert b"Published file changed" in changed
+    assert "<details open><summary>0 current · 1 needing attention</summary>".encode() in changed
     target.unlink()
     assert b"Published file missing" in request("operations").body
     target.write_bytes(b"# replacement\n")
