@@ -235,7 +235,7 @@ are recorded in the audit log.
 
 ### Save a host configuration checkpoint
 
-Open a host's details and select **Preview configuration** under
+Open a host's details and select **Create checkpoint** under
 **Configuration checkpoints**. The preview shows the rendered UEFI boot and
 Kickstart files, the host's DHCP reservation, and its Ansible inventory entry
 with group memberships. If all four outputs are available, users with

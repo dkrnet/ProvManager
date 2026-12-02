@@ -68,7 +68,7 @@ The same template works on another host whose `storage` alias points to
 To assign both a Kickstart and a boot template to a host, use
 `kickstart_template_id: rocky-ks` and `boot_template_id: rocky-boot`.
 Each ID must refer to a template with the matching `template_type`.
-Select **Preview configuration** on the host details page to preview both.
+Select **Create checkpoint** on the host details page to preview both.
 
 Hosts may declare `inventory_groups: [web, linux]` to join Ansible groups in the
 inventory preview. Use unique, case-sensitive identifiers made of ASCII letters,

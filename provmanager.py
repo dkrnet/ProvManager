@@ -4123,14 +4123,17 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
     host_id = host["id"]
     base = urlencode({"action": "host_view", "id": host_id})
     content = '<h2 id="configuration-checkpoints">Configuration checkpoints</h2>'
-    content += f'<p><a href="?{html.escape(base + "&checkpoint_preview=1")}#configuration-checkpoints">Preview configuration</a></p>'
+    creating = _query_value(params, "checkpoint_preview") == "1"
+    if not creating:
+        content += f'<p><a href="?{html.escape(base + "&checkpoint_preview=1")}#configuration-checkpoints">Create checkpoint</a></p>'
     revision = _query_value(params, "checkpoint")
     try:
         root = _checkpoint_root(config)
         storage_error = ""
     except CatalogError as error:
         storage_error = str(error)
-    if _query_value(params, "checkpoint_preview") == "1":
+    if creating:
+        cancel = f'<a href="?{html.escape(base)}">Cancel</a>'
         outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
         content += _checkpoint_preview(outputs, errors)
         if "generate" in identity.capabilities and not errors and len(secret) >= 32 and not storage_error:
@@ -4147,8 +4150,12 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
                     '<input id="checkpoint-name" name="name" maxlength="120" required>'
                     '<label for="checkpoint-description">Description</label>'
                     '<textarea id="checkpoint-description" name="description" maxlength="2000"></textarea>'
-                    '<p><button type="submit">Save checkpoint</button></p></form>'
+                    f'<p><button type="submit">Save checkpoint</button> {cancel}</p></form>'
+
                 )
+                cancel = ""
+        if cancel:
+            content += f"<p>{cancel}</p>"
     if storage_error:
         return content + f"<p>{html.escape(storage_error)}</p>"
     prefix = _checkpoint_prefix(host_id)

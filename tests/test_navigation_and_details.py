@@ -954,6 +954,8 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     audit_before = audit.read_bytes()
     preview = request(preview_action)
     assert b"host build.example {" in preview.body and b"builders:" in preview.body
+    assert b'<a href="?action=host_view&amp;id=h">Cancel</a>' in preview.body
+    assert b">Create checkpoint</a>" in request("action=host_view&id=h").body
     assert b"other.example" not in preview.body
     assert re.search('Retire host</a> · <a href="[^"]+">Validate host</a></p>'.encode(), preview.body)
     viewer_preview = request(preview_action, identity=viewer).body
@@ -1386,7 +1388,7 @@ def test_rendered_template_preview_is_allowlisted_escaped_and_authorized(tmp_pat
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     query = "action=template_preview&host_id=host&template_id=setup"
     detail = _dispatch("action=host_view&id=host", viewer, config).body
-    assert b"Preview configuration" in detail
+    assert b"Create checkpoint" in detail
     assert b"action=template_preview" not in detail
     response = _dispatch(query, viewer, config)
     assert response.status == "200 OK"
@@ -1445,7 +1447,7 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     body = _dispatch("action=host_view&id=host", viewer, config).body
-    assert body.count(b">Preview configuration</a>") == 1
+    assert body.count(b">Create checkpoint</a>") == 1
     assert b"action=template_preview" not in body
     assert b"action=boot_kickstart_preview" not in body
     assert b"must select its template" not in body
