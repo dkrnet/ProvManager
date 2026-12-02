@@ -1104,6 +1104,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert request(restore_submit, "POST", restore_form()).status == "303 See Other"
     assert checkpoint.read_bytes() == checkpoint_before
 
+    assert b">Clone checkpoint</a>" in request(applied_location).body
     revise_link = applied_location + "&checkpoint_revise=1"
     editor = request(revise_link).body
     assert b">Preview revised configuration</button>" in editor

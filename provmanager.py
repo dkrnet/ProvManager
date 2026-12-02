@@ -4272,10 +4272,10 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             if {"generate", "hosts_write"}.issubset(identity.capabilities) and len(secret) >= 32:
                 if _query_value(params, "checkpoint_revise") == "1":
                     token = _checkpoint_draft_token(secret, identity, host_id, revision)
-                    content += '<h3>Revise checkpoint</h3>' + _checkpoint_draft_form(host_id, revision, token, saved["settings"])
+                    content += '<h3>Clone checkpoint</h3>' + _checkpoint_draft_form(host_id, revision, token, saved["settings"])
                 else:
                     query = html.escape(base + "&checkpoint=" + revision + "&checkpoint_revise=1")
-                    content += f'<p><a href="?{query}#configuration-checkpoints">Revise checkpoint</a></p>'
+                    content += f'<p><a href="?{query}#configuration-checkpoints">Clone checkpoint</a></p>'
             if isinstance(parent := saved.get("source"), str) and re.fullmatch(r"[0-9a-f]{32}", parent):
                 query = html.escape(base + "&checkpoint=" + parent)
                 content += f'<p><a href="?{query}#configuration-checkpoints">Source checkpoint</a></p>'
@@ -4369,7 +4369,7 @@ def _save_checkpoint(config, host_id, source, environ, body, identity):
                 content = f'<p role="alert">{html.escape(str(error))}</p>' + _checkpoint_draft_form(
                     host_id, source, token, settings, name, description
                 )
-                return _html_response("Revise checkpoint", content, "400 Bad Request", public=False, identity=identity, config=config)
+                return _html_response("Clone checkpoint", content, "400 Bad Request", public=False, identity=identity, config=config)
             if conflicts:
                 outputs = {}
                 errors = {f"Finding {number}": message for number, message in enumerate(conflicts, 1)}
@@ -4377,7 +4377,7 @@ def _save_checkpoint(config, host_id, source, environ, body, identity):
                 outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
             if preview:
                 content = _checkpoint_draft_preview(identity, secret, host, source, settings, name, description, outputs, errors)
-                return _html_response("Revise checkpoint", content, public=False, identity=identity, config=config)
+                return _html_response("Clone checkpoint", content, public=False, identity=identity, config=config)
         else:
             catalogs, findings = _validated_catalog_snapshot(config)
             host = next((record for record in catalogs["hosts"] if record["id"] == host_id), None)

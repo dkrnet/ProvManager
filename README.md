@@ -239,7 +239,7 @@ change. It shows the full proposed DHCP reservations and Ansible inventory
 using the saved settings for this host and the current settings for every
 other host. Conflicts identify the value and the host that uses it. If
 resolving a conflict requires different host settings, open the saved set
-and select **Revise checkpoint**. Edit the saved host settings in YAML, enter
+and select **Clone checkpoint**. Edit the saved host settings in YAML, enter
 a new name, and preview the revised outputs. Once the checks pass, select
 **Save as new checkpoint**. The new checkpoint links back to its source.
 The draft and save leave the original checkpoint, host catalog, and
