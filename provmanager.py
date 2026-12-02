@@ -4123,6 +4123,8 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
     host_id = host["id"]
     base = urlencode({"action": "host_view", "id": host_id})
     content = '<h2 id="configuration-checkpoints">Configuration checkpoints</h2>'
+    if _query_value(params, "result") == "checkpoint_saved":
+        content += '<p role="status">Checkpoint saved.</p>'
     creating = _query_value(params, "checkpoint_preview") == "1"
     if not creating:
         content += f'<p><a href="?{html.escape(base + "&checkpoint_preview=1")}#configuration-checkpoints">Create checkpoint</a></p>'
@@ -4169,9 +4171,7 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             content += f'<p role="alert">{html.escape(message)}</p>'
         else:
             result = _query_value(params, "result")
-            if result == "checkpoint_saved":
-                content += '<p role="status">Checkpoint saved.</p>'
-            elif result == "checkpoint_renamed":
+            if result == "checkpoint_renamed":
                 content += '<p role="status">Checkpoint renamed.</p>'
             elif result == "checkpoint_applied":
                 content += '<p role="status">Checkpoint applied. Reload DHCP manually if reservations changed.</p>'
@@ -4323,7 +4323,6 @@ def _write_checkpoint(root, audit, identity, host, catalogs, name, description, 
     _host_edit_audit(audit, identity, event_id, host_id, "prepared", "checkpoint_save")
     _install_managed_file(path, "checkpoint", None, payload, 0o600)
     _host_edit_audit(audit, identity, event_id, host_id, "saved", "checkpoint_save")
-    return revision
 
 
 def _checkpoint_for_host_edit(config, host, catalogs, findings):
@@ -4438,14 +4437,14 @@ def _save_checkpoint(config, host_id, source, environ, body, identity):
             return page("The configuration could not be verified. Preview it again before saving.", "409 Conflict")
         with _managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"):
             with _open_host_audit(config) as audit:
-                revision = _write_checkpoint(root, audit, identity, host, catalogs, name, description, settings, outputs, source)
+                _write_checkpoint(root, audit, identity, host, catalogs, name, description, settings, outputs, source)
     except HostCatalogConflict as error:
         return page(str(error), "409 Conflict")
     except CatalogError as error:
         return page(str(error), "400 Bad Request")
     except OSError:
         return page("Checkpoint save could not be confirmed. Check the generated-output directory and audit log.", "500 Internal Server Error")
-    query = urlencode({"action": "host_view", "id": host_id, "checkpoint": revision, "result": "checkpoint_saved"})
+    query = urlencode({"action": "host_view", "id": host_id, "result": "checkpoint_saved"})
     return Response("303 See Other", (("Location", f"?{query}#configuration-checkpoints"), ("Cache-Control", "no-store")), b"")
 
 

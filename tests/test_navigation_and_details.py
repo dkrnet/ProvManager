@@ -983,9 +983,14 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert audit.read_bytes().count(b'"action": "checkpoint_save"') == 2
 
     host["inventory_groups"] = ["changed"]
-    location = dict(saved.headers)["Location"].split("#")[0][1:]
+    destination = dict(saved.headers)["Location"]
+    assert destination == "?action=host_view&id=h&result=checkpoint_saved#configuration-checkpoints"
+    host_detail = request(destination[1:].split("#")[0]).body
+    assert b"Checkpoint saved." in host_detail and b"Checkpoint history" in host_detail
+    assert b">Baseline</a>" in host_detail and b"Saved host settings" not in host_detail
+    revision = json.loads(checkpoint.read_bytes())["revision"]
+    location = f"action=host_view&id=h&checkpoint={revision}"
     reviewed_checkpoint = request(location)
-    assert b"Checkpoint saved." in reviewed_checkpoint.body and b"Checkpoint history" in reviewed_checkpoint.body
     assert b"Known &lt;good&gt; settings" in reviewed_checkpoint.body
     assert b"builders:" in reviewed_checkpoint.body and b"changed:" not in reviewed_checkpoint.body
     assert b"The checkpoint is unavailable." in request(location.replace("id=h&", "id=other&")).body
@@ -1132,7 +1137,10 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     boot.write_bytes(previous_template)
     revised = request(revise_submit, "POST", urlencode(fields).encode())
     assert revised.status == "303 See Other"
-    revised_page = request(dict(revised.headers)["Location"].split("#")[0][1:]).body
+    assert dict(revised.headers)["Location"] == destination
+    revised_history = request(destination[1:].split("#")[0]).body
+    revised_query = re.search(rb'href="\?([^"]+#configuration-checkpoints)">Alternate address</a>', revised_history)[1]
+    revised_page = request(revised_query.decode().replace("&amp;", "&").split("#")[0]).body
     assert b"Source checkpoint" in revised_page and b"fixed-address 192.0.2.12;" in revised_page
     assert checkpoint.read_bytes() == checkpoint_before
     assert all(path.read_bytes() == content for path, content in before_revise.items())
