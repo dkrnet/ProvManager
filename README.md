@@ -287,6 +287,9 @@ ProvManager blocks another checkpoint apply while that record exists.
 
 ### Check provisioning status
 
+After signing in, users with Operations access land on **Operations**.
+Other users land on **Hosts**.
+
 **Operations** puts items that need attention at the top. **Catalog validation**
 shows each catalog's status and links to its findings. **Host readiness**
 counts hosts by provisioning state, with separate counts for disabled hosts

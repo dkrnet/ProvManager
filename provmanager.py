@@ -1954,12 +1954,12 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
 def _navigation(identity: Identity) -> str:
     links = []
     for capability, label, action in (
+        ("operations_read", "Operations", "operations"),
         ("hosts_read", "Hosts", "hosts"),
         ("catalogs_read", "Installers", "installers"),
         ("catalogs_read", "Ansible Roles", "roles"),
         ("catalogs_read", "Templates", "templates"),
         ("preview", "Validate", "validate"),
-        ("operations_read", "Operations", "operations"),
         ("settings_read", "Settings", "settings"),
         ("audit_read", "Audit Log", "audit"),
     ):
@@ -6375,8 +6375,8 @@ def dispatch(
     params: Dict[str, list] = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
     action = params.get("action", [""])[0]
     user = environ.get("REMOTE_USER", "").strip()
-    if not action:
-        action = "hosts" if user else "login"
+    if not action and not user:
+        action = "login"
     if action == "favicon":
         return Response("200 OK", (("Content-Type", active.favicon_mime_type), ("Cache-Control", "public, max-age=86400")), FAVICON_BYTES)
     if action == "login":
@@ -6396,6 +6396,8 @@ def dispatch(
     identity = identity_resolver(user, active)
     if identity is None:
         return _html_response("Forbidden", "<p>Your account is not authorized to use ProvManager.</p>", "403 Forbidden", public=False)
+    if not action:
+        action = "operations" if {"operations_read", "hosts_read"}.issubset(identity.capabilities) else "hosts"
     required = ACTION_CAPABILITIES.get(action)
     if required is not None and required not in identity.capabilities:
         return _html_response("Forbidden", "<p>You do not have permission to perform this action.</p>", "403 Forbidden", public=False, identity=identity, config=active)

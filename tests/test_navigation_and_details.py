@@ -34,6 +34,17 @@ def _dispatch(action: str, identity: Identity, config: Config):
     )
 
 
+def test_default_page_prefers_operations_when_authorized(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+    default = _dispatch("", admin, config)
+    assert default.status == "200 OK" and b"<h1>Operations</h1>" in default.body
+    assert b'<nav><a href="?action=operations">Operations</a> | <a href="?action=hosts">Hosts</a>' in default.body
+    assert b"<h1>Hosts</h1>" in _dispatch("", viewer, config).body
+    assert b"<h1>Hosts</h1>" in _dispatch("action=hosts", admin, config).body
+
+
 def test_viewer_navigation_excludes_privileged_destinations(tmp_path: Path) -> None:
     config = _config(tmp_path)
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
