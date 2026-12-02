@@ -230,11 +230,12 @@ full Ansible inventory on disk with the output ProvManager would publish.
 Each reports **Current**, **Update required**, or **Unable to check**. Reload
 the DHCP service manually after changing reservations.
 
-**Staged files** checks the five most recent staged revisions and links to all
-staged revisions. **Coordinated deployment** counts Pending revisions awaiting
-Apply, Interrupted revisions with a recovery record, and Applied revisions.
-It also shows the latest successful apply. **Deployment history** shows the
-five most recent revisions and links to the full history.
+**Deployments** counts revisions awaiting Apply, interrupted revisions with a
+recovery record, and applied revisions. It lists up to five active revisions
+with interrupted revisions first. Use the action beside each revision to
+review and apply it, restage it for the same host, or review recovery.
+**Deployment history** shows the five most recent revisions and links to the
+full history.
 
 Administrators with Apply permission can view **Published host files** on the
 **Operations** page. The table shows the most recent recorded Kickstart and
@@ -265,8 +266,8 @@ Publishing writes the inventory file and records the operation in the audit log.
 
 ### Review a coordinated deployment
 
-On **Operations**, users with Apply permission can choose **Review a
-coordinated deployment** and select a host. The review shows the destinations
+On **Operations**, users with Apply permission can choose **Start a deployment**
+and select a host. The review shows the destinations
 and current status of its UEFI boot and Kickstart files, plus the DHCP
 reservations and Ansible inventory for all eligible hosts.
 

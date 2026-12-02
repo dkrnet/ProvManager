@@ -3710,51 +3710,74 @@ DEPLOYMENT_STATUSES = {
 
 
 def _operations_deployments(config, catalogs, findings, attention):
-    staging = '<h2 id="staged-files">Staged files</h2>'
-    coordinated = '<h2 id="coordinated-deployment">Coordinated deployment</h2>'
+    coordinated = '<h2 id="coordinated-deployment">Deployments</h2>'
     history = '<h2 id="deployment-history">Deployment history</h2>'
-    review = '<a href="?action=deployment_review">Review a coordinated deployment</a>'
+    review = '<a href="?action=deployment_review">Start a deployment</a>'
     full_history = '<p class="operations-table-links"><a href="?action=deployment_history">Open deployment history</a></p>'
     try:
         revisions, skipped = _deployment_revisions(config)
     except OSError:
         attention.append('<a href="#deployment-history">Deployment records could not be read</a>')
-        return [staging + "<p>Status unavailable.</p>", coordinated + f"<p>{review}</p>", history + full_history]
+        return [coordinated + f"<p>Status unavailable.</p><p>{review}</p>", history + full_history]
 
     hosts = {host["id"]: host for host in catalogs["hosts"]}
     counts = Counter(entry[3] for entry in revisions)
-    staged = []
-    labels = {"ready": "Ready to apply", "stale": "Stale", "blocked": "Unable to apply or check"}
-    for created, revision, manifest, _, applied in [entry for entry in revisions if entry[3] == "staged"][:5]:
-        try:
-            _deployment_apply_plan(config, revision, manifest, snapshot=(catalogs, findings))
-            status = "ready"
-        except HostCatalogConflict:
-            status = "stale"
-        except (CatalogError, OSError):
-            status = "blocked"
-        staged.append((created, revision, manifest, status, applied))
-    if any(entry[3] != "ready" for entry in staged):
-        attention.append('<a href="#staged-files">Staged revisions need attention</a>')
-    if staged:
-        staging += (
-            f'<p>{counts["staged"]} staged in total. Status of the {len(staged)} most recent revisions is shown below.</p>'
+    active = [entry for entry in revisions if entry[3] in ("staged", "recovery")]
+    recent = sorted(active, key=lambda entry: entry[3] != "recovery")[:5]
+    rows = []
+    staged_issues = False
+    for _, revision, manifest, status, _ in recent:
+        host_id = manifest["host_id"]
+        host = _record_link("hosts", hosts[host_id]) if host_id in hosts else html.escape(host_id)
+        url = f"?action=deployment_apply&amp;revision={revision}"
+        detail = ""
+        if status == "recovery":
+            label = "Interrupted"
+            action = f'<a href="{url}">Review recovery</a>'
+        else:
+            try:
+                _deployment_apply_plan(config, revision, manifest, snapshot=(catalogs, findings))
+                label = "Ready to apply"
+                action = f'<a href="{url}">Review and apply</a>'
+            except HostCatalogConflict as error:
+                label, detail = "Stale", str(error)
+                query = html.escape(urlencode({"action": "deployment_review", "host_id": host_id}))
+                action = f'<a href="?{query}">Review and restage</a>' if host_id in hosts else "—"
+                staged_issues = True
+            except (CatalogError, OSError) as error:
+                label = "Unable to apply or check"
+                detail = str(error) if isinstance(error, CatalogError) else "The revision could not be checked."
+                action = f'<a href="{url}">Check revision</a>'
+                staged_issues = True
+        explanation = f"<br><small>{html.escape(detail)}</small>" if detail else ""
+        rows.append(
+            f'<tr><th scope="row"><code>{revision}</code></th><td>{host}</td>'
+            f'<td>{label}{explanation}</td><td>{action}</td></tr>'
         )
-    staging += (
-        _deployment_history_table(staged, hosts, labels, empty_message="No staged revisions.")
-        + '<p class="operations-table-links"><a href="?action=deployment_history&amp;status=staged">View all staged revisions</a></p>'
-    )
 
     coordinated += _operations_summary_table("Coordinated deployment", [
         ("Pending", counts["staged"]),
         ("Interrupted", counts["recovery"]),
         ("Applied", counts["applied"]),
     ])
-    links = [review]
+    coordinated += f'<p class="operations-table-links">{review}</p>'
+    if staged_issues:
+        attention.append('<a href="#active-revisions">Staged revisions need attention</a>')
     if counts["recovery"]:
-        attention.append('<a href="#coordinated-deployment">Deployments need recovery review</a>')
-        links.append('<a href="?action=deployment_history&amp;status=recovery">Review deployments needing recovery</a>')
-    coordinated += f'<p class="operations-table-links">{" · ".join(links)}</p>'
+        attention.append('<a href="#active-revisions">Deployments need recovery review</a>')
+    coordinated += '<h3 id="active-revisions">Active revisions</h3>'
+    if len(active) > len(recent):
+        coordinated += f"<p>Showing {len(recent)} of {len(active)} active revisions, with interrupted revisions first.</p>"
+    headings = "".join(f'<th scope="col">{label}</th>' for label in ("Revision", "Host", "Status", "Action"))
+    if not rows:
+        rows.append('<tr><td colspan="4">No active revisions.</td></tr>')
+    coordinated += (
+        f'<table aria-labelledby="active-revisions"><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
+        '<p class="operations-table-links"><a href="?action=deployment_history&amp;status=staged">View all staged revisions</a>'
+    )
+    if counts["recovery"]:
+        coordinated += ' · <a href="?action=deployment_history&amp;status=recovery">View all interrupted revisions</a>'
+    coordinated += "</p>"
     latest = max(
         (entry for entry in revisions if entry[3] == "applied"),
         key=lambda entry: datetime.fromisoformat(entry[4]["timestamp"].replace("Z", "+00:00")),
@@ -3768,7 +3791,7 @@ def _operations_deployments(config, catalogs, findings, attention):
     history += _deployment_history_table(
         revisions[:5], hosts, DEPLOYMENT_STATUSES, empty_message="No deployment revisions recorded."
     )
-    return [staging, coordinated, history + full_history]
+    return [coordinated, history + full_history]
 
 
 def _deployment_history(config, params):
@@ -4220,6 +4243,7 @@ def _apply_staged_deployment(action, revision, environ, body, config, identity):
     manifest_path = os.path.join(directory, "manifest.json")
     result_path = os.path.join(directory, "applied.json")
     pending_path = os.path.join(directory, "pending.json")
+    review = "action=deployment_review"
     step = "Read the staged manifest"
     try:
         if os.path.islink(directory):
@@ -4350,7 +4374,7 @@ def _apply_staged_deployment(action, revision, environ, body, config, identity):
                 if changes:
                     _clear_deployment_recovery(pending_path)
     except HostCatalogConflict as error:
-        return page(f'<p>{html.escape(str(error))}</p><p><a href="?action=deployment_review">Review deployment</a></p>', "409 Conflict")
+        return page(f'<p>{html.escape(str(error))}</p><p><a href="?{review}">Review and restage</a></p>', "409 Conflict")
     except CatalogError as error:
         detail = f'<p role="alert">{html.escape(str(error))}</p>'
         if isinstance(error, DhcpValidationRejected):

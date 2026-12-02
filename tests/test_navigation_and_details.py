@@ -881,10 +881,17 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
 
     dashboard = dashboard_counts(1, 0, 0)
     assert b"<td>Ready to apply</td>" in dashboard
+    assert f'action=deployment_apply&amp;revision={revision}">Review and apply</a>'.encode() in dashboard
+    assert b'action=deployment_review">Start a deployment</a>' in dashboard
     assert re.search(rb'</table><p class="operations-table-links"><a [^>]+>View all staged revisions', dashboard)
     staged_boot.write_bytes(b"tampered")
-    assert b"<td>Stale</td>" in request("action=operations").body
-    assert request(apply, "POST", apply_body).status.startswith("409")
+    stale_dashboard = request("action=operations").body
+    restage_link = b'action=deployment_review&amp;host_id=h">Review and restage</a>'
+    assert b"<td>Stale<br>" in stale_dashboard
+    assert b"A staged file differs from its recorded output." in stale_dashboard
+    assert restage_link in stale_dashboard
+    stale_apply = request(apply, "POST", apply_body)
+    assert stale_apply.status.startswith("409") and restage_link in stale_apply.body
     staged_boot.write_bytes(expected_boot)
 
     def reject_dhcp(active, content):
@@ -922,7 +929,9 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert Path(artifacts["boot"]["target"]).read_bytes() == expected_boot
     assert b"Apply pending or interrupted" in request(history + "&status=recovery").body
     assert b"Recovery files" in request(review).body
-    assert b"Deployments need recovery review" in dashboard_counts(0, 1, 0)
+    recovery_dashboard = dashboard_counts(0, 1, 0)
+    assert b"Deployments need recovery review" in recovery_dashboard
+    assert f'action=deployment_apply&amp;revision={revision}">Review recovery</a>'.encode() in recovery_dashboard
     assert request(apply, "POST", apply_body).status.startswith("409")
     Path(artifacts["boot"]["target"]).unlink()
     pending.unlink()
