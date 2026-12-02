@@ -361,6 +361,7 @@ All pages described below shall share the presentation, authorization, error, ca
 
 ## Retire and Restore Installers, Roles, and Templates
 
+- Host, Installer, Role, and Template lists shall show retired records in a separate collapsible table below the regular list. The retired table defaults to collapsed and has independent pagination.
 - Catalog Write users may retire or restore records with a CSRF-protected confirmation. Check dependencies under the catalog and host publication locks before retirement and name the blocking records. References from current hosts and templates, including disabled records, and recorded references from the latest still-published host outputs shall block retirement. Preserve retired records and source files. Restore records in a disabled state and audit both changes.
 
 ## Installer List — `action=installers`

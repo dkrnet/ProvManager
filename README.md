@@ -220,6 +220,9 @@ content, then confirm. Existing files are backed up before replacement.
 
 ### Retire or restore catalog records
 
+Each catalog list has a collapsed section below the regular table for its
+retired records. Expand it to open a retired record.
+
 Open an installer, Ansible role, or template and select **Retire** to archive
 the record. Current host and template references, including references from
 disabled records, must be resolved first. ProvManager also checks references

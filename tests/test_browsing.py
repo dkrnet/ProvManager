@@ -33,6 +33,35 @@ def _request(config: Config, query: str, identity: Identity = READER):
     )
 
 
+def test_retired_catalog_records_have_a_separate_collapsed_list(tmp_path: Path) -> None:
+    config = _config(tmp_path, " []\n", page_size=1)
+    for catalog, label in (("hosts", "hosts"), ("installers", "installers"),
+                           ("roles", "ansible roles"), ("templates", "templates")):
+        name = "hostname" if catalog == "hosts" else "name"
+        retirement = "provisioning_state: retired" if catalog == "hosts" else "retired: true"
+        Path(getattr(config, f"{catalog}_file")).write_text(
+            "schema_version: 1\nrecords:\n"
+            f"  - {{id: regular, {name}: regular.example, enabled: false}}\n"
+            f"  - {{id: archived-a, {name}: archived-a.example, enabled: false, {retirement}}}\n"
+            f"  - {{id: archived-b, {name}: archived-b.example, enabled: false, {retirement}}}\n",
+            encoding="utf-8",
+        )
+
+        def listing(extra=""):
+            return dispatch({"QUERY_STRING": f"action={catalog}{extra}", "REMOTE_USER": "reader"},
+                            config=config, identity_resolver=lambda username, active: READER).body
+
+        regular, retired = listing().split(f"<details><summary>Retired {label} (2)</summary>".encode(), 1)
+        assert b"regular.example</a>" in regular and b"archived-a.example</a>" not in regular
+        assert b"1 matching record(s)" in regular
+        assert b"archived-a.example</a>" in retired and b"regular.example</a>" not in retired
+        assert b'name="retired_page"' in retired
+        second = listing("&retired_page=2")
+        assert f"<details open><summary>Retired {label} (2)</summary>".encode() in second
+        assert b"archived-b.example</a>" in second and b"archived-a.example</a>" not in second
+        assert b"regular.example</a>" in second
+
+
 def test_hosts_list_links_to_scoped_validation_for_authorized_reader(tmp_path: Path) -> None:
     config = _config(tmp_path, "  - {id: a, hostname: alpha.example, mac_addresses: []}\n")
     viewer = replace(READER, capabilities=READER.capabilities | {"preview"})

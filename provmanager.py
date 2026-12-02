@@ -2117,12 +2117,12 @@ def _matching_count(count: int, label: str, pagination: str = "") -> str:
     return f'<div class="list-summary"><span>{count} matching {label}</span>{pagination}</div>'
 
 
-def _pagination_controls(action, page, page_count, filters):
+def _pagination_controls(action, page, page_count, filters, *, page_key="page"):
     preserved = {key: value for key, value in filters.items() if value}
     links = []
     for label, number in (("Previous", page - 1), ("Next", page + 1)):
         if 1 <= number <= page_count:
-            query = urlencode({"action": action, "page": number, **preserved})
+            query = urlencode({"action": action, page_key: number, **preserved})
             links.append(f'<a href="?{html.escape(query, quote=True)}">{label}</a>')
     hidden_inputs = "".join(
         '<input type="hidden" name="{}" value="{}">'.format(html.escape(name, quote=True), html.escape(value, quote=True))
@@ -2135,7 +2135,7 @@ def _pagination_controls(action, page, page_count, filters):
     adjacent = " · " + " · ".join(links) if links else ""
     return (
         f'<form class="pagination" method="get">{hidden_inputs}<label class="visually-hidden">Page</label>'
-        f'<select name="page" aria-label="Page" onchange="this.form.submit()">{options}</select> of {page_count}{adjacent}'
+        f'<select name="{page_key}" aria-label="Page" onchange="this.form.submit()">{options}</select> of {page_count}{adjacent}'
         '<noscript> <button type="submit">Go</button></noscript></form>'
     )
 
@@ -2997,56 +2997,74 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
             return finding_counts.get(record["id"], 0), record["id"]
         return str(record.get(selected_sort, "")).casefold(), record["id"]
 
-    sorted_records = sorted(filtered, key=sort_key, reverse=direction == "desc")
-    page_count = max(1, (len(sorted_records) + config.list_page_size - 1) // config.list_page_size)
-    page = _page_number(_query_value(params, "page"), page_count)
-    start = (page - 1) * config.list_page_size
-    page_records = sorted_records[start:start + config.list_page_size]
-    heading_cells = []
-    for column in sortable_columns:
-        next_direction = "desc" if selected_sort == column and direction == "asc" else "asc"
-        heading_query = {"action": action, "sort": column, "direction": next_direction, **filters}
-        heading_cells.append('<th scope="col"><a href="?{}">{}</a></th>'.format(
-            html.escape(urlencode(heading_query), quote=True), html.escape(column.replace("_", " ").title())
-        ))
-    headings = "".join(heading_cells)
-    if not page_records:
-        rows = '<tr><td colspan="{}">No {} are configured.</td></tr>'.format(len(heading_cells), html.escape(title.lower()))
-    else:
-        detail_action = {"hosts": "host_view", "installers": "installer_view", "roles": "role_view", "templates": "template_view"}[action]
-        rendered_rows = []
-        for record in page_records:
-            cells = []
-            for index, column in enumerate(columns):
-                value = html.escape(_display_value(record.get(column), column))
-                if column == "enabled" and action != "hosts" and record.get("retired") is True:
-                    value = "Retired"
-                if index == 0:
-                    value = '<a href="?action={}&amp;id={}">{}</a>'.format(
-                        detail_action, html.escape(str(record["id"]), quote=True), value
-                    )
-                cells.append("<td>{}</td>".format(value))
-            if finding_counts is not None:
-                count = finding_counts.get(record["id"], 0)
-                if count:
-                    validation_query = urlencode({"action": "validate", **_validation_scope(action, record["id"])})
-                    label = "1 finding" if count == 1 else f"{count} findings"
-                    cells.append('<td><a href="?{}">{}</a></td>'.format(html.escape(validation_query, quote=True), label))
-                else:
-                    cells.append("<td>—</td>")
-            rendered_rows.append("<tr>{}</tr>".format("".join(cells)))
-        rows = "".join(rendered_rows)
-    page_controls = _pagination_controls(
-        action, page, page_count, {"sort": selected_sort, "direction": direction, **filters}
-    )
-    summary = _matching_count(len(sorted_records), "record(s)", page_controls)
-    footer = page_controls
-    if can_add_record and action in CATALOG_ADD_LINKS:
-        create_action, label = CATALOG_ADD_LINKS[action]
-        footer = f'<div class="list-summary"><a href="?action={create_action}">{label}</a>{page_controls}</div>'
-    return '{}{}<table><thead><tr>{}</tr></thead><tbody>{}</tbody></table>{}'.format(
-        _catalog_status_controls(action, params, filter_catalogs), summary, headings, rows, footer
-    )
+    regular, retired = [], []
+    for record in sorted(filtered, key=sort_key, reverse=direction == "desc"):
+        is_retired = record.get("provisioning_state") == "retired" if action == "hosts" else record.get("retired") is True
+        (retired if is_retired else regular).append(record)
+
+    def table(items, *, retired_table=False):
+        page_key = "retired_page" if retired_table else "page"
+        page_count = max(1, (len(items) + config.list_page_size - 1) // config.list_page_size)
+        page = _page_number(_query_value(params, page_key), page_count)
+        start = (page - 1) * config.list_page_size
+        page_records = items[start:start + config.list_page_size]
+        other_key = "page" if retired_table else "retired_page"
+        other_page = {other_key: _query_value(params, other_key)}
+        heading_cells = []
+        for column in sortable_columns:
+            next_direction = "desc" if selected_sort == column and direction == "asc" else "asc"
+            heading_query = {"action": action, "sort": column, "direction": next_direction, **filters}
+            if retired_table:
+                heading_query["retired_page"] = 1
+            heading_cells.append('<th scope="col"><a href="?{}">{}</a></th>'.format(
+                html.escape(urlencode(heading_query), quote=True), html.escape(column.replace("_", " ").title())
+            ))
+        headings = "".join(heading_cells)
+        if not page_records:
+            rows = '<tr><td colspan="{}">No {} are configured.</td></tr>'.format(len(heading_cells), html.escape(title.lower()))
+        else:
+            detail_action = {"hosts": "host_view", "installers": "installer_view", "roles": "role_view", "templates": "template_view"}[action]
+            rendered_rows = []
+            for record in page_records:
+                cells = []
+                for index, column in enumerate(columns):
+                    value = html.escape(_display_value(record.get(column), column))
+                    if column == "enabled" and action != "hosts" and record.get("retired") is True:
+                        value = "Retired"
+                    if index == 0:
+                        value = '<a href="?action={}&amp;id={}">{}</a>'.format(
+                            detail_action, html.escape(str(record["id"]), quote=True), value
+                        )
+                    cells.append("<td>{}</td>".format(value))
+                if finding_counts is not None:
+                    count = finding_counts.get(record["id"], 0)
+                    if count:
+                        validation_query = urlencode({"action": "validate", **_validation_scope(action, record["id"])})
+                        label = "1 finding" if count == 1 else f"{count} findings"
+                        cells.append('<td><a href="?{}">{}</a></td>'.format(html.escape(validation_query, quote=True), label))
+                    else:
+                        cells.append("<td>—</td>")
+                rendered_rows.append("<tr>{}</tr>".format("".join(cells)))
+            rows = "".join(rendered_rows)
+        page_controls = _pagination_controls(
+            action, page, page_count, {"sort": selected_sort, "direction": direction, **filters, **other_page},
+            page_key=page_key,
+        )
+        summary = _matching_count(len(items), "record(s)", page_controls)
+        footer = page_controls
+        if can_add_record and not retired_table and action in CATALOG_ADD_LINKS:
+            create_action, label = CATALOG_ADD_LINKS[action]
+            footer = f'<div class="list-summary"><a href="?action={create_action}">{label}</a>{page_controls}</div>'
+        return f'{summary}<table><thead><tr>{headings}</tr></thead><tbody>{rows}</tbody></table>{footer}'
+
+    content = _catalog_status_controls(action, params, filter_catalogs) + table(regular)
+    if retired:
+        expanded = " open" if _query_value(params, "retired_page") else ""
+        content += (
+            f'<details{expanded}><summary>Retired {html.escape(title.lower())} ({len(retired)})</summary>'
+            + table(retired, retired_table=True) + "</details>"
+        )
+    return content
 
 
 def _record_link(action: str, record: Dict[str, Any]) -> str:
