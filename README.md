@@ -231,13 +231,32 @@ Open any saved set from **Checkpoint history** on the host. It shows the
 saved outputs and host settings even after the current settings change. The
 CGI account needs write access to the private `GENERATED_OUTPUT_DIR`, the
 configured lock directory, and the audit log. Saving a checkpoint leaves the
-host catalog and published files untouched. Users with Apply permission can select **Preview restore** on a saved
-checkpoint. The preview lists host fields and file destinations that would
+host catalog and published files untouched.
+
+Users with Apply and host write permissions can apply a saved checkpoint.
+Select **Preview restore** first. The preview lists host fields and file destinations that would
 change. It shows the full proposed DHCP reservations and Ansible inventory
 using the saved settings for this host and the current settings for every
 other host. Conflicts identify the value and the host that uses it. If
 resolving a conflict requires different host settings, save those settings
 as a new checkpoint. Restore preview is read-only.
+
+Select **Apply checkpoint** to restore the saved host settings and publish
+the affected outputs. Enable publishing for each output that will change.
+The CGI account needs permission to replace the host catalog and changed
+outputs, and to write to `BACKUP_DIR`, `LOCK_DIR`, the generated-output
+directory, and the audit log. ProvManager rechecks the preview, validates
+changed DHCP reservations, and backs up each existing file it will replace.
+If a write fails, it attempts to roll back all attempted file changes.
+Reload the DHCP service manually after a reservation change. If the host
+changes a boot or Kickstart destination, earlier files at other paths remain
+available for an administrator to review.
+
+If an apply is interrupted, **Operations** shows the destinations and backup
+paths. Verify and reconcile the host catalog and published files before
+removing `checkpoint-restore-pending.json` from `GENERATED_OUTPUT_DIR`.
+ProvManager blocks another checkpoint apply while that record exists.
+
 
 ### Check provisioning status
 
@@ -251,12 +270,9 @@ full Ansible inventory on disk with the output ProvManager would publish.
 Each reports **Current**, **Update required**, or **Unable to check**. Reload
 the DHCP service manually after changing reservations.
 
-**Deployments** counts revisions awaiting Apply, interrupted revisions with a
-recovery record, and applied revisions. It lists up to five active revisions
-with interrupted revisions first. Use the action beside each revision to
-review and apply it, restage it for the same host, or review recovery.
-**Deployment history** shows the five most recent revisions and links to the
-full history.
+**Recent checkpoint activity** shows the last five successful restores and
+flags interrupted checkpoint applies. **Deployment history** links to the
+older coordinated deployment records.
 
 Administrators with Apply permission can view **Published host files** on the
 **Operations** page. The table shows the most recent recorded Kickstart and
@@ -285,32 +301,11 @@ variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.
 
-### Review a coordinated deployment
+### Review older deployments
 
-On **Operations**, users with Apply permission can choose **Start a deployment**
-and select a host. The review shows the destinations
-and current status of its UEFI boot and Kickstart files, plus the DHCP
-reservations and Ansible inventory for all eligible hosts.
-
-If all four files pass review, select **Stage deployment** to create a
-private revision directory under `GENERATED_OUTPUT_DIR`. The CGI account
-needs write access to that directory and the audit log. The revision
-contains the four proposed files and a manifest with their checksums and
-the destination state at review. Staging leaves live files and services
-untouched.
-
-After staging, select **Review staged revision for Apply**. Apply requires the
-individual publishing settings for the files that will change. ProvManager
-rechecks the staged files and live destinations, validates changed DHCP
-reservations, and backs up existing files before writing. If a write fails
-during Apply, it attempts to restore the previous files and reports any
-destinations that could not be restored. Reload DHCP manually after a
-successful reservation change.
-
-Use **Operations → Deployment history** to find a staged or applied revision,
-see when it was staged or applied and by whom, and reopen its review later.
-The CGI account needs read access to the revision directories under
-`GENERATED_OUTPUT_DIR`.
+Use **Operations → Deployment history** to reopen staged or applied revisions
+created before checkpoints. The CGI account needs read access to the revision
+directories under `GENERATED_OUTPUT_DIR`.
 
 #### Recover an interrupted Apply
 

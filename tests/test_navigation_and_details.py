@@ -825,11 +825,12 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
         )
 
     def confirmation():
-        reviewed = request("action=deployment_review&host_id=h")
-        assert b">Stage deployment</button>" in reviewed.body
-        token = re.search(rb'name="csrf" value="([0-9a-f]+)"', reviewed.body)[1].decode()
+        plan = provmanager._deployment_plan(config, host, catalogs, [])
+        artifacts = provmanager._deployment_manifest(plan)
+        token = provmanager._deployment_review_token("test-secret" * 4, admin, host["id"], artifacts)
         return urlencode({"csrf": token}).encode()
 
+    assert b">Stage deployment</button>" not in request("action=deployment_review&host_id=h").body
     submit = "action=deployment_stage&host_id=h"
     stale = confirmation()
     assert request(submit).status == "405 Method Not Allowed"
@@ -878,24 +879,8 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert request(apply, "POST", b"csrf=" + b"0" * 64).status.startswith("403")
     staged_boot = revision_dir / artifacts["boot"]["file"]
     expected_boot = staged_boot.read_bytes()
-    def dashboard_counts(pending, interrupted, applied):
-        dashboard = request("action=operations").body
-        table = dashboard.split(b'<table aria-label="Coordinated deployment">')[1].split(b"</table>")[0]
-        assert re.findall(rb'<th scope="col">([^<]+)</th>', table) == [b"Pending", b"Interrupted", b"Applied"]
-        assert re.findall(rb"<td>([0-9]+)</td>", table) == [str(count).encode() for count in (pending, interrupted, applied)]
-        return dashboard
-
-    dashboard = dashboard_counts(1, 0, 0)
-    assert b"<td>Ready to apply</td>" in dashboard
-    assert f'action=deployment_apply&amp;revision={revision}">Review and apply</a>'.encode() in dashboard
-    assert b'action=deployment_review">Start a deployment</a>' in dashboard
-    assert re.search(rb'</table><p class="operations-table-links"><a [^>]+>View all staged revisions', dashboard)
     staged_boot.write_bytes(b"tampered")
-    stale_dashboard = request("action=operations").body
     restage_link = b'action=deployment_review&amp;host_id=h">Review and restage</a>'
-    assert b"<td>Stale<br>" in stale_dashboard
-    assert b"A staged file differs from its recorded output." in stale_dashboard
-    assert restage_link in stale_dashboard
     stale_apply = request(apply, "POST", apply_body)
     assert stale_apply.status.startswith("409") and restage_link in stale_apply.body
     staged_boot.write_bytes(expected_boot)
@@ -935,9 +920,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert Path(artifacts["boot"]["target"]).read_bytes() == expected_boot
     assert b"Apply pending or interrupted" in request(history + "&status=recovery").body
     assert b"Recovery files" in request(review).body
-    recovery_dashboard = dashboard_counts(0, 1, 0)
-    assert b"Deployments need recovery review" in recovery_dashboard
-    assert f'action=deployment_apply&amp;revision={revision}">Review recovery</a>'.encode() in recovery_dashboard
+    assert b"Legacy deployments need recovery review" in request("action=operations").body
     assert request(apply, "POST", apply_body).status.startswith("409")
     Path(artifacts["boot"]["target"]).unlink()
     pending.unlink()
@@ -971,9 +954,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert b"build.example</a></td><td>Applied</td>" in index.body
     assert index.body.count(b'<input type="hidden" name="status" value="applied">') == 2
     assert b"0 matching revision(s)" in request(history + "&status=staged").body
-    dashboard = dashboard_counts(0, 0, 1)
-    assert b"<td>Current</td>" in dashboard
-    assert b"Latest applied deployment" in dashboard
+    assert b"<td>Current</td>" in request("action=operations").body
 
     host["inventory_groups"] = ["builders"]
     other = {"id": "other", "hostname": "other.example", "provisioning_state": "ready", "provisioning_interface": "eno1",
@@ -1024,6 +1005,11 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     checkpoint_before = checkpoint.read_bytes()
     audit_after_save = audit.read_bytes()
     other["inventory_groups"] = ["other_group"]
+    def write_hosts():
+        Path(config.hosts_file).write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": catalogs["hosts"]}))
+
+    write_hosts()
+    protected[Path(config.hosts_file)] = Path(config.hosts_file).read_bytes()
     restore = request(restore_query)
     assert b"Host settings that would change: inventory_groups." in restore.body
     assert b"Proposed DHCP reservations" in restore.body and b"host other.example {" in restore.body
@@ -1032,6 +1018,8 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert b"<h3>Restore preview</h3>" not in request(restore_query, identity=viewer).body
 
     other["interfaces"]["eno1"].update(ipv4_address="192.0.2.10", mac_address="02:00:00:00:00:01")
+    write_hosts()
+    protected[Path(config.hosts_file)] = Path(config.hosts_file).read_bytes()
     conflict = request(restore_query).body
     assert b"Restore is blocked." in conflict
     assert b"Provisioning IPv4 address 192.0.2.10 is used by other.example (other)." in conflict
@@ -1041,6 +1029,80 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert audit.read_bytes() == audit_after_save
     assert all(path.read_bytes() == content for path, content in protected.items())
 
+
+    other["interfaces"]["eno1"].update(ipv4_address="192.0.2.11", mac_address="02:00:00:00:00:02")
+    write_hosts()
+    backup_inputs = {path: path.read_bytes() for path in protected}
+    boot.write_text("# A newer template\n", encoding="utf-8")
+    restore_submit = location.replace("action=host_view", "action=checkpoint_apply", 1)
+
+    def restore_form():
+        preview = request(restore_query).body
+        assert b">Apply checkpoint</button>" in preview
+        token = re.search(rb'name="csrf" value="([0-9a-f]+)"', preview)[1].decode()
+        return urlencode({"csrf": token}).encode()
+
+    form = restore_form()
+    assert request(restore_submit).status == "405 Method Not Allowed"
+    assert request(restore_submit, "POST", form, identity=viewer).status == "403 Forbidden"
+    assert request(restore_submit, "POST", b"csrf=" + b"0" * 64).status == "409 Conflict"
+    dhcp.write_bytes(b"# edited after review\n")
+    assert request(restore_submit, "POST", form).status == "409 Conflict"
+    dhcp.write_bytes(backup_inputs[dhcp])
+    with monkeypatch.context() as patch:
+        patch.setattr(provmanager, "_validate_dhcp_candidate", reject_dhcp)
+        assert request(restore_submit, "POST", restore_form()).status == "400 Bad Request"
+    assert all(path.read_bytes() == data for path, data in backup_inputs.items())
+
+    restore_pending = directories["generated"] / provmanager.CHECKPOINT_PENDING
+    with monkeypatch.context() as patch:
+        def interrupt_host_catalog(target, label, original, content, mode):
+            if target == config.hosts_file:
+                raise InterruptedApply
+            return install(target, label, original, content, mode)
+
+        patch.setattr(provmanager, "_install_managed_file", interrupt_host_catalog)
+        with pytest.raises(InterruptedApply):
+            request(restore_submit, "POST", restore_form())
+    marker = json.loads(restore_pending.read_bytes())
+    assert any(item["target"] == config.hosts_file for item in marker["files"])
+    assert b"Checkpoint restore needs recovery review" in request("action=operations").body
+    for path, data in backup_inputs.items():
+        path.write_bytes(data)
+    restore_pending.unlink()
+
+    with monkeypatch.context() as patch:
+        def fail_catalog(target, label, original, content, mode):
+            if target == config.hosts_file:
+                raise OSError(EACCES, "Permission denied", target)
+            return install(target, label, original, content, mode)
+
+        patch.setattr(provmanager, "_install_managed_file", fail_catalog)
+        failure = request(restore_submit, "POST", restore_form())
+    assert failure.status == "500 Internal Server Error" and b"All attempted file changes were rolled back" in failure.body
+    assert all(path.read_bytes() == data for path, data in backup_inputs.items())
+    assert not restore_pending.exists()
+
+    result = request(restore_submit, "POST", restore_form())
+    assert result.status == "303 See Other"
+    applied_location = dict(result.headers)["Location"].split("#")[0][1:]
+    assert b"Checkpoint applied." in request(applied_location).body
+    restored_hosts = provmanager.load_catalog(config.hosts_file)
+    assert restored_hosts[0]["inventory_groups"] == ["builders"]
+    assert restored_hosts[1] == other
+    assert b"other_group:" in inventory.read_bytes() and b"builders:" in inventory.read_bytes()
+    assert b"host other.example {" in dhcp.read_bytes()
+    assert Path(artifacts["boot"]["target"]).read_bytes() == expected_boot
+    assert checkpoint.read_bytes() == checkpoint_before
+    assert not restore_pending.exists()
+    operations = request("action=operations").body
+    assert b"Recent checkpoint activity" in operations and b">Baseline</a>" in operations
+    assert b"Start a deployment" not in operations
+    assert b"Open deployment history" in operations
+
+    write_hosts()
+    assert request(restore_submit, "POST", restore_form()).status == "303 See Other"
+    assert checkpoint.read_bytes() == checkpoint_before
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:

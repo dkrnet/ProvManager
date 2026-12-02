@@ -119,6 +119,7 @@ ACTION_CAPABILITIES = {
     "deployment_history": "apply",
     "deployment_stage": "generate",
     "checkpoint_save": "generate",
+    "checkpoint_apply": "apply",
     "deployment_apply": "apply",
     "deployment_apply_submit": "apply",
     "preview": "preview",
@@ -277,6 +278,7 @@ AUDIT_ACTIONS = {
     "template_source_update": ("Template", "Template source edit"),
     "deployment_stage": ("Host", "Coordinated deployment staging"),
     "checkpoint_save": ("Host", "Saved configuration checkpoint"),
+    "checkpoint_apply": ("Host", "Configuration checkpoint restore"),
     "deployment_apply_submit": ("Deployment revision", "Coordinated deployment apply"),
     "settings_update": ("Site configuration", "Settings edit"),
 }
@@ -1910,7 +1912,7 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
         sections.append('<h2 id="shared-configurations">Shared Configurations</h2>' + shared_actions)
     deployment_sections = []
     if can_apply:
-        deployment_sections = _operations_deployments(config, catalogs, findings, attention)
+        deployment_sections = _operations_deployments(config, catalogs, attention)
         publication, issues = _publication_dashboard(config, catalogs, findings)
         if issues:
             attention.append(f'<a href="#published-host-files">Published host files needing attention ({issues})</a>')
@@ -3711,89 +3713,55 @@ DEPLOYMENT_STATUSES = {
 }
 
 
-def _operations_deployments(config, catalogs, findings, attention):
-    coordinated = '<h2 id="coordinated-deployment">Deployments</h2>'
+def _operations_deployments(config, catalogs, attention):
+    activity = '<h2 id="checkpoint-activity">Recent checkpoint activity</h2>'
     history = '<h2 id="deployment-history">Deployment history</h2>'
-    review = '<a href="?action=deployment_review">Start a deployment</a>'
     full_history = '<p class="operations-table-links"><a href="?action=deployment_history">Open deployment history</a></p>'
+    hosts = {host["id"]: host for host in catalogs["hosts"]}
+    try:
+        root = _checkpoint_root(config)
+        pending = _checkpoint_pending(root)
+        recent = _checkpoint_activity(root)
+    except (CatalogError, OSError):
+        attention.append('<a href="#checkpoint-activity">Checkpoint restore status unavailable</a>')
+        activity += "<p>Checkpoint restore status is unavailable.</p>"
+    else:
+        if pending:
+            attention.append('<a href="#checkpoint-recovery">Checkpoint restore needs recovery review</a>')
+            activity += '<details id="checkpoint-recovery" open><summary>Checkpoint recovery</summary>' + _checkpoint_recovery_notice(pending) + "</details>"
+        rows = []
+        for item in recent:
+            host_id = item["host_id"]
+            if host_id in hosts:
+                host = _record_link("hosts", hosts[host_id])
+                url = html.escape(urlencode({"action": "host_view", "id": host_id, "checkpoint": item["checkpoint"]}))
+                checkpoint = f'<a href="?{url}#configuration-checkpoints">{html.escape(item["name"])}</a>'
+            else:
+                host = html.escape(host_id)
+                checkpoint = html.escape(item["name"])
+            rows.append(
+                f'<tr><th scope="row">{checkpoint}</th><td>{host}</td><td>{html.escape(item["timestamp"])}</td>'
+                f'<td>{html.escape(item["actor"])}</td></tr>'
+            )
+        if not rows:
+            rows.append('<tr><td colspan="4">No completed checkpoint restores recorded.</td></tr>')
+        activity += (
+            '<table><thead><tr><th scope="col">Checkpoint</th><th scope="col">Host</th>'
+            '<th scope="col">Applied (UTC)</th><th scope="col">Applied by</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>'
+        )
     try:
         revisions, skipped = _deployment_revisions(config)
     except OSError:
         attention.append('<a href="#deployment-history">Deployment records could not be read</a>')
-        return [coordinated + f"<p>Status unavailable.</p><p>{review}</p>", history + full_history]
-
-    hosts = {host["id"]: host for host in catalogs["hosts"]}
-    counts = Counter(entry[3] for entry in revisions)
-    active = [entry for entry in revisions if entry[3] in ("staged", "recovery")]
-    recent = sorted(active, key=lambda entry: entry[3] != "recovery")[:5]
-    rows = []
-    staged_issues = False
-    for _, revision, manifest, status, _ in recent:
-        host_id = manifest["host_id"]
-        host = _record_link("hosts", hosts[host_id]) if host_id in hosts else html.escape(host_id)
-        url = f"?action=deployment_apply&amp;revision={revision}"
-        detail = ""
-        if status == "recovery":
-            label = "Interrupted"
-            action = f'<a href="{url}">Review recovery</a>'
-        else:
-            try:
-                _deployment_apply_plan(config, revision, manifest, snapshot=(catalogs, findings))
-                label = "Ready to apply"
-                action = f'<a href="{url}">Review and apply</a>'
-            except HostCatalogConflict as error:
-                label, detail = "Stale", str(error)
-                query = html.escape(urlencode({"action": "deployment_review", "host_id": host_id}))
-                action = f'<a href="?{query}">Review and restage</a>' if host_id in hosts else "—"
-                staged_issues = True
-            except (CatalogError, OSError) as error:
-                label = "Unable to apply or check"
-                detail = str(error) if isinstance(error, CatalogError) else "The revision could not be checked."
-                action = f'<a href="{url}">Check revision</a>'
-                staged_issues = True
-        explanation = f"<br><small>{html.escape(detail)}</small>" if detail else ""
-        rows.append(
-            f'<tr><th scope="row"><code>{revision}</code></th><td>{host}</td>'
-            f'<td>{label}{explanation}</td><td>{action}</td></tr>'
-        )
-
-    coordinated += _operations_summary_table("Coordinated deployment", [
-        ("Pending", counts["staged"]),
-        ("Interrupted", counts["recovery"]),
-        ("Applied", counts["applied"]),
-    ])
-    coordinated += f'<p class="operations-table-links">{review}</p>'
-    if staged_issues:
-        attention.append('<a href="#active-revisions">Staged revisions need attention</a>')
-    if counts["recovery"]:
-        attention.append('<a href="#active-revisions">Deployments need recovery review</a>')
-    coordinated += '<h3 id="active-revisions">Active revisions</h3>'
-    if len(active) > len(recent):
-        coordinated += f"<p>Showing {len(recent)} of {len(active)} active revisions, with interrupted revisions first.</p>"
-    headings = "".join(f'<th scope="col">{label}</th>' for label in ("Revision", "Host", "Status", "Action"))
-    if not rows:
-        rows.append('<tr><td colspan="4">No active revisions.</td></tr>')
-    coordinated += (
-        f'<table aria-labelledby="active-revisions"><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
-        '<p class="operations-table-links"><a href="?action=deployment_history&amp;status=staged">View all staged revisions</a>'
-    )
-    if counts["recovery"]:
-        coordinated += ' · <a href="?action=deployment_history&amp;status=recovery">View all interrupted revisions</a>'
-    coordinated += "</p>"
-    latest = max(
-        (entry for entry in revisions if entry[3] == "applied"),
-        key=lambda entry: datetime.fromisoformat(entry[4]["timestamp"].replace("Z", "+00:00")),
-        default=None,
-    )
-    if latest:
-        coordinated += "<h3>Latest applied deployment</h3>" + _deployment_history_table([latest], hosts, DEPLOYMENT_STATUSES)
-    if skipped or counts["unavailable"]:
-        attention.append('<a href="#deployment-history">Some deployment records could not be checked</a>')
-        history += f'<p>{skipped} unreadable or invalid manifests skipped · {counts["unavailable"]} results unavailable.</p>'
-    history += _deployment_history_table(
-        revisions[:5], hosts, DEPLOYMENT_STATUSES, empty_message="No deployment revisions recorded."
-    )
-    return [coordinated, history + full_history]
+        history += "<p>Deployment history is unavailable.</p>"
+    else:
+        if any(entry[3] == "recovery" for entry in revisions):
+            attention.append('<a href="?action=deployment_history&amp;status=recovery">Legacy deployments need recovery review</a>')
+        if skipped or any(entry[3] == "unavailable" for entry in revisions):
+            attention.append('<a href="#deployment-history">Some deployment records could not be checked</a>')
+        history += _deployment_history_table(revisions[:5], hosts, DEPLOYMENT_STATUSES, empty_message="No deployment revisions recorded.")
+    return [activity, history + full_history]
 
 
 def _deployment_history(config, params):
@@ -3897,6 +3865,8 @@ def _deployment_plan(config, selected, catalogs, findings, *, saved_host_outputs
                 target, locator, content = _host_file_candidate(config, kind, host_id, catalogs, findings)
                 if saved_host_outputs is not None:
                     content = saved_host_outputs[kind]
+                    if not content.strip() or b"\x00" in content or len(content) > config.max_template_bytes:
+                        raise CatalogError(f"The saved {label} contents are empty, invalid, or too large.")
             elif kind == "dhcp":
                 target = _dhcp_include_target(config)
                 content = _dhcp_candidate(catalogs, findings)
@@ -4070,14 +4040,14 @@ def _checkpoint_restore_conflicts(config, selected, hosts):
     return conflicts
 
 
-def _checkpoint_restore_plan(config, current, catalogs, saved):
+def _checkpoint_restore_plan(config, current, document, saved):
     try:
         selected = yaml.safe_load(saved["settings"])
         if not isinstance(selected, dict) or selected.get("id") != current["id"]:
             raise CatalogError("The checkpoint does not contain settings for this host.")
         _checkpoint_settings(selected)
-        hosts = [selected if host["id"] == current["id"] else host for host in catalogs["hosts"]]
-        proposed = yaml.safe_dump({"schema_version": 1, "records": hosts}, sort_keys=False, allow_unicode=True)
+        hosts = [selected if host["id"] == current["id"] else host for host in document["records"]]
+        proposed = yaml.safe_dump({**document, "records": hosts}, sort_keys=False, allow_unicode=True)
     except (yaml.YAMLError, RecursionError) as error:
         raise CatalogError("The saved host settings are invalid.") from error
     proposed_catalogs, findings = _validated_catalog_snapshot(config, host_payload=proposed.encode("utf-8"))
@@ -4096,12 +4066,47 @@ def _checkpoint_restore_plan(config, current, catalogs, saved):
     return selected, plan, []
 
 
-def _checkpoint_restore_preview(config, current, catalogs, saved):
+
+def _checkpoint_restore_state(config, host_id, saved):
+    if not os.path.isabs(config.hosts_file):
+        raise CatalogError("HOSTS_FILE must be absolute.")
+    metadata, payload = _managed_file_snapshot(config.hosts_file, "host catalog", create=True)
+    if metadata is None:
+        raise CatalogError("The host catalog is unavailable.")
+    document = _parse_catalog_document(payload)
+    current = next((host for host in document["records"] if host["id"] == host_id), None)
+    if current is None:
+        raise CatalogError("The host is no longer in the catalog.")
+    selected, plan, conflicts = _checkpoint_restore_plan(config, current, document, saved)
+    if not conflicts:
+        document["records"] = [selected if host["id"] == host_id else host for host in document["records"]]
+        content = payload if current == selected else yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
+        baseline = _deployment_snapshot_revision(metadata, payload)
+        status = "Current" if content == payload else "Needs update"
+        plan.append(DeploymentFile("hosts", "Host catalog", config.hosts_file, True, status, "", content, baseline, None))
+    return current, selected, plan, conflicts
+
+
+def _checkpoint_apply_token(secret, identity, saved, plan):
+    reviewed = [[row.kind, row.target, row.locator, row.status, row.baseline,
+                 _host_catalog_revision(row.content)] for row in plan]
+    payload = json.dumps([saved, reviewed], sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return _host_edit_token(secret, identity.username, saved["host_id"],
+                            _host_catalog_revision(payload), "checkpoint_apply")
+
+
+def _checkpoint_apply_eligible(plan):
+    return all(row.status == "Current" or (row.enabled and row.status in ("Needs update", "New file")) for row in plan)
+
+
+def _checkpoint_restore_preview(config, host_id, saved, identity, secret):
     title = "<h3>Restore preview</h3>"
     try:
-        selected, plan, conflicts = _checkpoint_restore_plan(config, current, catalogs, saved)
+        current, selected, plan, conflicts = _checkpoint_restore_state(config, host_id, saved)
     except CatalogError as error:
         return title + f'<p role="alert">{html.escape(str(error))}</p>'
+    except OSError:
+        return title + '<p role="alert">Could not read the restore inputs.</p>'
     if conflicts:
         rows = "".join(f"<li>{html.escape(conflict)}</li>" for conflict in conflicts)
         return (
@@ -4133,12 +4138,31 @@ def _checkpoint_restore_preview(config, current, catalogs, saved):
         old, new = target_for(current, config), target_for(selected, config)
         if old and new and old != new:
             paths.append(f"<li>{label} destination changes from <code>{html.escape(old)}</code> to <code>{html.escape(new)}</code>.</li>")
-    path_notice = f'<ul>{"".join(paths)}</ul>' if paths else ""
+    path_notice = (f'<ul>{"".join(paths)}</ul><p>Files at the previous destinations are left in place.</p>' if paths else "")
+    confirmation = ""
+    if _checkpoint_apply_eligible(plan):
+        if all(row.status == "Current" for row in plan):
+            confirmation = "<p>The host and all outputs already match this checkpoint.</p>"
+        elif "hosts_write" in identity.capabilities and len(secret) >= 32:
+            try:
+                pending = _checkpoint_pending(_checkpoint_root(config))
+            except (OSError, CatalogError):
+                confirmation = '<p role="alert">Checkpoint recovery status is unavailable.</p>'
+            else:
+                if pending:
+                    confirmation = _checkpoint_recovery_notice(pending)
+                else:
+                    query = html.escape(urlencode({"action": "checkpoint_apply", "id": host_id, "checkpoint": saved["revision"]}))
+                    token = _checkpoint_apply_token(secret, identity, saved, plan)
+                    confirmation = (
+                        f'<form method="post" action="?{query}"><input type="hidden" name="csrf" value="{token}">'
+                        '<p><button type="submit">Apply checkpoint</button></p></form>'
+                    )
     return (
         title + settings + path_notice
         + '<p>DHCP and Ansible outputs use the saved host settings and the current settings for all other hosts.</p>'
         + '<table><thead><tr><th scope="col">Output</th><th scope="col">Destination</th><th scope="col">Status</th>'
-        + f'</tr></thead><tbody>{"".join(rows)}</tbody></table>{"".join(details)}'
+        + f'</tr></thead><tbody>{"".join(rows)}</tbody></table>{"".join(details)}' + confirmation
     )
 
 
@@ -4184,8 +4208,11 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             message = str(error) if isinstance(error, CatalogError) else "The checkpoint is unavailable."
             content += f'<p role="alert">{html.escape(message)}</p>'
         else:
-            if _query_value(params, "result") == "checkpoint_saved":
+            result = _query_value(params, "result")
+            if result == "checkpoint_saved":
                 content += '<p role="status">Checkpoint saved.</p>'
+            elif result == "checkpoint_applied":
+                content += '<p role="status">Checkpoint applied. Reload DHCP manually if reservations changed.</p>'
             content += f'<h3>{html.escape(saved["name"])}</h3>'
             content += f'<p>{html.escape(saved["description"])}</p>' if saved["description"] else ""
             content += '<details><summary>Saved host settings</summary>'
@@ -4193,7 +4220,7 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             content += _checkpoint_preview(saved["outputs"], {})
             if "apply" in identity.capabilities:
                 if _query_value(params, "checkpoint_restore") == "1":
-                    content += _checkpoint_restore_preview(config, host, catalogs, saved)
+                    content += _checkpoint_restore_preview(config, host_id, saved, identity, secret)
                 else:
                     query = html.escape(base + "&checkpoint=" + revision + "&checkpoint_restore=1")
                     content += f'<p><a href="?{query}#configuration-checkpoints">Preview restore</a></p>'
@@ -4291,7 +4318,7 @@ def _save_checkpoint(config, host_id, environ, body, identity):
     return Response("303 See Other", (("Location", f"?{query}#configuration-checkpoints"), ("Cache-Control", "no-store")), b"")
 
 
-def _deployment_review(config: Config, host_id: str, identity: Identity, secret: str, revision: str) -> Tuple[str, str]:
+def _deployment_review(config: Config, host_id: str, revision: str) -> Tuple[str, str]:
     catalogs, findings = _validated_catalog_snapshot(config)
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
         return '<p>A catalog could not be loaded. <a href="?action=validate">Open Validation</a>.</p>', "500 Internal Server Error"
@@ -4347,19 +4374,6 @@ def _deployment_review(config: Config, host_id: str, identity: Identity, secret:
         if isinstance(manifest, dict) and manifest.get("host_id") == host_id and manifest.get("revision") == revision:
             content = f'<p role="status">Deployment revision <code>{revision}</code> staged successfully.</p>' + content
             content += f'<p><a href="?action=deployment_apply&amp;revision={revision}">Review staged revision for Apply</a></p>'
-    if "generate" in identity.capabilities and len(secret) >= 32:
-        try:
-            artifacts = _deployment_manifest(rows)
-        except CatalogError:
-            pass
-        else:
-            submit = html.escape(urlencode({"action": "deployment_stage", "host_id": host_id}), quote=True)
-            token = _deployment_review_token(secret, identity, host_id, artifacts)
-            content += (
-                f'<form method="post" action="?{submit}">'
-                f'<input type="hidden" name="csrf" value="{token}">'
-                '<button type="submit">Stage deployment</button></form>'
-            )
     return content, "200 OK"
 
 
@@ -4512,16 +4526,16 @@ def _rollback_deployment(attempted):
     return failed
 
 
-def _deployment_recovery_record(directory, revision):
+def _deployment_recovery_record(directory, revision, *, filename="pending.json", max_files=4):
     try:
-        payload = _read_managed_output(os.path.join(directory, "pending.json"), "deployment recovery record", 65537)
+        payload = _read_managed_output(os.path.join(directory, filename), "deployment recovery record", 65537)
     except FileNotFoundError:
         return None
     try:
         record = json.loads(payload)
         if (
             len(payload) > 65536 or not isinstance(record, dict) or record.get("revision") != revision
-            or not isinstance(record.get("files"), list) or not 1 <= len(record["files"]) <= 4
+            or not isinstance(record.get("files"), list) or not 1 <= len(record["files"]) <= max_files
         ):
             raise ValueError
         for item in record["files"]:
@@ -4539,7 +4553,7 @@ def _deployment_recovery_record(directory, revision):
         raise CatalogError("The deployment recovery record is invalid. Inspect the revision directory before retrying.") from error
 
 
-def _deployment_recovery_notice(record):
+def _deployment_recovery_notice(record, *, checkpoint=False):
     rows = []
     for item in record["files"]:
         backup = f'<code>{html.escape(item["backup"])}</code>' if item.get("backup") else "Destination did not exist"
@@ -4548,7 +4562,8 @@ def _deployment_recovery_notice(record):
     return (
         '<p role="alert">This Apply is in progress or was interrupted. Verify the live files and backups before retrying.</p>'
         '<h2>Recovery files</h2><ul>' + "".join(rows) + '</ul>'
-        '<p><a href="?action=deployment_history">Deployment history</a></p>'
+        + ('<p><a href="?action=operations">Operations</a></p>' if checkpoint
+           else '<p><a href="?action=deployment_history">Deployment history</a></p>')
     )
 
 
@@ -4559,6 +4574,162 @@ def _clear_deployment_recovery(path):
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+CHECKPOINT_PENDING = "checkpoint-restore-pending.json"
+CHECKPOINT_LATEST = "checkpoint-restore-activity.json"
+
+
+def _checkpoint_activity(root):
+    try:
+        payload = _read_managed_output(os.path.join(root, CHECKPOINT_LATEST), "checkpoint activity", 32769)
+    except FileNotFoundError:
+        return []
+    try:
+        records = json.loads(payload)
+        if len(payload) > 32768 or not isinstance(records, list) or len(records) > 5:
+            raise ValueError
+        for item in records:
+            if (not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in
+                ("host_id", "checkpoint", "name", "actor", "timestamp")) or not _is_utc_timestamp(item["timestamp"])):
+                raise ValueError
+        return records
+    except (ValueError, RecursionError) as error:
+        raise CatalogError("The checkpoint activity record is invalid.") from error
+
+
+def _checkpoint_pending(root):
+    record = _deployment_recovery_record(root, None, filename=CHECKPOINT_PENDING, max_files=5)
+    if record and (
+        not isinstance(record.get("host_id"), str) or not record["host_id"].isprintable()
+        or not isinstance(record.get("checkpoint"), str) or not re.fullmatch(r"[0-9a-f]{32}", record["checkpoint"])
+    ):
+        raise CatalogError("The checkpoint recovery record is invalid.")
+    return record
+
+
+def _checkpoint_recovery_notice(record):
+    return _deployment_recovery_notice(record, checkpoint=True)
+
+
+def _apply_checkpoint(config, host_id, revision, environ, body, identity):
+    action = "checkpoint_apply"
+
+    def page(content, status):
+        return _html_response("Apply checkpoint", content, status, public=False, identity=identity, config=config)
+
+    if not {"hosts_read", "hosts_write", "catalogs_read", "preview"}.issubset(identity.capabilities):
+        return page("<p>Host write and catalog preview access are required.</p>", "403 Forbidden")
+    if environ.get("REQUEST_METHOD", "GET") != "POST":
+        response = page("<p>This action requires POST.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", "POST"),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Applying requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if len(body) > HOST_FORM_LIMIT:
+        return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("<p>Submit the URL-encoded Apply form.</p>", "415 Unsupported Media Type")
+    if not host_id or not re.fullmatch(r"[0-9a-f]{32}", revision):
+        return page("<p>Select a valid checkpoint.</p>", "400 Bad Request")
+    try:
+        fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=1)
+        if set(fields) != {"csrf"} or not re.fullmatch(r"[0-9a-f]{64}", fields["csrf"][0]):
+            raise ValueError
+        token = fields["csrf"][0]
+    except (ValueError, UnicodeError):
+        return page("<p>The Apply form is invalid.</p>", "400 Bad Request")
+    query = {"action": "host_view", "id": host_id, "checkpoint": revision}
+    review = html.escape(urlencode({**query, "checkpoint_restore": "1"}))
+    step = "Lock restore destinations"
+    try:
+        root = _checkpoint_root(config)
+        pending_path = os.path.join(root, CHECKPOINT_PENDING)
+        latest_path = os.path.join(root, CHECKPOINT_LATEST)
+        with ExitStack() as stack:
+            for lock in ("hosts.yaml.lock", "dhcp-reservations.lock", "host-publications.lock", "inventory-publication.lock"):
+                stack.enter_context(_managed_file_lock(config.lock_dir, lock, "Checkpoint restore"))
+            pending = _checkpoint_pending(root)
+            if pending:
+                return page(_checkpoint_recovery_notice(pending), "409 Conflict")
+            step = "Read the checkpoint and recheck the restore plan"
+            try:
+                saved = _checkpoint_read(os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json"), host_id, revision)
+            except FileNotFoundError:
+                return page("<p>The checkpoint was not found.</p>", "404 Not Found")
+            _, _, plan, conflicts = _checkpoint_restore_state(config, host_id, saved)
+            if (conflicts or not _checkpoint_apply_eligible(plan)
+                or not hmac.compare_digest(token, _checkpoint_apply_token(secret, identity, saved, plan))):
+                raise HostCatalogConflict("The restore could not be verified. Preview it again to check current settings and destinations.")
+            recent = _checkpoint_activity(root)
+            latest, _ = _managed_file_snapshot(latest_path, "checkpoint activity", create=True, max_bytes=32768)
+            changes = []
+            for row in plan:
+                if row.status == "Current":
+                    continue
+                original, previous = _managed_file_snapshot(row.target, row.label, create=True)
+                if _deployment_snapshot_revision(original, previous) != row.baseline:
+                    raise HostCatalogConflict("A restore destination changed. Preview the restore again.")
+                mode = stat.S_IMODE(original.st_mode) if original is not None else 0o640
+                changes.append((row, original, previous, mode | (stat.S_IROTH if row.kind == "boot" else 0)))
+            if not changes:
+                raise HostCatalogConflict("The host and all outputs already match this checkpoint.")
+            for row, _, _, _ in changes:
+                if row.kind == "dhcp":
+                    step = "Validate the proposed DHCP configuration"
+                    _validate_dhcp_candidate(config, row.content)
+            step = "Back up restore destinations and record recovery information"
+            event_id = str(uuid.uuid4())
+            with _open_host_audit(config) as audit:
+                recovery_files = []
+                for row, _, previous, mode in changes:
+                    backup = None if previous is None else _backup_published_file(
+                        config, row.kind, row.target, previous, row.content, host_id, identity.username
+                    )
+                    recovery_files.append({"target": row.target, "backup": backup, "previous": row.baseline,
+                                           "proposed_sha256": _host_catalog_revision(row.content), "proposed_mode": mode})
+                _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
+                record = {"host_id": host_id, "checkpoint": revision, "actor": identity.username,
+                          "audit_event_id": event_id, "started_at": datetime.now(timezone.utc).isoformat(),
+                          "files": recovery_files}
+                _install_managed_file(pending_path, "checkpoint recovery record", None, json.dumps(record).encode(), 0o600)
+                attempted = []
+                try:
+                    for row, original, previous, mode in changes:
+                        step = f"Install {row.label}"
+                        attempted.append((row, original, previous, mode))
+                        _install_managed_file(row.target, row.label, original, row.content, mode)
+                except (OSError, CatalogError, HostCatalogConflict) as error:
+                    failed = _rollback_deployment(attempted)
+                    _host_edit_audit(audit, identity, event_id, host_id, "rollback_incomplete" if failed else "rolled_back", action)
+                    if failed:
+                        return page("<p>Rollback incomplete. Check the recovery files.</p>" + _checkpoint_recovery_notice(record), "500 Internal Server Error")
+                    _clear_deployment_recovery(pending_path)
+                    detail = _file_error_detail(config, step, error) if isinstance(error, OSError) else ""
+                    return page("<p>Restore failed. All attempted file changes were rolled back.</p>" + detail, "500 Internal Server Error")
+                step = "Record the completed checkpoint restore"
+                for row in plan:
+                    if row.kind in ("boot", "kickstart"):
+                        _record_publication(config, row.kind, host_id, identity.username, row.target, row.locator, row.content)
+                result = {"host_id": host_id, "checkpoint": revision, "actor": identity.username, "name": saved["name"],
+                          "timestamp": datetime.now(timezone.utc).isoformat(), "audit_event_id": event_id}
+                history = json.dumps([result, *recent[:4]], ensure_ascii=False).encode("utf-8")
+                _install_managed_file(latest_path, "checkpoint activity", latest, history, 0o600)
+                _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
+                _clear_deployment_recovery(pending_path)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))}</p><p><a href="?{review}">Preview restore</a></p>', "409 Conflict")
+    except CatalogError as error:
+        detail = f'<p role="alert">{html.escape(str(error))}</p>'
+        if isinstance(error, DhcpValidationRejected):
+            detail += f'<pre>{html.escape(error.diagnostics)}</pre><pre>{html.escape(error.reproduce_command)}</pre>'
+        return page(detail, "400 Bad Request")
+    except OSError as error:
+        return page("<p>Restore could not be confirmed. Check Operations, the live files, and the audit log.</p>"
+                    + _file_error_detail(config, step, error), "500 Internal Server Error")
+    query["result"] = "checkpoint_applied"
+    return Response("303 See Other", (("Location", f"?{urlencode(query)}#configuration-checkpoints"),
+                                     ("Cache-Control", "no-store")), b"")
 
 
 def _apply_staged_deployment(action, revision, environ, body, config, identity):
@@ -5124,7 +5295,7 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
         "previous_sha256": _host_catalog_revision(previous), "candidate_sha256": _host_catalog_revision(content),
     }
     try:
-        previous_name = {"inventory": "previous.yml", "settings": "previous.conf"}.get(kind, "previous.cfg")
+        previous_name = {"inventory": "previous.yml", "hosts": "previous.yml", "settings": "previous.conf"}.get(kind, "previous.cfg")
         for name, data in ((previous_name, previous), ("manifest.json", json.dumps(manifest).encode("utf-8"))):
             with open(os.path.join(directory, name), "wb") as stream:
                 stream.write(data)
@@ -6221,8 +6392,7 @@ def dispatch(
             response = _html_response(title, "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
             return replace(response, headers=response.headers + (("Allow", "GET"),))
         content, status = _deployment_review(
-            active, _query_value(params, "host_id"), identity,
-            environ.get("PROVMANAGER_CSRF_SECRET", ""), _query_value(params, "revision"),
+            active, _query_value(params, "host_id"), _query_value(params, "revision"),
         )
         return _html_response(title, content, status, public=False, identity=identity, config=active)
     if action == "deployment_history":
@@ -6234,6 +6404,9 @@ def dispatch(
             return replace(response, headers=response.headers + (("Allow", "GET"),))
         content, status = _deployment_history(active, params)
         return _html_response(title, content, status, public=False, identity=identity, config=active)
+    if action == "checkpoint_apply":
+        return _apply_checkpoint(active, _query_value(params, "id"), _query_value(params, "checkpoint"),
+                                 environ, body, identity)
     if action == "checkpoint_save":
         return _save_checkpoint(active, _query_value(params, "id"), environ, body, identity)
     if action == "deployment_stage":

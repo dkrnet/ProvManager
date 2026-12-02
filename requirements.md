@@ -444,6 +444,8 @@ All pages described below shall share the presentation, authorization, error, ca
 
 - Checkpoint restore preview shall require Apply permission and remain read-only. Validate the saved host settings against the current catalogs, report conflicting values and their owning hosts, and show changed host fields, proposed destinations, and output status. Construct shared DHCP reservations and Ansible inventory from the saved host settings and current settings for all other hosts. Use the saved boot and Kickstart contents for the proposed restore.
 
+- Applying a checkpoint shall require Apply and host write permissions and a CSRF-protected POST bound to the saved checkpoint, current host catalog, proposed contents, and destination revisions. Recheck under the host catalog and publishing locks. Validate changed DHCP reservations and respect publishing enable flags. Back up changed destinations, including the host catalog, and record recovery information before writing. Roll back attempted writes on failure where possible. Audit the outcome, retain the original checkpoint, and allow it to be applied again after subsequent changes. Operations shall show recent successful restores, interrupted restores and their recovery information, and legacy deployment history. Start new deployments from the host checkpoint workflow.
+
 ## Inventory Generation
 
 - The generated Ansible inventory shall include only eligible enabled hosts and their intended groups/variables in stable order.
