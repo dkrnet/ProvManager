@@ -683,7 +683,9 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     confirmation_content = saved_page.body.split(b"</h1>", 1)[1].split(b"</main>", 1)[0]
     assert b"<a " not in confirmation_content
     assert include.read_bytes() == b"host example.test {\n    hardware ethernet 02:00:00:00:00:01;\n    fixed-address 192.0.2.11;\n}\n"
-    assert b"<strong>Current</strong>" in request("operations").body
+    dashboard = request("operations").body
+    assert (b'<strong>Current</strong> <small class="summary-text">(DHCP status reflects the include file on disk. '
+            b'Service reload is manual.)</small>') in dashboard
     assert validations == [include.read_bytes()] * 3
     assert list(tmp_path.glob("dhcp-validation-*")) == [retained]
     assert include.stat().st_mode & 0o777 == 0o640

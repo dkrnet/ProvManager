@@ -186,7 +186,8 @@ def test_upper_pagination_shares_summary_row_with_matching_count(tmp_path: Path)
     assert b"1 matching record(s)" in summary
     assert b'<select name="page" aria-label="Page"' in summary
     assert b'<option value="1" selected>1</option></select> of 1' in summary
-    assert b".list-summary{display:flex;justify-content:space-between;align-items:center;gap:1rem;font-size:.82rem}" in response.body
+    assert b".list-summary{display:flex;justify-content:space-between;align-items:center;gap:1rem}" in response.body
+    assert b".list-summary,.summary-text{font-size:.82rem}" in response.body
 
 
 def test_host_filters_combine_and_are_preserved_across_navigation(tmp_path: Path) -> None:
