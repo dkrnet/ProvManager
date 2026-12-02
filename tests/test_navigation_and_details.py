@@ -320,6 +320,96 @@ def test_role_editor_checks_path_and_dependents(tmp_path: Path) -> None:
     assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 4
 
 
+
+
+@pytest.mark.parametrize("kind", ["installer", "role", "template"])
+def test_catalog_retirement_checks_current_and_published_references(tmp_path: Path, kind: str) -> None:
+    boot_root = tmp_path / "efi"
+    boot_root.mkdir()
+    generated = tmp_path / "generated"
+    generated.mkdir()
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    config = replace(_config(tmp_path), lock_dir=str(tmp_path), tftp_root=str(boot_root),
+                     generated_output_dir=str(generated), audit_log_file=str(audit))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+    catalog = kind + "s"
+    path = Path(getattr(config, provmanager.CATALOG_ACTIONS[catalog][1]))
+    hosts = Path(config.hosts_file)
+    templates = Path(config.templates_file)
+
+    def write(path, records):
+        path.write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": records}), encoding="utf-8")
+
+    def request(action, method="GET", data=None, actor=admin):
+        return dispatch(
+            {"QUERY_STRING": urlencode({"action": action, "id": "resource"}), "REMOTE_USER": actor.username,
+             "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
+             "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+            urlencode(data or {}).encode(), config, lambda username, active: actor,
+        )
+
+    def confirmation(response):
+        assert response.status == "200 OK"
+        return {key: re.search(fr'name="{key}" value="([0-9a-f]+)"'.encode(), response.body)[1].decode()
+                for key in ("revision", "csrf")}
+
+    write(path, [{"id": "resource", "name": "Resource", "enabled": True}])
+    assert f">Retire {kind}</a>".encode() in request(f"{kind}_view").body
+    assert f">Retire {kind}</a>".encode() not in request(f"{kind}_view", actor=viewer).body
+    assert request(f"{kind}_retire", actor=viewer).status == "403 Forbidden"
+    retire = confirmation(request(f"{kind}_retire"))
+    assert request(f"{kind}_retire", "POST", {**retire, "csrf": "0" * 64}).status == "403 Forbidden"
+
+    host = {"id": "h", "hostname": "build.example", "enabled": False, "provisioning_state": "unconfigured"}
+    host_ref = {"installer": {"installer_id": "resource"}, "role": {"role_ids": ["resource"]},
+                "template": {"kickstart_template_id": "resource"}}[kind]
+    write(hosts, [{**host, **host_ref}])
+    blocked = request(f"{kind}_retire", "POST", retire)
+    assert blocked.status == "409 Conflict" and b"Host build.example references" in blocked.body
+
+    write(hosts, [host])
+    if kind != "template":
+        write(templates, [{"id": "dependent", "name": "Deployment template", "enabled": False, **host_ref}])
+        blocked = request(f"{kind}_retire", "POST", retire)
+        assert blocked.status == "409 Conflict" and b"Template Deployment template references" in blocked.body
+        write(templates, [])
+
+    target = boot_root / "published.cfg"
+    target.write_bytes(b"active")
+    references = {"installers": [], "roles": [], "templates": []}
+    references[catalog].append("resource")
+    provmanager._record_publication(config, "boot", "h", admin.username, str(target), None, b"active", references)
+    blocked = request(f"{kind}_retire", "POST", retire)
+    assert blocked.status == "409 Conflict" and b"published UEFI boot configuration for build.example" in blocked.body
+    publication = Path(provmanager._publication_path(config, "boot", "h"))
+    old_record = json.loads(publication.read_bytes())
+    del old_record["references"]
+    publication.write_text(json.dumps(old_record), encoding="utf-8")
+    unknown = request(f"{kind}_retire", "POST", retire)
+    assert unknown.status == "409 Conflict" and b"has unverified references" in unknown.body
+    assert not audit.read_bytes()
+    target.unlink()
+
+    retired = request(f"{kind}_retire", "POST", retire)
+    assert retired.status == "303 See Other"
+    record, = load_catalog(str(path))
+    assert record["retired"] is True and record["enabled"] is False
+    assert f">Restore {kind}</a>".encode() in request(f"{kind}_view").body
+    assert request(f"{kind}_edit").status == "409 Conflict"
+    assert request(f"{kind}_retire", "POST", retire).status == "409 Conflict"
+
+    restore = confirmation(request(f"{kind}_restore"))
+    assert request(f"{kind}_restore", "POST", restore, viewer).status == "403 Forbidden"
+    assert request(f"{kind}_restore", "POST", restore).status == "303 See Other"
+    record, = load_catalog(str(path))
+    assert "retired" not in record and record["enabled"] is False
+    assert [json.loads(line)["action"] for line in audit.read_bytes().splitlines()] == [
+        f"{kind}_retire", f"{kind}_retire", f"{kind}_restore", f"{kind}_restore",
+    ]
+
+
 def test_template_editor_saves_declarations_and_ordered_roles(tmp_path: Path) -> None:
     kickstart = tmp_path / "kickstart"
     kickstart.mkdir()

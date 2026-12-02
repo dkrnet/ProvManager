@@ -266,6 +266,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - `host_edit` shall prepopulate the current record and revision; `host_update` shall preserve identity, detect stale revisions, invalidate derived output as necessary, and redirect on success.
 - Host changes to installer, template, roles, MAC/IP, or hostname shall mark generated output stale or identify regeneration needs, not silently apply changes.
 - `host_clone` and `host_clone_submit` shall preserve reusable selections, require a distinct hostname/hardware ID, allocate a new stable ID, clear execution history, and default the clone to `unconfigured`.
+- Verify installer, role, and template retirement and restoration enforce permissions and CSRF, block current and recorded published references, preserve records, and audit successful transitions.
 - Verify enable/disable, retire/restore where implemented, and permanent-delete flows require POST, permission, confirmation, and dependency/active-job checks.
 - Disabling shall exclude a host from new active outputs while leaving already-deployed output unchanged until authorized apply.
 - Permanent deletion shall require admin permission and host-name confirmation; history/active-work retention checks shall block unsafe deletion.

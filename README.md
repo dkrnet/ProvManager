@@ -218,6 +218,19 @@ whose provisioning interface has MAC address `bc:24:11:60:b4:cc` publishes
 to `TFTP_ROOT/grub.cfg-01-bc-24-11-60-b4-cc`. Review the target and rendered
 content, then confirm. Existing files are backed up before replacement.
 
+### Retire or restore catalog records
+
+Open an installer, Ansible role, or template and select **Retire** to archive
+the record. Current host and template references, including references from
+disabled records, must be resolved first. ProvManager also checks references
+recorded for the latest published boot and Kickstart files that still match
+what was published. An older publication that still matches its recorded checksum
+blocks retirement until its references are verified through publishing review.
+
+**Restore** makes the record editable and leaves it disabled until you
+enable it. Retire and Restore preserve the record's ID and source files and
+are recorded in the audit log.
+
 ### Save a host configuration checkpoint
 
 Open a host's details and select **Preview configuration** under

@@ -359,6 +359,10 @@ All pages described below shall share the presentation, authorization, error, ca
 - Permanent deletion is admin-only, requires a confirmation naming the host, and is blocked if active work or required audit/reference retention would be violated.
 - Each successful change redirects to the relevant detail/list with a result message.
 
+## Retire and Restore Installers, Roles, and Templates
+
+- Catalog Write users may retire or restore records with a CSRF-protected confirmation. Check dependencies under the catalog and host publication locks before retirement and name the blocking records. References from current hosts and templates, including disabled records, and recorded references from the latest still-published host outputs shall block retirement. Preserve retired records and source files. Restore records in a disabled state and audit both changes.
+
 ## Installer List — `action=installers`
 
 - Display Name, OS family/version, Architecture, Source type, Enabled, Validation, Referencing Hosts, Updated.

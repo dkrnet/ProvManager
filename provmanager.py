@@ -79,7 +79,12 @@ ROLE_CAPABILITIES = {
     "provisioning_viewer": frozenset({"hosts_read", "catalogs_read", "preview"}),
 }
 
+CATALOG_LIFECYCLE_ACTIONS = frozenset(
+    f"{kind}_{action}" for kind in ("installer", "role", "template") for action in ("retire", "restore")
+)
+
 ACTION_CAPABILITIES = {
+    **dict.fromkeys(CATALOG_LIFECYCLE_ACTIONS, "catalogs_write"),
     "hosts": "hosts_read",
     "save_catalog_view": "hosts_read",
     "record_catalog_search": "hosts_read",
@@ -255,6 +260,9 @@ def _host_edit_token(secret: str, actor: str, record_id: str, revision: str, act
 
 
 AUDIT_ACTIONS = {
+    **{action: (label, f"{label} {operation}")
+       for kind, label in (("installer", "Installer"), ("role", "Ansible role"), ("template", "Template"))
+       for action, operation in ((f"{kind}_retire", "retirement"), (f"{kind}_restore", "restoration"))},
     "host_create_submit": ("Host", "Host creation"),
     "host_clone_submit": ("Host", "Host cloning"),
     "host_update": ("Host", "Host details and provisioning selections edit"),
@@ -1158,6 +1166,11 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                 report(action, record, Finding("error", resource, "Description exceeds the configured character limit."), "description")
             if not isinstance(record.get("enabled", True), bool):
                 report(action, record, Finding("error", resource, "Enabled must be true or false."), "enabled")
+            if action != "hosts" and (
+                not isinstance(record.get("retired", False), bool)
+                or (record.get("retired") is True and record.get("enabled") is not False)
+            ):
+                report(action, record, Finding("error", resource, "A retired record must be disabled and retired must be true or false."), "retired")
             for field in ("created_at", "updated_at"):
                 if field in record and not _is_utc_timestamp(record[field]):
                     report(action, record, Finding("error", resource, f"{field} must be an ISO 8601 UTC timestamp."), field)
@@ -2988,6 +3001,8 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
             cells = []
             for index, column in enumerate(columns):
                 value = html.escape(_display_value(record.get(column), column))
+                if column == "enabled" and action != "hosts" and record.get("retired") is True:
+                    value = "Retired"
                 if index == 0:
                     value = '<a href="?action={}&amp;id={}">{}</a>'.format(
                         detail_action, html.escape(str(record["id"]), quote=True), value
@@ -3039,8 +3054,7 @@ def _reference_value(key: str, value: Any, catalogs: Mapping[str, List[Dict[str,
     return None
 
 
-def _dependency_section(catalog_action: str, record: Dict[str, Any], catalogs: Mapping[str, List[Dict[str, Any]]]) -> str:
-    record_id = record["id"]
+def _catalog_dependents(catalog_action, record_id, catalogs):
     dependencies = []
     if catalog_action == "installers":
         dependencies.extend(("hosts", item) for item in catalogs["hosts"] if item.get("installer_id") == record_id)
@@ -3053,6 +3067,11 @@ def _dependency_section(catalog_action: str, record: Dict[str, Any], catalogs: M
             )
     elif catalog_action == "templates":
         dependencies.extend(("hosts", item) for item in catalogs["hosts"] if any(item.get(field) == record_id for field in HOST_TEMPLATE_TYPES))
+    return dependencies
+
+
+def _dependency_section(catalog_action, record, catalogs):
+    dependencies = _catalog_dependents(catalog_action, record["id"], catalogs)
     if catalog_action == "hosts":
         return ""
     if not dependencies:
@@ -3782,6 +3801,7 @@ def _checkpoint_read(path, host_id, revision):
             or not _is_utc_timestamp(data["created_at"])
             or set(data["outputs"]) != {"UEFI boot", "Kickstart", "DHCP reservation", "Ansible inventory entry"}
             or not all(isinstance(value, str) for value in data["outputs"].values())
+            or ("references" in data and not _valid_catalog_references(data["references"]))
         ):
             raise ValueError
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
@@ -3893,6 +3913,14 @@ def _checkpoint_restore_plan(config, current, document, saved):
     selected, proposed_catalogs, findings, conflicts = _checkpoint_proposal(
         config, current["id"], document, saved["settings"]
     )
+    for catalog, references in saved.get("references", {}).items():
+        current_records = {record["id"]: record for record in proposed_catalogs[catalog]}
+        for record_id in references:
+            record = current_records.get(record_id)
+            if record is None:
+                conflicts.append(f'The checkpoint references a missing {catalog[:-1]} ({record_id}).')
+            elif record.get("retired") is True:
+                conflicts.append(f'The checkpoint references retired {catalog[:-1]} {record.get("name") or record_id}.')
     if conflicts:
         return selected, [], conflicts
     outputs = saved["outputs"]
@@ -4228,7 +4256,8 @@ def _save_checkpoint(config, host_id, source, environ, body, identity):
         event_id = str(uuid.uuid4())
         data = {"format": 1, "revision": revision, "host_id": host_id, "name": name, "description": description,
                 "created_at": datetime.now(timezone.utc).isoformat(), "actor": identity.username,
-                "audit_event_id": event_id, "settings": settings, "outputs": outputs}
+                "audit_event_id": event_id, "settings": settings, "outputs": outputs,
+                "references": _host_catalog_references(host, catalogs["templates"])}
         if source:
             data["source"] = source
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -4406,10 +4435,13 @@ def _apply_checkpoint(config, host_id, revision, environ, body, identity):
                 saved = _checkpoint_read(os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json"), host_id, revision)
             except FileNotFoundError:
                 return page("<p>The checkpoint was not found.</p>", "404 Not Found")
-            _, _, plan, conflicts = _checkpoint_restore_state(config, host_id, saved)
+            _, selected, plan, conflicts = _checkpoint_restore_state(config, host_id, saved)
             if (conflicts or not _checkpoint_apply_eligible(plan)
                 or not hmac.compare_digest(token, _checkpoint_apply_token(secret, identity, saved, plan))):
                 raise HostCatalogConflict("The restore could not be verified. Preview it again to check current settings and destinations.")
+            references = saved.get("references")
+            if references is None:
+                references = _host_catalog_references(selected, load_catalog(config.templates_file))
             recent = _checkpoint_activity(root)
             latest, _ = _managed_file_snapshot(latest_path, "checkpoint activity", create=True, max_bytes=32768)
             changes = []
@@ -4459,7 +4491,7 @@ def _apply_checkpoint(config, host_id, revision, environ, body, identity):
                 step = "Record the completed checkpoint restore"
                 for row in plan:
                     if row.kind in ("boot", "kickstart"):
-                        _record_publication(config, row.kind, host_id, identity.username, row.target, row.locator, row.content)
+                        _record_publication(config, row.kind, host_id, identity.username, row.target, row.locator, row.content, references)
                 result = {"host_id": host_id, "checkpoint": revision, "actor": identity.username, "name": saved["name"],
                           "timestamp": datetime.now(timezone.utc).isoformat(), "audit_event_id": event_id}
                 history = json.dumps([result, *recent[:4]], ensure_ascii=False).encode("utf-8")
@@ -4570,6 +4602,23 @@ def _publish_inventory(action, environ, body, config, identity):
     return Response("303 See Other", (("Location", "?action=preview&result=inventory_published"), ("Cache-Control", "no-store")), b"")
 
 
+def _host_catalog_references(host, templates):
+    selected = {host[field] for field in HOST_TEMPLATE_TYPES if isinstance(host.get(field), str) and host[field]}
+    sources = [host, *(template for template in templates if template["id"] in selected)]
+    return {
+        "templates": sorted(selected),
+        "installers": sorted({item["installer_id"] for item in sources if isinstance(item.get("installer_id"), str)}),
+        "roles": sorted({role_id for item in sources if isinstance(item.get("role_ids"), list)
+                         for role_id in item["role_ids"] if isinstance(role_id, str)}),
+    }
+
+
+def _valid_catalog_references(value):
+    return isinstance(value, dict) and set(value) == {"installers", "roles", "templates"} and all(
+        isinstance(ids, list) and all(isinstance(item, str) for item in ids) for ids in value.values()
+    )
+
+
 def _publication_path(config, kind, host_id):
     identifier = _host_catalog_revision(host_id.encode("utf-8"))
     return os.path.join(config.lock_dir, f"published-{kind}-{identifier}.json")
@@ -4586,6 +4635,7 @@ def _read_publication(config, kind, host_id):
         if (
             not isinstance(record, dict) or record.get("host_id") != host_id or record.get("kind") != kind
             or any(not isinstance(record.get(field), str) for field in ("target", "revision", "published_at"))
+            or ("references" in record and not _valid_catalog_references(record["references"]))
         ):
             raise ValueError
         return record
@@ -4599,10 +4649,10 @@ def _publication_revision(target, locator, content):
     )
 
 
-def _record_publication(config, kind, host_id, actor, target, locator, content):
+def _record_publication(config, kind, host_id, actor, target, locator, content, references):
     record = {
         "host_id": host_id, "kind": kind, "actor": actor, "target": target,
-        "revision": _publication_revision(target, locator, content),
+        "revision": _publication_revision(target, locator, content), "references": references,
         "sha256": _host_catalog_revision(content), "published_at": datetime.now(timezone.utc).isoformat(),
     }
     descriptor, temporary = tempfile.mkstemp(prefix=".publication-", dir=config.lock_dir)
@@ -4762,15 +4812,18 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
 
     def candidate():
         catalogs, findings = _validated_catalog_snapshot(config)
-        return _host_file_candidate(config, kind, host_id, catalogs, findings)
+        target, locator, content = _host_file_candidate(config, kind, host_id, catalogs, findings)
+        host = next(item for item in catalogs["hosts"] if item["id"] == host_id)
+        return target, locator, content, _host_catalog_references(host, catalogs["templates"])
 
-    def token_for(target, locator, content, revision):
-        reviewed = json.dumps([_publication_revision(target, locator, content), revision])
+    def token_for(target, locator, content, revision, references):
+        reviewed = json.dumps([_publication_revision(target, locator, content), revision, references], sort_keys=True)
         return _host_edit_token(secret, identity.username, host_id, reviewed, submit_action)
 
-    def is_recorded(target, locator, content):
+    def is_recorded(target, locator, content, references):
         record = _read_publication(config, kind, host_id)
-        return record is not None and record["revision"] == _publication_revision(target, locator, content)
+        return (record is not None and record.get("references") == references
+                and record["revision"] == _publication_revision(target, locator, content))
 
     step = f"Prepare the {label} candidate"
     try:
@@ -4788,14 +4841,14 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                     raise ValueError
             except (ValueError, UnicodeError):
                 return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
-        target, locator, content = candidate()
+        target, locator, content, references = candidate()
         if method == "GET":
             step = f"Read the {label} target"
             metadata, previous = _managed_file_snapshot(target, f"{label} target", create=True)
             revision = _host_catalog_revision(previous) if previous is not None else "missing"
             needs_read_permission = boot and metadata is not None and not metadata.st_mode & stat.S_IROTH
             current = previous == content and not needs_read_permission
-            recorded = current and is_recorded(target, locator, content)
+            recorded = current and is_recorded(target, locator, content, references)
             adopt_notice = (
                 '<p>The existing file matches this output. Confirm to record it without rewriting it.</p>'
                 if current and not recorded else ""
@@ -4805,7 +4858,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                 f'{adopt_notice}'
                 f'<form method="post" action="?{submit_query}">'
                 f'<input type="hidden" name="revision" value="{revision}">'
-                f'<input type="hidden" name="csrf" value="{token_for(target, locator, content, revision)}">'
+                f'<input type="hidden" name="csrf" value="{token_for(target, locator, content, revision, references)}">'
                 f'<button type="submit">{title}</button></form>'
             )
             retrieval = f'<p>Installer retrieval location <code>{html.escape(locator)}</code></p>' if locator else ""
@@ -4821,16 +4874,16 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
             def prepare(previous):
                 nonlocal step, publishing
                 step = f"Recheck the {label} candidate"
-                latest_target, latest_locator, latest_content = candidate()
+                latest_target, latest_locator, latest_content, latest_references = candidate()
                 if target != latest_target or not hmac.compare_digest(
-                    token, token_for(latest_target, latest_locator, latest_content, revision)
+                    token, token_for(latest_target, latest_locator, latest_content, revision, latest_references)
                 ):
                     raise HostCatalogConflict("The confirmation is stale or invalid. Review the candidate again.")
                 needs_read_permission = boot and previous is not None and not (
                     os.stat(target, follow_symlinks=False).st_mode & stat.S_IROTH
                 )
                 unchanged = previous == latest_content and not needs_read_permission
-                if unchanged and is_recorded(latest_target, latest_locator, latest_content):
+                if unchanged and is_recorded(latest_target, latest_locator, latest_content, latest_references):
                     return latest_content
                 if previous is not None and not unchanged:
                     step = f"Back up the {label} target"
@@ -4845,7 +4898,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
                 nonlocal step
                 if publishing:
                     step = "Record the published file"
-                    _record_publication(config, kind, host_id, identity.username, target, locator, content)
+                    _record_publication(config, kind, host_id, identity.username, target, locator, content, references)
                     step = "Record the completed publish"
                     _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
 
@@ -4913,6 +4966,145 @@ def _ready_catalog_dependents(catalog, record_id, catalogs):
         or any(isinstance(host.get(field), str) and host[field] in templates_using_role for field in HOST_TEMPLATE_TYPES)
         for host in ready
     )
+
+
+def _catalog_retirement_blockers(config, catalog, record_id, catalogs):
+    blockers = []
+    for source, item in _catalog_dependents(catalog, record_id, catalogs):
+        if (source == "hosts" and item.get("provisioning_state") == "retired") or item.get("retired") is True:
+            continue
+        name = (item.get("hostname") if source == "hosts" else item.get("name")) or item["id"]
+        label = "Host" if source == "hosts" else "Template"
+        blockers.append(f"{label} {name} references this record.")
+    if os.path.isabs(config.generated_output_dir) and _checkpoint_pending(config.generated_output_dir):
+        blockers.append("Resolve the interrupted checkpoint apply before retiring records.")
+    for host in catalogs["hosts"]:
+        for kind, label in (("boot", "UEFI boot"), ("kickstart", "Kickstart")):
+            record = _read_publication(config, kind, host["id"])
+            if not record:
+                continue
+            references = record.get("references")
+            if references is not None and record_id not in references[catalog]:
+                continue
+            root = config.tftp_root if kind == "boot" else config.kickstart_root
+            if not _inside(record["target"], root):
+                raise CatalogError("A published configuration target is outside its configured root.")
+            try:
+                revision = _checkpoint_target_revision(record["target"], label)
+            except FileNotFoundError:
+                continue
+            if revision["sha256"] == record.get("sha256"):
+                name = host.get("hostname") or host["id"]
+                if references is None:
+                    blockers.append(f"The published {label} configuration for {name} has unverified references. Review its publication first.")
+                else:
+                    blockers.append(f"The published {label} configuration for {name} references this record.")
+    return blockers
+
+
+def _catalog_lifecycle(action, environ, body, record_id, config, identity):
+    kind, operation = action.split("_")
+    catalog = kind + "s"
+    retiring = operation == "retire"
+    title = f"{operation.capitalize()} {kind}"
+    path_field = CATALOG_ACTIONS[catalog][1]
+    target = getattr(config, path_field)
+    other_paths = [getattr(config, definition[1]) for name, definition in CATALOG_ACTIONS.items() if name != catalog]
+    other_paths.extend((config.site_config_file, config.audit_log_file, config.dhcp_config_file,
+                        config.dhcp_hosts_file, config.inventory_output_file))
+    detail = "?" + urlencode({"action": f"{kind}_view", "id": record_id})
+    confirm = "?" + urlencode({"action": action, "id": record_id})
+
+    def page(content, status="200 OK"):
+        return _html_response(title, content, status, public=False, identity=identity, config=config)
+
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Catalog changes require a configured CSRF secret.</p>", "503 Service Unavailable")
+    if not record_id:
+        return page("<p>A record ID is required.</p>", "400 Bad Request")
+    if not os.path.isabs(target) or any(os.path.realpath(target) == os.path.realpath(path) for path in other_paths if path):
+        return page(f"<p>{path_field.upper()} must be a separate, absolute catalog path.</p>", "400 Bad Request")
+    method = environ.get("REQUEST_METHOD", "GET")
+    if method not in ("GET", "POST"):
+        response = page("<p>This action requires GET or POST.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", "GET, POST"),))
+    if len(body) > HOST_FORM_LIMIT:
+        return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
+    if method == "POST":
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded confirmation form.</p>", "415 Unsupported Media Type")
+        try:
+            fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=2)
+            if set(fields) != {"csrf", "revision"} or any(len(values) != 1 for values in fields.values()):
+                raise ValueError
+            token, revision = fields["csrf"][0], fields["revision"][0]
+            if not re.fullmatch(r"[0-9a-f]{64}", revision):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
+        if not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, action)):
+            return page("<p>The confirmation could not be verified.</p>", "403 Forbidden")
+
+    try:
+        with ExitStack() as stack:
+            if method == "POST":
+                for name in CATALOG_ACTIONS:
+                    stack.enter_context(_managed_file_lock(config.lock_dir, f"{name}.yaml.lock", title))
+                stack.enter_context(_managed_file_lock(config.lock_dir, "host-publications.lock", title))
+            original, payload = _managed_file_snapshot(target, f"{kind} catalog", create=True)
+            if original is None:
+                raise CatalogError(f"The {kind} catalog must already exist.")
+            current_revision = _host_catalog_revision(payload)
+            if method == "POST" and revision != current_revision:
+                raise HostCatalogConflict("The catalog changed. Reload confirmation and try again.")
+            document = _parse_catalog_document(payload)
+            record = next((item for item in document["records"] if item["id"] == record_id), None)
+            if record is None:
+                return page(f"<p>The {kind} was not found.</p>", "404 Not Found")
+            if retiring == (record.get("retired") is True):
+                raise CatalogError(f"This {kind} is already retired." if retiring else f"Only retired {kind}s can be restored.")
+            if retiring:
+                catalogs = {name: load_catalog(getattr(config, definition[1]))
+                            for name, definition in CATALOG_ACTIONS.items() if name != catalog}
+                catalogs[catalog] = document["records"]
+                blockers = _catalog_retirement_blockers(config, catalog, record_id, catalogs)
+                if blockers:
+                    items = "".join(f"<li>{html.escape(message)}</li>" for message in blockers)
+                    return page(f'<p>Retirement is blocked by current references.</p><ul>{items}</ul>'
+                                f'<p><a href="{html.escape(detail)}">Return to {kind}</a></p>', "409 Conflict")
+            if method == "GET":
+                token = _host_edit_token(secret, identity.username, record_id, current_revision, action)
+                name = html.escape(str(record.get("name") or record_id))
+                explanation = ("The record will be disabled and retained." if retiring
+                               else "The record will remain disabled until you enable it.")
+                return page(
+                    f'<p>{title} <strong>{name}</strong>?</p><p>{explanation}</p>'
+                    f'<form method="post" action="{html.escape(confirm)}">'
+                    f'<input type="hidden" name="revision" value="{current_revision}">'
+                    f'<input type="hidden" name="csrf" value="{token}">'
+                    f'<button type="submit">{title}</button> <a href="{html.escape(detail)}">Cancel</a></form>'
+                )
+            if retiring:
+                record["retired"] = True
+            else:
+                record.pop("retired", None)
+            record.update(enabled=False, updated_at=datetime.now(timezone.utc).isoformat(), updated_by=identity.username)
+            updated = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
+            event_id = str(uuid.uuid4())
+            with _open_host_audit(config, target) as audit:
+                _host_edit_audit(audit, identity, event_id, record_id, "prepared", action)
+                _install_managed_file(target, f"{kind} catalog", original, updated, stat.S_IMODE(original.st_mode))
+                _host_edit_audit(audit, identity, event_id, record_id, "saved", action)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))} <a href="{html.escape(confirm)}">Reload confirmation</a>.</p>', "409 Conflict")
+    except CatalogError as error:
+        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
+    except OSError as error:
+        return page("<p>The catalog change could not be confirmed. Check the catalog and audit log.</p>"
+                    + _file_error_detail(config, title, error), "500 Internal Server Error")
+    result = "retired" if retiring else "restored"
+    return Response("303 See Other", (("Location", f"{detail}&result={result}"), ("Cache-Control", "no-store")), b"")
 
 
 def _catalog_editor(action, environ, body, record_id, config, identity):
@@ -5069,6 +5261,8 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
         record = {} if creating else next((item for item in records if item["id"] == record_id), None)
         if record is None:
             return page(f"<p>The {kind} was not found.</p>", "404 Not Found")
+        if record.get("retired") is True:
+            return page(f"<p>Restore this {kind} before editing it.</p>", "409 Conflict")
         dependencies = ""
         if not creating:
             try:
@@ -5128,6 +5322,8 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
                     records.append(record)
                 elif record is None:
                     raise HostCatalogConflict(f"The {kind} no longer exists.")
+                if record.get("retired") is True:
+                    raise CatalogError(f"Restore this {kind} before editing it.")
                 disabling = not creating and record.get("enabled", True) is not False and values["enabled"] == "false"
                 previous_installer = record.get("installer_id")
                 old_roles = record.get("role_ids", [])
@@ -5235,6 +5431,8 @@ def _edit_template_source(action, environ, body, record_id, config, identity):
         template = next((item for item in templates if item["id"] == record_id), None)
         if template is None:
             return None
+        if template.get("retired") is True:
+            raise CatalogError("Restore this template before editing its source.")
         path = template.get("content_path")
         root = _template_content_root(template.get("template_type"), config)
         if not root or not isinstance(path, str) or not _inside(path, root) or os.path.islink(path):
@@ -5954,6 +6152,8 @@ def dispatch(
         return _html_response("Forbidden", "<p>You do not have permission to perform this action.</p>", "403 Forbidden", public=False, identity=identity, config=active)
     if action in ("host_edit", "host_update", "host_create", "host_create_submit", "host_clone", "host_clone_submit"):
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
+    if action in CATALOG_LIFECYCLE_ACTIONS:
+        return _catalog_lifecycle(action, environ, body, _query_value(params, "id"), active, identity)
     if action in ("host_retire", "host_restore"):
         return _host_lifecycle(action, environ, body, params.get("id", [""])[0], active, identity)
     if action in (
@@ -6103,12 +6303,22 @@ def dispatch(
         if catalog_action in ("installers", "roles", "templates") and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
             kind = catalog_action[:-1]
             edit_query = html.escape(urlencode({"action": f"{kind}_edit", "id": record_id}), quote=True)
-            detail = f'<p><a href="?{edit_query}">Edit {kind}</a></p>' + detail
-            if catalog_action == "templates":
+            retired = record.get("retired") is True
+            operation = "restore" if retired else "retire"
+            lifecycle = html.escape(urlencode({"action": f"{kind}_{operation}", "id": record_id}))
+            actions = [] if retired else [f'<a href="?{edit_query}">Edit {kind}</a>']
+            if catalog_action == "templates" and not retired:
                 source_query = html.escape(urlencode({"action": "template_source_edit", "id": record_id}), quote=True)
-                detail = f'<p><a href="?{source_query}">Edit template source</a></p>' + detail
+                actions.append(f'<a href="?{source_query}">Edit template source</a>')
                 if _query_value(params, "result") == "source_saved":
                     detail = '<p role="status">Template source saved.</p>' + detail
+            actions.append(f'<a href="?{lifecycle}">{operation.capitalize()} {kind}</a>')
+            detail = f'<p>{" · ".join(actions)}</p>' + detail
+            result = _query_value(params, "result")
+            if result == "retired" and retired:
+                detail = f'<p role="status">{kind.capitalize()} retired.</p>' + detail
+            elif result == "restored" and not retired and record.get("enabled") is False:
+                detail = f'<p role="status">{kind.capitalize()} restored and disabled.</p>' + detail
         if (
             catalog_action == "hosts" and active.enable_kickstart_publish and "apply" in identity.capabilities
             and _query_value(params, "result") == "kickstart_published"
