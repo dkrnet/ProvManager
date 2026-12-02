@@ -121,6 +121,7 @@ ACTION_CAPABILITIES = {
     "template_source_update": "catalogs_write",
     "operations": "operations_read",
     "checkpoint_save": "generate",
+    "checkpoint_rename": "generate",
     "checkpoint_apply": "apply",
     "preview": "preview",
     "dhcp_preview": "preview",
@@ -281,6 +282,7 @@ AUDIT_ACTIONS = {
     "template_update": ("Template", "Template edit"),
     "template_source_update": ("Template", "Template source edit"),
     "checkpoint_save": ("Host", "Saved configuration checkpoint"),
+    "checkpoint_rename": ("Host", "Configuration checkpoint rename"),
     "checkpoint_apply": ("Host", "Configuration checkpoint restore"),
     "settings_update": ("Site configuration", "Settings edit"),
 }
@@ -3826,8 +3828,12 @@ def _checkpoint_prefix(host_id):
 
 
 def _checkpoint_read(path, host_id, revision):
+    payload = _read_managed_output(path, "checkpoint", CHECKPOINT_LIMIT + 1)
+    return _checkpoint_decode(payload, host_id, revision)
+
+
+def _checkpoint_decode(payload, host_id, revision):
     try:
-        payload = _read_managed_output(path, "checkpoint", CHECKPOINT_LIMIT + 1)
         if len(payload) > CHECKPOINT_LIMIT:
             raise ValueError
         data = json.loads(payload)
@@ -3991,7 +3997,8 @@ def _checkpoint_restore_state(config, host_id, saved):
 def _checkpoint_apply_token(secret, identity, saved, plan):
     reviewed = [[row.kind, row.target, row.locator, row.status, row.baseline,
                  _host_catalog_revision(row.content)] for row in plan]
-    payload = json.dumps([saved, reviewed], sort_keys=True, ensure_ascii=False).encode("utf-8")
+    configuration = {key: value for key, value in saved.items() if key != "name"}
+    payload = json.dumps([configuration, reviewed], sort_keys=True, ensure_ascii=False).encode("utf-8")
     return _host_edit_token(secret, identity.username, saved["host_id"],
                             _host_catalog_revision(payload), "checkpoint_apply")
 
@@ -4157,6 +4164,8 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             result = _query_value(params, "result")
             if result == "checkpoint_saved":
                 content += '<p role="status">Checkpoint saved.</p>'
+            elif result == "checkpoint_renamed":
+                content += '<p role="status">Checkpoint renamed.</p>'
             elif result == "checkpoint_applied":
                 content += '<p role="status">Checkpoint applied. Reload DHCP manually if reservations changed.</p>'
             content += f'<h3>{html.escape(saved["name"])}</h3>'
@@ -4171,6 +4180,8 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
                     query = html.escape(base + "&checkpoint=" + revision + "&checkpoint_restore=1")
                     content += f'<p><a href="?{query}#configuration-checkpoints">Preview restore</a></p>'
             if {"generate", "hosts_write"}.issubset(identity.capabilities) and len(secret) >= 32:
+                rename = html.escape(urlencode({"action": "checkpoint_rename", "id": host_id, "checkpoint": revision}))
+                content += f'<p><a href="?{rename}">Rename checkpoint</a></p>'
                 if _query_value(params, "checkpoint_revise") == "1":
                     token = _checkpoint_draft_token(secret, identity, host_id, revision)
                     content += '<h3>Clone checkpoint</h3>' + _checkpoint_draft_form(host_id, revision, token, saved["settings"])
@@ -4210,6 +4221,82 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
         )
     return (content + '<table><thead><tr><th scope="col">Name</th><th scope="col">Saved (UTC)</th>'
             f'<th scope="col">Saved by</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
+
+
+def _rename_checkpoint(config, host_id, revision, environ, body, identity):
+    action = "checkpoint_rename"
+
+    def page(content, status="200 OK"):
+        return _html_response("Rename checkpoint", content, status, public=False, identity=identity, config=config)
+
+    if not {"hosts_read", "hosts_write", "catalogs_read", "preview"}.issubset(identity.capabilities):
+        return page("<p>Host write and catalog preview access are required.</p>", "403 Forbidden")
+    method = environ.get("REQUEST_METHOD", "GET")
+    if method not in ("GET", "POST"):
+        response = page("<p>This action requires GET or POST.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", "GET, POST"),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Renaming requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    if not host_id or not re.fullmatch(r"[0-9a-f]{32}", revision):
+        return page("<p>Select a valid checkpoint.</p>", "400 Bad Request")
+    if len(body) > HOST_FORM_LIMIT:
+        return page("<p>The rename form is too large.</p>", "413 Payload Too Large")
+    if method == "POST":
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded rename form.</p>", "415 Unsupported Media Type")
+        try:
+            fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=2)
+            if set(fields) != {"csrf", "name"} or any(len(items) != 1 for items in fields.values()):
+                raise ValueError
+            token, name = fields["csrf"][0], fields["name"][0].strip()
+            if not name or len(name) > 120 or not name.isprintable() or not re.fullmatch(r"[0-9a-f]{64}", token):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            return page("<p>Enter a valid checkpoint name.</p>", "400 Bad Request")
+
+    query = {"id": host_id, "checkpoint": revision}
+    detail = "?" + urlencode({"action": "host_view", **query}) + "#configuration-checkpoints"
+    submit = "?" + urlencode({"action": action, **query})
+    try:
+        root = _checkpoint_root(config)
+        path = os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json")
+        with ExitStack() as stack:
+            if method == "POST":
+                stack.enter_context(_managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"))
+            metadata, payload = _managed_file_snapshot(path, "checkpoint", create=True, max_bytes=CHECKPOINT_LIMIT)
+            if metadata is None:
+                return page("<p>The checkpoint was not found.</p>", "404 Not Found")
+            saved = _checkpoint_decode(payload, host_id, revision)
+            expected = _host_edit_token(secret, identity.username, revision, _host_catalog_revision(payload), action)
+            if method == "GET":
+                return page(
+                    f'<form method="post" action="{html.escape(submit)}">'
+                    f'<input type="hidden" name="csrf" value="{expected}">'
+                    '<label for="checkpoint-name">Checkpoint name</label>'
+                    f'<input id="checkpoint-name" name="name" value="{html.escape(saved["name"])}" maxlength="120" required autofocus>'
+                    f'<p><button type="submit">Rename checkpoint</button> <a href="{html.escape(detail)}">Cancel</a></p></form>'
+                )
+            if not hmac.compare_digest(token, expected):
+                raise HostCatalogConflict("The checkpoint rename could not be verified. Open Rename checkpoint again.")
+            if saved["name"] != name:
+                updated = json.dumps({**saved, "name": name}, ensure_ascii=False).encode("utf-8")
+                if len(updated) > CHECKPOINT_LIMIT:
+                    raise CatalogError("The checkpoint exceeds the storage size limit.")
+                event_id = str(uuid.uuid4())
+                with _open_host_audit(config) as audit:
+                    _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
+                    _install_managed_file(path, "checkpoint", metadata, updated, stat.S_IMODE(metadata.st_mode))
+                    _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
+    except HostCatalogConflict as error:
+        return page(f'<p>{html.escape(str(error))}</p><p><a href="{html.escape(submit)}">Reload rename form</a></p>', "409 Conflict")
+    except CatalogError as error:
+        return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
+    except OSError:
+        return page("<p>The rename could not be confirmed. Check checkpoint history and the audit log before retrying.</p>",
+                    "500 Internal Server Error")
+    location = "?" + urlencode({"action": "host_view", **query, "result": "checkpoint_renamed"}) + "#configuration-checkpoints"
+    return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
 def _write_checkpoint(root, audit, identity, host, catalogs, name, description, settings, outputs, source=""):
@@ -6335,6 +6422,9 @@ def dispatch(
     if action == "checkpoint_apply":
         return _apply_checkpoint(active, _query_value(params, "id"), _query_value(params, "checkpoint"),
                                  environ, body, identity)
+    if action == "checkpoint_rename":
+        return _rename_checkpoint(active, _query_value(params, "id"), _query_value(params, "checkpoint"),
+                                  environ, body, identity)
     if action == "checkpoint_save":
         return _save_checkpoint(active, _query_value(params, "id"), _query_value(params, "source"), environ, body, identity)
     if action in ("save_catalog_view", "record_catalog_search"):

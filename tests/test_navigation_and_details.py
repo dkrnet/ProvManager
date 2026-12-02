@@ -1179,6 +1179,28 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     covered_response = request("action=host_update&id=h", "POST", urlencode(missing_choice).encode())
     assert covered_response.status == "303 See Other"
     assert set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) == files_after_save
+    revision = saved_before["revision"]
+    rename_query = f"action=checkpoint_rename&id=h&checkpoint={revision}"
+    detail_query = f"action=host_view&id=h&checkpoint={revision}"
+    restore_query = detail_query + "&checkpoint_restore=1"
+    assert b">Rename checkpoint</a>" in request(detail_query).body
+    assert request(rename_query, identity=viewer).status == "403 Forbidden"
+    form = request(rename_query)
+    assert b'value="Before host edit"' in form.body
+    rename_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
+    restore_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', request(restore_query).body)[1].decode()
+    rename_form = urlencode({"csrf": rename_token, "name": "Known <good> build"}).encode()
+    assert request(rename_query, "POST", rename_form, viewer).status == "403 Forbidden"
+    before_rename = {path: path.read_bytes() for path in protected}
+    renamed = request(rename_query, "POST", rename_form)
+    assert renamed.status == "303 See Other"
+    assert json.loads(pre_edit.read_bytes()) == {**saved_before, "name": "Known <good> build"}
+    assert all(path.read_bytes() == content for path, content in before_rename.items())
+    assert b"Known &lt;good&gt; build</a>" in request(detail_query).body
+    assert request(rename_query, "POST", rename_form).status == "409 Conflict"
+    assert request(f"action=checkpoint_apply&id=h&checkpoint={revision}", "POST",
+                   urlencode({"csrf": restore_token}).encode()).status == "303 See Other"
+
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:

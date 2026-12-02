@@ -248,7 +248,9 @@ configuration is ready and you have Generate permission. To proceed without
 one, explicitly select **Save without checkpointing the current configuration**.
 If a required checkpoint cannot be saved, the host edit is blocked.
 
-Open any saved set from **Checkpoint history** on the host. It shows the
+Open any saved set from **Checkpoint history** on the host. Use **Rename checkpoint**
+to change its display name. Its ID, saved settings, and outputs are preserved.
+The checkpoint page shows the
 saved outputs and host settings even after the current settings change. The
 CGI account needs write access to the private `GENERATED_OUTPUT_DIR`, the
 configured lock directory, and the audit log. Saving a checkpoint leaves the
