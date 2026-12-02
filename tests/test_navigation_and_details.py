@@ -1193,7 +1193,9 @@ def test_rendered_template_preview_is_allowlisted_escaped_and_authorized(tmp_pat
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     query = "action=template_preview&host_id=host&template_id=setup"
-    assert b"Preview selected template" in _dispatch("action=host_view&id=host", viewer, config).body
+    detail = _dispatch("action=host_view&id=host", viewer, config).body
+    assert b"Preview configuration" in detail
+    assert b"action=template_preview" not in detail
     response = _dispatch(query, viewer, config)
     assert response.status == "200 OK"
     assert b"<pre>&lt;lab&gt; 0 [redacted]</pre>" in response.body
@@ -1251,8 +1253,9 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     body = _dispatch("action=host_view&id=host", viewer, config).body
-    assert b"template_id=ks\">Preview Kickstart template" in body
-    assert b"template_id=boot\">Preview boot template" in body
+    assert body.count(b">Preview configuration</a>") == 1
+    assert b"action=template_preview" not in body
+    assert b"action=boot_kickstart_preview" not in body
     assert b"must select its template" not in body
     assert b"Missing required template variables" not in body
     for template_id, expected in (
@@ -1273,7 +1276,6 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
         encoding="utf-8",
     )
     combined_query = "action=boot_kickstart_preview&host_id=host"
-    assert b"Preview boot and Kickstart" in body
     combined = _dispatch(combined_query, viewer, config)
     target = tmp_path / "host.cfg"
     assert combined.status == "200 OK"

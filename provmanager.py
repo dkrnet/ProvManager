@@ -6272,15 +6272,6 @@ def dispatch(
                     active, record, catalogs, findings, identity,
                     environ.get("PROVMANAGER_CSRF_SECRET", ""), params,
                 )
-                if all(isinstance(record.get(field), str) and record[field] for field in ("boot_template_id", "kickstart_template_id")):
-                    combined_query = urlencode({"action": "boot_kickstart_preview", "host_id": record_id})
-                    detail += '<p><a href="?{}">Preview boot and Kickstart</a></p>'.format(html.escape(combined_query, quote=True))
-                for field, kind in HOST_TEMPLATE_TYPES.items():
-                    template_id = record.get(field)
-                    if isinstance(template_id, str) and template_id:
-                        preview_query = urlencode({"action": "template_preview", "host_id": record_id, "template_id": template_id})
-                        label = {"kickstart": "Kickstart", "boot": "boot"}.get(kind, "selected")
-                        detail += '<p><a href="?{}">Preview {} template</a></p>'.format(html.escape(preview_query, quote=True), label)
             query = urlencode({"action": "validate", **_validation_scope(catalog_action, record_id)})
             detail += '<p><a href="?{}">Validate this {}</a></p>'.format(
                 html.escape(query, quote=True), html.escape(singular_title.lower())
