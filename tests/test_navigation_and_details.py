@@ -358,8 +358,11 @@ def test_catalog_retirement_checks_current_and_published_references(tmp_path: Pa
                 for key in ("revision", "csrf")}
 
     write(path, [{"id": "resource", "name": "Resource", "enabled": True}])
-    assert f">Retire {kind}</a>".encode() in request(f"{kind}_view").body
-    assert f">Retire {kind}</a>".encode() not in request(f"{kind}_view", actor=viewer).body
+    detail = request(f"{kind}_view").body
+    assert re.search(fr'>Retire {kind}</a> · <a href="[^"]+">Validate {kind}</a></p>'.encode(), detail)
+    viewer_detail = request(f"{kind}_view", actor=viewer).body
+    assert f">Retire {kind}</a>".encode() not in viewer_detail
+    assert f">Validate {kind}</a>".encode() in viewer_detail
     assert request(f"{kind}_retire", actor=viewer).status == "403 Forbidden"
     retire = confirmation(request(f"{kind}_retire"))
     assert request(f"{kind}_retire", "POST", {**retire, "csrf": "0" * 64}).status == "403 Forbidden"
@@ -402,7 +405,8 @@ def test_catalog_retirement_checks_current_and_published_references(tmp_path: Pa
     assert retired.status == "303 See Other"
     record, = load_catalog(str(path))
     assert record["retired"] is True and record["enabled"] is False
-    assert f">Restore {kind}</a>".encode() in request(f"{kind}_view").body
+    assert re.search(fr'>Restore {kind}</a> · <a href="[^"]+">Validate {kind}</a></p>'.encode(),
+                     request(f"{kind}_view").body)
     assert request(f"{kind}_edit").status == "409 Conflict"
     assert request(f"{kind}_retire", "POST", retire).status == "409 Conflict"
 
@@ -1521,8 +1525,8 @@ def test_template_detail_offers_preview_for_associated_hosts(tmp_path: Path) -> 
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     body = _dispatch(query, viewer, config).body
     selector = body.split(b'<select id="preview-host"', 1)[1].split(b"</select>", 1)[0]
-    assert body.index(b"Validate this template") < body.index(b"<h2>Rendered preview</h2>")
-    assert body.index(b"Validate this template") < body.index(b"<h2>Template source</h2>")
+    assert body.index(b"Validate template") < body.index(b"<h2>Rendered preview</h2>")
+    assert body.index(b"Validate template") < body.index(b"<h2>Template source</h2>")
     assert b'<option value="host&amp;one">&lt;lab&gt;</option>' in selector
     assert b"unrelated" not in selector
     assert b'name="template_id" value="setup"' in body

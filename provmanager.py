@@ -6352,25 +6352,33 @@ def dispatch(
                 if published:
                     items = "".join(f"<li>{html.escape(message)}</li>" for message in published)
                     detail += f"<h2>Published references</h2><ul>{items}</ul>"
-        if catalog_action in ("installers", "roles", "templates") and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+        if catalog_action != "hosts":
             kind = catalog_action[:-1]
-            edit_query = html.escape(urlencode({"action": f"{kind}_edit", "id": record_id}), quote=True)
-            retired = record.get("retired") is True
-            operation = "restore" if retired else "retire"
-            lifecycle = html.escape(urlencode({"action": f"{kind}_{operation}", "id": record_id}))
-            actions = [] if retired else [f'<a href="?{edit_query}">Edit {kind}</a>']
-            if catalog_action == "templates" and not retired:
-                source_query = html.escape(urlencode({"action": "template_source_edit", "id": record_id}), quote=True)
-                actions.append(f'<a href="?{source_query}">Edit template source</a>')
-                if _query_value(params, "result") == "source_saved":
-                    detail = '<p role="status">Template source saved.</p>' + detail
-            actions.append(f'<a href="?{lifecycle}">{operation.capitalize()} {kind}</a>')
-            detail = f'<p>{" · ".join(actions)}</p>' + detail
-            result = _query_value(params, "result")
-            if result == "retired" and retired:
-                detail = f'<p role="status">{kind.capitalize()} retired.</p>' + detail
-            elif result == "restored" and not retired and record.get("enabled") is False:
-                detail = f'<p role="status">{kind.capitalize()} restored and disabled.</p>' + detail
+            actions = []
+            notice = ""
+            if "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+                retired = record.get("retired") is True
+                operation = "restore" if retired else "retire"
+                lifecycle = html.escape(urlencode({"action": f"{kind}_{operation}", "id": record_id}))
+                result = _query_value(params, "result")
+                if not retired:
+                    edit_query = html.escape(urlencode({"action": f"{kind}_edit", "id": record_id}), quote=True)
+                    actions.append(f'<a href="?{edit_query}">Edit {kind}</a>')
+                    if catalog_action == "templates":
+                        source_query = html.escape(urlencode({"action": "template_source_edit", "id": record_id}), quote=True)
+                        actions.append(f'<a href="?{source_query}">Edit template source</a>')
+                        if result == "source_saved":
+                            notice = '<p role="status">Template source saved.</p>'
+                actions.append(f'<a href="?{lifecycle}">{operation.capitalize()} {kind}</a>')
+                if result == "retired" and retired:
+                    notice = f'<p role="status">{kind.capitalize()} retired.</p>'
+                elif result == "restored" and not retired and record.get("enabled") is False:
+                    notice = f'<p role="status">{kind.capitalize()} restored and disabled.</p>'
+            if can_validate:
+                query = html.escape(urlencode({"action": "validate", **_validation_scope(catalog_action, record_id)}), quote=True)
+                actions.append(f'<a href="?{query}">Validate {kind}</a>')
+            if actions:
+                detail = notice + f'<p>{" · ".join(actions)}</p>' + detail
         if (
             catalog_action == "hosts" and active.enable_kickstart_publish and "apply" in identity.capabilities
             and _query_value(params, "result") == "kickstart_published"
@@ -6410,11 +6418,6 @@ def dispatch(
                         active, record, catalogs, findings, identity,
                         environ.get("PROVMANAGER_CSRF_SECRET", ""), params,
                     )
-            else:
-                query = urlencode({"action": "validate", **_validation_scope(catalog_action, record_id)})
-                detail += '<p><a href="?{}">Validate this {}</a></p>'.format(
-                    html.escape(query, quote=True), html.escape(singular_title.lower())
-                )
             record_findings = [
                 finding for finding in findings
                 if finding.catalog == catalog_action and finding.record_id == record_id
