@@ -93,8 +93,12 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         path.write_text("schema_version: 1\nrecords: []\n", encoding="utf-8")
         dependencies[field] = str(path)
     audit = tmp_path / "audit.jsonl"
+    source_root = tmp_path / "template-sources"
+    source_root.mkdir()
+    tftp_root = tmp_path / "tftp"
+    tftp_root.mkdir()
     config = replace(Config(), hosts_file=str(hosts), lock_dir=str(tmp_path), audit_log_file=str(audit),
-                     tftp_root=str(tmp_path), kickstart_root=str(tmp_path), ansible_root=str(tmp_path),
+                     tftp_root=str(tftp_root), templates_root=str(source_root), ansible_root=str(tmp_path),
                      enable_dhcp_apply=True, **dependencies)
     (tmp_path / "roles_file").write_text(
         "schema_version: 1\nrecords:\n"
@@ -104,7 +108,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         encoding="utf-8",
     )
     for filename in ("vmlinuz", "initrd.img", "boot.efi"):
-        (tmp_path / filename).touch()
+        (tftp_root / filename).touch()
     (tmp_path / "installers_file").write_text(
         "schema_version: 1\nrecords:\n"
         "  - {id: image, name: Image, source_type: network, source_path: 'https://install.example/os/', "
@@ -112,9 +116,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "  - {id: disabled, name: Disabled, enabled: false}\n",
         encoding="utf-8",
     )
-    source = tmp_path / "source.txt"
+    source = source_root / "source.txt"
     source.write_text("# {{ notes }}\n", encoding="utf-8")
-    boot_source = tmp_path / "boot.txt"
+    boot_source = source_root / "boot.txt"
     boot_source.write_text("# boot template\n", encoding="utf-8")
     (tmp_path / "templates_file").write_text(
         "schema_version: 1\nrecords:\n"

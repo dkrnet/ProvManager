@@ -21,7 +21,9 @@ def _config(tmp_path: Path) -> Config:
         path = tmp_path / (field + ".yaml")
         path.write_text("schema_version: 1\nrecords: []\n", encoding="utf-8")
         paths[field] = str(path)
-    return replace(Config(), **paths)
+    templates_root = tmp_path / "template-sources"
+    templates_root.mkdir(exist_ok=True)
+    return replace(Config(), templates_root=str(templates_root), **paths)
 
 
 def _dispatch(action: str, identity: Identity, config: Config):
@@ -417,7 +419,8 @@ def test_template_editor_saves_declarations_and_ordered_roles(tmp_path: Path) ->
     ansible.mkdir()
     backups = tmp_path / "backups"
     backups.mkdir()
-    source = kickstart / "source.ks"
+    source = tmp_path / "template-sources" / "source.ks"
+    source.parent.mkdir()
     source.write_text("# {{ site }}\n", encoding="utf-8")
     audit = tmp_path / "audit.log"
     audit.touch()
@@ -704,7 +707,8 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     backups.mkdir()
     audit = tmp_path / "audit.log"
     audit.touch()
-    source = root / "template.ks"
+    source = tmp_path / "template-sources" / "template.ks"
+    source.parent.mkdir()
     source.write_text("# {{ hostname }}\n", encoding="utf-8")
     config = replace(_config(tmp_path), kickstart_root=str(root), backup_dir=str(backups),
                      audit_log_file=str(audit), lock_dir=str(tmp_path), enable_kickstart_publish=True)
@@ -796,7 +800,8 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     root.mkdir()
     backups = tmp_path / "backups"
     backups.mkdir()
-    source = root / "uefi.template"
+    source = tmp_path / "template-sources" / "uefi.template"
+    source.parent.mkdir()
     source.write_text("# boot {{ hostname }}\n", encoding="utf-8")
     audit = tmp_path / "audit.log"
     audit.touch()
@@ -857,12 +862,12 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
 
 
 def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeypatch) -> None:
-    directories = {name: tmp_path / name for name in ("efi", "kickstart", "ansible", "locks", "backups", "generated")}
+    directories = {name: tmp_path / name for name in ("efi", "kickstart", "ansible", "locks", "backups", "generated", "template-sources")}
     for directory in directories.values():
         directory.mkdir()
-    boot = directories["efi"] / "boot.template"
+    boot = directories["template-sources"] / "boot.template"
     boot.write_text("# {{ hostname }}\n", encoding="utf-8")
-    kickstart = directories["kickstart"] / "setup.template"
+    kickstart = directories["template-sources"] / "setup.template"
     kickstart.write_text("# setup\n", encoding="utf-8")
     dhcp = tmp_path / "dhcp-hosts.conf"
     dhcp.write_bytes(b"# previous DHCP\n")
@@ -1295,8 +1300,8 @@ def test_template_detail_lists_variable_requirements_and_default_availability(tm
 
 
 def test_rendered_template_preview_is_allowlisted_escaped_and_authorized(tmp_path: Path) -> None:
-    config = replace(_config(tmp_path), kickstart_root=str(tmp_path))
-    source = tmp_path / "setup.ks"
+    config = _config(tmp_path)
+    source = Path(config.templates_root) / "setup.ks"
     source.write_text("{{ site }} {{ count }} {{ api_token }}", encoding="utf-8")
     Path(config.hosts_file).write_text("schema_version: 1\nrecords: [{id: host, template_id: setup, variables: {site: '<lab>', api_token: private-value}}]\n", encoding="utf-8")
     Path(config.templates_file).write_text(
@@ -1334,7 +1339,7 @@ def test_rendered_template_preview_is_allowlisted_escaped_and_authorized(tmp_pat
 
 @pytest.mark.parametrize("hostname", ["host.example", "host"])
 def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) -> None:
-    config = replace(_config(tmp_path), kickstart_root=str(tmp_path), tftp_root=str(tmp_path))
+    config = replace(_config(tmp_path), kickstart_root=str(tmp_path / "kickstart"), tftp_root=str(tmp_path / "efi"))
     Path(config.hosts_file).write_text(
         f"schema_version: 1\nrecords: [{{id: host, hostname: {hostname}, provisioning_state: ready, "
         "mac_addresses: ['02:00:00:00:00:01', '02:00:00:00:00:02'], ipv4_address: 192.0.2.10, "
@@ -1342,7 +1347,7 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
         "variables: {installer_kernel_path: ignored}}]\n",
         encoding="utf-8",
     )
-    ks, boot = tmp_path / "setup.ks", tmp_path / "grub.cfg"
+    ks, boot = (Path(config.templates_root) / name for name in ("setup.ks", "grub.cfg"))
     ks.write_text("# Kickstart preview {{ ipv4_address }} {{ mac_address }} {{ mac_addresses }} {{ role_ids }}", encoding="utf-8")
     boot.write_text(
         "# Boot preview for {{ hostname }} ({{ short_hostname }}): /{{ installer_kernel_path }} /{{ installer_initrd_path }} /{{ installer_efi_path }}\n"
@@ -1389,7 +1394,7 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
     )
     combined_query = "action=boot_kickstart_preview&host_id=host"
     combined = _dispatch(combined_query, viewer, config)
-    target = tmp_path / "host.cfg"
+    target = Path(config.kickstart_root) / "host.cfg"
     assert combined.status == "200 OK"
     assert str(target).encode() in combined.body
     assert b"inst.ks=http://provisioning.example/kickstart/host.cfg" in combined.body
@@ -1431,8 +1436,8 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
 
 @pytest.mark.parametrize("interface_allowlist", ["interfaces", "interfaces.eno2.ipv4_address, interfaces.eno2.ipv4_netmask"])
 def test_template_preview_resolves_individual_and_provisioning_interface_fields(tmp_path: Path, interface_allowlist: str) -> None:
-    config = replace(_config(tmp_path), kickstart_root=str(tmp_path))
-    source = tmp_path / "setup.ks"
+    config = _config(tmp_path)
+    source = Path(config.templates_root) / "setup.ks"
     source.write_text("{{ provisioning_interface }} {{ ipv4_address }} {{ interfaces.eno2.ipv4_address }} {{ interfaces.eno2.ipv4_netmask }}", encoding="utf-8")
     Path(config.hosts_file).write_text(
         "schema_version: 1\nrecords:\n"
@@ -1463,7 +1468,7 @@ def test_template_preview_resolves_individual_and_provisioning_interface_fields(
 
 
 def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
-    config = replace(_config(tmp_path), kickstart_root=str(tmp_path), tftp_root=str(tmp_path))
+    config = replace(_config(tmp_path), kickstart_root=str(tmp_path / "kickstart"), tftp_root=str(tmp_path / "efi"))
     hosts = Path(config.hosts_file)
     host_yaml = (
         "schema_version: 1\nrecords:\n"
@@ -1473,7 +1478,7 @@ def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
         "interfaces: {enp5s0: {connection_name: 'Storage two', mac_address: '02:00:00:00:00:02', ipv4_address: 192.0.2.11, ipv4_netmask: 255.255.255.0}}}\n"
     )
     hosts.write_text(host_yaml, encoding="utf-8")
-    source = tmp_path / "network.txt"
+    source = Path(config.templates_root) / "network.txt"
     source.write_text("{{ networks.storage.interface }} {{ networks.storage.ipv4_address }}{{ networks.storage.ipv4_prefix }} {{ networks.storage.connection_name }}", encoding="utf-8")
     Path(config.templates_file).write_text(
         "schema_version: 1\nrecords:\n"
@@ -1526,7 +1531,7 @@ def test_template_detail_source_preview_is_bounded_escaped_and_authorized(tmp_pa
     root.mkdir()
     source = root / "setup.ks"
     source.write_text("<script>sample</script>", encoding="utf-8")
-    config = replace(_config(tmp_path), kickstart_root=str(root))
+    config = replace(_config(tmp_path), templates_root=str(root))
     Path(config.templates_file).write_text(
         f"schema_version: 1\nrecords:\n  - {{id: setup, name: Setup, template_type: kickstart, content_path: '{source}'}}\n",
         encoding="utf-8",

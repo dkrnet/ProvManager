@@ -14,6 +14,8 @@ def _catalog(path: Path, records: str) -> None:
 def _config(tmp_path: Path) -> Config:
     ansible = tmp_path / "ansible"
     kickstart = tmp_path / "kickstart"
+    source_root = tmp_path / "template-sources"
+    source_root.mkdir()
     tftp = tmp_path / "tftp"
     ansible.mkdir()
     kickstart.mkdir()
@@ -26,8 +28,28 @@ def _config(tmp_path: Path) -> Config:
         _catalog(path, " []\n")
     return replace(
         Config(), hosts_file=str(hosts), installers_file=str(installers), roles_file=str(roles), templates_file=str(templates),
-        ansible_root=str(ansible), kickstart_root=str(kickstart), tftp_root=str(tftp),
+        ansible_root=str(ansible), kickstart_root=str(kickstart), tftp_root=str(tftp), templates_root=str(source_root),
     )
+
+
+def test_boot_and_kickstart_sources_must_be_separate_from_published_files(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    for template_type, published_root in (("boot", config.tftp_root), ("kickstart", config.kickstart_root)):
+        old_source = Path(published_root) / "template.cfg"
+        old_source.write_text("# template\n", encoding="utf-8")
+        catalog = Path(config.templates_file)
+
+        def set_source(source):
+            _catalog(catalog, f"  - {{id: t, name: Template, template_type: {template_type}, content_path: '{source}'}}\n")
+
+        set_source(old_source)
+        assert any("outside its approved root" in finding.message for finding in validate_catalogs(config))
+        overlapping = replace(config, templates_root=published_root)
+        assert any("TEMPLATES_ROOT must be absolute and separate" in finding.message for finding in validate_catalogs(overlapping))
+        new_source = Path(config.templates_root) / "template.cfg"
+        new_source.write_text("# template\n", encoding="utf-8")
+        set_source(new_source)
+        assert not any(finding.severity == "error" for finding in validate_catalogs(config))
 
 
 def test_valid_empty_catalogs_produce_information_only(tmp_path: Path) -> None:
@@ -83,7 +105,7 @@ def test_ready_host_reports_invalid_selected_catalog_records(tmp_path: Path) -> 
 def test_staged_host_reports_invalid_direct_and_template_roles(tmp_path: Path) -> None:
     config = _config(tmp_path)
     missing_role = Path(config.ansible_root) / "missing"
-    content = Path(config.kickstart_root) / "setup.ks"
+    content = Path(config.templates_root) / "setup.ks"
     content.touch()
     _catalog(Path(config.roles_file), f"  - {{id: base, name: Base, role_path: '{missing_role}'}}\n")
     _catalog(Path(config.templates_file), f"  - {{id: setup, name: Setup, template_type: kickstart, content_path: '{content}', role_ids: [base]}}\n")
@@ -113,7 +135,7 @@ def test_ready_host_checks_required_template_values_with_host_precedence(tmp_pat
 
 def test_ready_host_requires_values_for_placeholders_used_in_source(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    source = Path(config.kickstart_root) / "setup.ks"
+    source = Path(config.templates_root) / "setup.ks"
     source.write_text("# Site: {{ site }}", encoding="utf-8")
     _catalog(Path(config.templates_file), f"  - {{id: t, name: Setup, template_type: kickstart, content_path: '{source}', allowed_variables: [site, unused]}}\n")
     host = "  - {id: h, hostname: host.example, mac_addresses: ['02:00:00:00:00:01'], provisioning_state: ready, template_id: t"
@@ -129,7 +151,7 @@ def test_ready_host_requires_values_for_placeholders_used_in_source(tmp_path: Pa
 
 def test_template_reports_non_scalar_defaults_without_a_host(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    source = Path(config.kickstart_root) / "setup.ks"
+    source = Path(config.templates_root) / "setup.ks"
     source.write_text("{{ site }} {{ count }}", encoding="utf-8")
     _catalog(
         Path(config.templates_file),
@@ -145,7 +167,7 @@ def test_template_reports_non_scalar_defaults_without_a_host(tmp_path: Path) -> 
 
 def test_required_template_variables_must_be_unique_allowlisted_names(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    content = Path(config.kickstart_root) / "setup.ks"
+    content = Path(config.templates_root) / "setup.ks"
     content.touch()
     fields = f"template_type: kickstart, content_path: '{content}', allowed_variables: [site_name]"
     _catalog(
@@ -164,7 +186,7 @@ def test_required_template_variables_must_be_unique_allowlisted_names(tmp_path: 
 
 def test_template_variable_declarations(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    content = Path(config.kickstart_root) / "setup.ks"
+    content = Path(config.templates_root) / "setup.ks"
     content.touch()
     prefix = f"template_type: kickstart, content_path: '{content}'"
     _catalog(
@@ -196,7 +218,7 @@ def test_host_variable_declarations(tmp_path: Path) -> None:
 
 def test_template_variable_defaults_require_an_allowlisted_mapping(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    content = Path(config.kickstart_root) / "setup.ks"
+    content = Path(config.templates_root) / "setup.ks"
     content.touch()
     common = f"template_type: kickstart, content_path: '{content}', allowed_variables: [site_name]"
     _catalog(
@@ -213,7 +235,7 @@ def test_template_variable_defaults_require_an_allowlisted_mapping(tmp_path: Pat
 
 def test_template_size_limit_counts_bytes_and_reports_source_location(tmp_path: Path) -> None:
     config = replace(_config(tmp_path), max_template_bytes=4)
-    content = Path(config.kickstart_root) / "example.ks"
+    content = Path(config.templates_root) / "example.ks"
     _catalog(
         Path(config.templates_file),
         "  - id: setup\n    name: Setup\n    template_type: kickstart\n"
@@ -350,7 +372,7 @@ def test_host_validation_reports_invalid_fields_and_references(tmp_path: Path) -
 
 def test_template_validation_reports_invalid_installer_and_role_references(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    content = Path(config.kickstart_root) / "missing-references.ks"
+    content = Path(config.templates_root) / "missing-references.ks"
     content.write_text("# test template\n", encoding="utf-8")
     _catalog(
         Path(config.templates_file),
@@ -368,7 +390,7 @@ def test_template_validation_reports_invalid_installer_and_role_references(tmp_p
 
 def test_template_validation_reports_duplicate_and_missing_role_references(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    content = Path(config.kickstart_root) / "duplicate-roles.ks"
+    content = Path(config.templates_root) / "duplicate-roles.ks"
     content.write_text("# test template\n", encoding="utf-8")
     _catalog(
         Path(config.templates_file),

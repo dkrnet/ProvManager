@@ -16,6 +16,7 @@ DHCP_VALIDATOR_FILE=
 # Show file-save diagnostics and retain rejected DHCP configurations for troubleshooting.
 PUBLISH_VERBOSE=false
 KICKSTART_ROOT=/data/provisioning/kickstart/
+TEMPLATES_ROOT=/data/provisioning/templates/
 ANSIBLE_ROOT=/data/provisioning/ansible/
 INVENTORY_OUTPUT_FILE=/data/provisioning/ansible/inventory/hosts.yml
 GENERATED_OUTPUT_DIR=/data/provisioning/generated/

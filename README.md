@@ -520,6 +520,21 @@ directory. The form uses the shared CSRF secret, lock directory, and audit log.
 ### Template catalog editing
 
 Use **Templates → Add template** or **Edit template** on its detail page.
+Boot and Kickstart template sources live under `TEMPLATES_ROOT`, which
+defaults to `/data/provisioning/templates/`. Keep it separate from
+`TFTP_ROOT` and `KICKSTART_ROOT`. Published boot and Kickstart files stay
+in those existing output directories. Ansible template sources continue
+to use `ANSIBLE_ROOT`.
+
+For an existing installation, create the template directory and make it
+readable by the CGI account. Move the boot and Kickstart **source templates**
+listed in the template catalog there and update their absolute
+`content_path` values. Leave generated host files and installer boot
+assets where they are. If using a different location, set `TEMPLATES_ROOT`
+in the site configuration. Run **Validation** after the move. To edit
+sources through ProvManager, the CGI account also needs permission to
+replace files in their source directories.
+
 Choose the template type and an existing source file under that type's
 configured root. Enter allowed and required variable names one per line.
 Defaults use a JSON object. Check the Ansible roles to assign and use the

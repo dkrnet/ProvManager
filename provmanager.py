@@ -189,6 +189,7 @@ class Config:
     dhcp_validator_file: str = ""
     publish_verbose: bool = False
     kickstart_root: str = "/data/provisioning/kickstart/"
+    templates_root: str = "/data/provisioning/templates/"
     ansible_root: str = "/data/provisioning/ansible/"
     inventory_output_file: str = "/data/provisioning/ansible/inventory/hosts.yml"
     generated_output_dir: str = "/data/provisioning/generated/"
@@ -500,14 +501,26 @@ def _parse_catalog_document(source, locations: Optional[dict] = None) -> dict:
 def _template_content_root(template_type: Any, config: Config) -> Optional[str]:
     if not isinstance(template_type, str):
         return None
-    return {"kickstart": config.kickstart_root, "ansible": config.ansible_root, "boot": config.tftp_root}.get(template_type)
+    if template_type in ("boot", "kickstart"):
+        return config.templates_root
+    return config.ansible_root if template_type == "ansible" else None
+
+
+def _valid_template_source_root(template_type, config):
+    if template_type not in ("boot", "kickstart"):
+        return True
+    root = config.templates_root
+    return os.path.isabs(root) and not any(
+        _inside(root, output) or _inside(output, root)
+        for output in (config.tftp_root, config.kickstart_root)
+    )
 
 
 def _read_template_source(template: Dict[str, Any], config: Config) -> Optional[str]:
     unavailable = None
     root = _template_content_root(template.get("template_type"), config)
     path = template.get("content_path")
-    if not root or not isinstance(path, str) or not _inside(path, root):
+    if not root or not _valid_template_source_root(template.get("template_type"), config) or not isinstance(path, str) or not _inside(path, root):
         return unavailable
     try:
         resolved_path = os.path.realpath(path)
@@ -1382,6 +1395,10 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
         root = _template_content_root(template_type, config)
         if root is None:
             report("templates", template, Finding("error", resource, "Template type is unsupported."), "template_type")
+        elif not _valid_template_source_root(template_type, config):
+            report("templates", template, Finding(
+                "error", resource, "TEMPLATES_ROOT must be absolute and separate from TFTP_ROOT and KICKSTART_ROOT."
+            ), "content_path")
         elif not isinstance(path, str) or not _inside(path, root):
             report("templates", template, Finding("error", resource, "Template content path is outside its approved root."), "content_path")
         else:
@@ -2289,7 +2306,8 @@ def _settings_page(config: Config, identity: Identity, overridden: Optional[Froz
         "dhcp_config_file": "Administrator-managed ISC DHCP configuration.",
         "dhcp_hosts_file": "Managed include for DHCP reservations.",
         "dhcp_validator_file": "ISC DHCP executable for checking candidate configurations.",
-        "kickstart_root": "Kickstart sources and published host files.",
+        "kickstart_root": "Published Kickstart files.",
+        "templates_root": "Approved root for boot and Kickstart template sources.",
         "ansible_root": "Approved root for Ansible roles and inventory.",
         "inventory_output_file": "Destination for the published Ansible inventory.",
         "generated_output_dir": "Private destination for staged deployments.",
@@ -3628,7 +3646,7 @@ def _inventory_candidate(config, catalogs, findings) -> bytes:
     resolved = os.path.realpath(target)
     if (
         not _inside(target, config.ansible_root) or resolved == os.path.realpath(config.ansible_root)
-        or any(_inside(target, root) for root in (config.tftp_root, config.kickstart_root, config.backup_dir, config.lock_dir))
+        or any(_inside(target, root) for root in (config.tftp_root, config.kickstart_root, config.templates_root, config.backup_dir, config.lock_dir))
         or any(resolved == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
         or any(_inside(target, path) for item in catalogs.get("roles", [])
                if isinstance(path := item.get("role_path"), str) and path)
@@ -3778,7 +3796,7 @@ def _checkpoint_root(config):
     paths = (config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
              config.dhcp_config_file, config.dhcp_hosts_file, config.inventory_output_file,
              config.site_config_file, config.audit_log_file, config.per_user_config_dir, *config.installer_roots,
-             config.tftp_root, config.kickstart_root, config.ansible_root, config.backup_dir, config.lock_dir)
+             config.tftp_root, config.kickstart_root, config.templates_root, config.ansible_root, config.backup_dir, config.lock_dir)
     root = config.generated_output_dir
     if not os.path.isabs(root) or any(_inside(root, path) or _inside(path, root) for path in paths):
         raise CatalogError("GENERATED_OUTPUT_DIR must be separate from live destinations and provisioning roots.")
@@ -4917,7 +4935,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
 
 
 def _backup_published_file(config, kind, target, previous, content, host_id, actor):
-    roots = (config.kickstart_root, config.tftp_root)
+    roots = (config.kickstart_root, config.tftp_root, config.templates_root)
     if kind in ("template-source", "settings"):
         roots += (config.ansible_root,)
     if not os.path.isabs(config.backup_dir) or any(_inside(config.backup_dir, root) for root in roots):
@@ -5239,7 +5257,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
         message = f'<p role="alert">{html.escape(error)}</p>' if error else ""
         guidance = (
             "<p>Architecture: x86_64. Boot mode: UEFI. Boot paths are relative to the TFTP root.</p>" if installer
-            else "<p>Use an existing source file inside the configured root for the template type.</p>" if template
+            else "<p>Use an existing source file under TEMPLATES_ROOT for boot or Kickstart, or under ANSIBLE_ROOT for Ansible.</p>" if template
             else "<p>Enter the absolute path to the role directory under ANSIBLE_ROOT.</p>"
         )
         return (
@@ -5435,6 +5453,8 @@ def _edit_template_source(action, environ, body, record_id, config, identity):
             raise CatalogError("Restore this template before editing its source.")
         path = template.get("content_path")
         root = _template_content_root(template.get("template_type"), config)
+        if not _valid_template_source_root(template.get("template_type"), config):
+            raise CatalogError("TEMPLATES_ROOT must be absolute and separate from TFTP_ROOT and KICKSTART_ROOT.")
         if not root or not isinstance(path, str) or not _inside(path, root) or os.path.islink(path):
             raise CatalogError("The template source must be a regular file inside its configured root.")
         protected = [

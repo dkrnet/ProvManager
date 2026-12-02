@@ -59,7 +59,8 @@ The following names define the application's configuration and defaults. Constan
 | `DHCP_VALIDATOR_FILE` | empty | Absolute path to the ISC DHCP executable used for configuration testing |
 | `PUBLISH_VERBOSE` | `False` | Show file-save diagnostics to authorized users and retain rejected DHCP candidates for troubleshooting |
 | `ENABLE_DHCP_APPLY` | `False` | Allow direct, confirmed installation of the managed DHCP reservations include |
-| `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Kickstart source/generated files |
+| `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Published Kickstart files |
+| `TEMPLATES_ROOT` | `/data/provisioning/templates/` | Boot and Kickstart template sources |
 | `ENABLE_KICKSTART_PUBLISH` | `False` | Allow confirmed per-host Kickstart publishing to the configured Kickstart root |
 | `ENABLE_BOOT_PUBLISH` | `False` | Allow confirmed per-host UEFI GRUB configuration publishing to the configured TFTP root |
 | `ANSIBLE_ROOT` | `/data/provisioning/ansible/` | Approved Ansible content root |
@@ -393,6 +394,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - The list shall show name, type, installer, roles, enabled, affected hosts, and updated time.
 - Template Detail shall display Markdown description, escaped source preview, variable documentation, dependencies, and last validation status.
 - The template editor shall use a monospace multiline source field and shall not interpret template content as application HTML.
+- Boot and Kickstart sources shall use absolute paths under `TEMPLATES_ROOT`, separate from the TFTP and Kickstart publishing roots. Ansible template sources shall continue to use `ANSIBLE_ROOT`.
 - Source edits shall use a separate, revision-checked form for an existing file inside the configured root. Validate the candidate against every catalog template sharing that source and block new dependent host errors. Back up and audit before atomic replacement.
 - Saving a template shall validate type, size, variables, path targets, and reference integrity without applying output.
 - `template_preview` shall render an explicit selected host/template pairing with variables and identify missing values/errors without writing target files.

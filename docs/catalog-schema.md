@@ -184,7 +184,7 @@ records:
   - id: template-001
     name: default-kickstart
     template_type: kickstart
-    content_path: /data/provisioning/kickstart/default.ks
+    content_path: /data/provisioning/templates/default.ks
     installer_id: installer-001
     role_ids:
       - role-001
@@ -194,6 +194,10 @@ records:
 Template `installer_id` and ordered `role_ids` entries must reference records in
 their respective catalogs. Duplicate, malformed, or missing role references are
 reported by read-only validation.
+
+Use an absolute `content_path`. Boot and Kickstart templates use
+`TEMPLATES_ROOT`, separate from the publishing roots. Ansible templates
+use `ANSIBLE_ROOT`.
 
 Template content files may be at most `MAX_TEMPLATE_BYTES` bytes (1 MiB by
 default). Oversized files are reported at the `content_path` field.
