@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Role-aware navigation and read-only record detail tests."""
 
-import hashlib
 import json
 import re
 from errno import EACCES
@@ -127,8 +126,8 @@ def test_settings_edit_only_updates_allowlisted_values(tmp_path: Path) -> None:
 def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     log = tmp_path / "audit.log"
     events = [
-        {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "deployment_apply_submit",
-         "target_ids": ["revision-a"], "outcome": "rolled_back", "summary": "secret details"},
+        {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "checkpoint_apply",
+         "target_ids": ["checkpoint-host"], "outcome": "rolled_back", "summary": "secret details"},
         {"timestamp": "2026-11-28T12:00:00+00:00", "actor": "old-admin", "action": "host_update",
          "target_ids": ["host-a"], "outcome": "saved", "summary": "ignored"},
         {"timestamp": "2026-11-30T15:30:00Z", "actor": "<editor>", "action": "role_update",
@@ -156,15 +155,15 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert b'<div class="list-summary"><span>3 matching audit event(s)</span><form class="pagination"' in result.body
     assert b'</form></div><table>' in result.body
     page_two = _dispatch("action=audit&page=2", auditor, config)
-    assert b"revision-a" in page_two.body and b"secret details" not in page_two.body
+    assert b"checkpoint-host" in page_two.body and b"secret details" not in page_two.body
     assert page_two.body.count(b'<option value="2" selected>2</option>') == 2
     assert b"Host host-a" in _dispatch("action=audit&page=3", auditor, config).body
     filtered = _dispatch(
-        "action=audit&from=2026-11-30&actor=admin&resource=revision-a&event=deployment_apply_submit&outcome=any_failure",
+        "action=audit&from=2026-11-30&actor=admin&resource=checkpoint-host&event=checkpoint_apply&outcome=any_failure",
         auditor, config,
     )
     assert b"1 matching audit event" in filtered.body and b"Rolled back" in filtered.body
-    assert filtered.body.count(b'<input type="hidden" name="resource" value="revision-a">') == 2
+    assert filtered.body.count(b'<input type="hidden" name="resource" value="checkpoint-host">') == 2
     assert _dispatch("action=audit&from=2026-12-01&to=2026-11-30", auditor, config).status.startswith("400")
     assert log.read_bytes() == original
 
@@ -428,7 +427,7 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
     assert validation.status == "200 OK" and b"Invalid address" in validation.body
     user_page = _dispatch("action=operations", user, config)
     assert user_page.status == "200 OK" and b"DHCP reservations" in user_page.body
-    assert b'id="deployment-history"' not in user_page.body
+    assert b'id="checkpoint-activity"' not in user_page.body
     assert _dispatch("action=operations", viewer, config).status == "403 Forbidden"
     post = dispatch({"QUERY_STRING": "action=operations", "REMOTE_USER": admin.username, "REQUEST_METHOD": "POST"},
                     config=config, identity_resolver=lambda username, active: admin)
@@ -736,14 +735,6 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
 
     combined = request("boot_kickstart_preview")
     assert str(target).encode() in combined.body and b"action=boot_publish&amp;host_id=h" in combined.body
-    deployment = request("deployment_review")
-    assert deployment.status == "200 OK"
-    assert b"<th scope=\"row\">UEFI boot configuration</th><td>Selected host</td>" in deployment.body
-    assert b"<th scope=\"row\">DHCP reservations</th><td>All eligible hosts</td>" in deployment.body
-    assert b"<th scope=\"row\">Ansible inventory</th><td>All eligible hosts</td>" in deployment.body
-    assert str(target).encode() in deployment.body and b"<strong>New file</strong>" in deployment.body
-    assert b"<strong>Blocked</strong>" in deployment.body
-    assert request("deployment_review", "POST").status == "405 Method Not Allowed"
     assert not target.exists() and not audit.read_bytes()
     installer["efi_path"] = target.name
     assert b"overlaps a configured input" in request("boot_publish").body
@@ -765,7 +756,6 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     assert ("Location", "?action=host_view&id=h&result=boot_published") in result.headers
     assert target.read_bytes() == b"# boot build.example\n"
     assert target.stat().st_mode & 0o777 == 0o644
-    assert b"<strong>Current</strong>" in request("deployment_review").body
     assert audit.read_bytes().count(b'"action": "boot_publish_submit"') == 2
     target.chmod(0o640)
     result = confirm(request("boot_publish"))
@@ -776,7 +766,7 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     assert b"already matches" in request("boot_publish").body
 
 
-def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, monkeypatch) -> None:
+def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeypatch) -> None:
     directories = {name: tmp_path / name for name in ("efi", "kickstart", "ansible", "locks", "backups", "generated")}
     for directory in directories.values():
         directory.mkdir()
@@ -824,137 +814,31 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
             body, config, lambda username, active: identity,
         )
 
-    def confirmation():
-        plan = provmanager._deployment_plan(config, host, catalogs, [])
-        artifacts = provmanager._deployment_manifest(plan)
-        token = provmanager._deployment_review_token("test-secret" * 4, admin, host["id"], artifacts)
-        return urlencode({"csrf": token}).encode()
-
-    assert b">Stage deployment</button>" not in request("action=deployment_review&host_id=h").body
-    submit = "action=deployment_stage&host_id=h"
-    stale = confirmation()
-    assert request(submit).status == "405 Method Not Allowed"
     viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
-    assert request(submit, "POST", stale, viewer).status.startswith("403")
-    dhcp.write_bytes(b"# external edit\n")
-    assert request(submit, "POST", stale).status.startswith("409")
-    assert not list(directories["generated"].iterdir()) and not audit.read_bytes()
-    staged = request(submit, "POST", confirmation())
-    assert staged.status == "303 See Other"
-    revision_dir, = directories["generated"].iterdir()
-    assert revision_dir.stat().st_mode & 0o777 == 0o700
-    manifest = json.loads((revision_dir / "manifest.json").read_bytes())
-    assert manifest["host_id"] == "h" and manifest["created_by"] == "admin"
-    assert manifest["validation"] == {"candidate_checks": "passed"}
-    artifacts = {artifact["kind"]: artifact for artifact in manifest["artifacts"]}
-    assert set(artifacts) == {"boot", "kickstart", "dhcp", "inventory"}
-    for artifact in artifacts.values():
-        assert hashlib.sha256((revision_dir / artifact["file"]).read_bytes()).hexdigest() == artifact["sha256"]
-    assert artifacts["dhcp"]["target_revision"]["sha256"] == hashlib.sha256(dhcp.read_bytes()).hexdigest()
-    assert dhcp.read_bytes() == b"# external edit\n" and inventory.read_bytes() == b"# previous inventory\n"
-    assert not Path(artifacts["boot"]["target"]).exists() and not Path(artifacts["kickstart"]["target"]).exists()
-    assert audit.read_bytes().count(b'"action": "deployment_stage"') == 2
-    location = dict(staged.headers)["Location"]
-    assert b"staged successfully" in request(location[1:]).body
-    revision = manifest["revision"]
-    review = f"action=deployment_apply&revision={revision}"
-    apply = f"action=deployment_apply_submit&revision={revision}"
-    history = "action=deployment_history"
-    Path(config.hosts_file).write_text(
-        "schema_version: 1\nrecords: [{id: h, hostname: build.example}]\n", encoding="utf-8"
-    )
-    index = request(history)
-    assert index.status == "200 OK"
-    assert b"build.example</a></td><td>Staged</td>" in index.body
-    assert f'action=deployment_apply&amp;revision={revision}'.encode() in index.body
-    assert b"0 matching revision(s)" in request(history + "&status=applied").body
-    assert request(history, identity=viewer).status == "403 Forbidden"
-    assert request(history, "POST").status == "405 Method Not Allowed"
-    confirm = request(review)
-    assert confirm.status == "200 OK" and b"Apply deployment" in confirm.body
-    token = re.search(rb'name="csrf" value="([0-9a-f]+)"', confirm.body)[1].decode()
-    apply_body = urlencode({"csrf": token}).encode()
-    assert request(apply, "POST", apply_body, viewer).status.startswith("403")
-    assert request(apply).status == "405 Method Not Allowed"
-    assert request(apply, "POST", b"csrf=" + b"0" * 64).status.startswith("403")
-    staged_boot = revision_dir / artifacts["boot"]["file"]
-    expected_boot = staged_boot.read_bytes()
-    staged_boot.write_bytes(b"tampered")
-    restage_link = b'action=deployment_review&amp;host_id=h">Review and restage</a>'
-    stale_apply = request(apply, "POST", apply_body)
-    assert stale_apply.status.startswith("409") and restage_link in stale_apply.body
-    staged_boot.write_bytes(expected_boot)
 
     def reject_dhcp(active, content):
         raise provmanager.CatalogError("DHCP candidate rejected")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(provmanager, "_validate_dhcp_candidate", reject_dhcp)
-        rejected = request(apply, "POST", apply_body)
-    assert rejected.status.startswith("400") and b"DHCP candidate rejected" in rejected.body
-    assert not list(directories["backups"].iterdir())
-
-    validations = []
-    monkeypatch.setattr(provmanager, "_validate_dhcp_candidate", lambda active, content: validations.append(content))
+    monkeypatch.setattr(provmanager, "_validate_dhcp_candidate", lambda active, content: None)
     install = provmanager._install_managed_file
 
     class InterruptedApply(BaseException):
         pass
 
-    with monkeypatch.context() as patch:
-        def interrupt_apply(target, label, original, content, mode):
-            if target == artifacts["kickstart"]["target"]:
-                raise InterruptedApply
-            return install(target, label, original, content, mode)
-
-        patch.setattr(provmanager, "_install_managed_file", interrupt_apply)
-        with pytest.raises(InterruptedApply):
-            request(apply, "POST", apply_body)
-    pending = revision_dir / "pending.json"
-    recovery = json.loads(pending.read_bytes())
-    assert pending.stat().st_mode & 0o777 == 0o600
-    assert recovery["revision"] == revision and len(recovery["files"]) == 4
-    by_target = {item["target"]: item for item in recovery["files"]}
-    assert Path(by_target[str(dhcp)]["backup"]).read_bytes() == b"# external edit\n"
-    assert by_target[artifacts["boot"]["target"]]["backup"] is None
-    assert Path(artifacts["boot"]["target"]).read_bytes() == expected_boot
-    assert b"Apply pending or interrupted" in request(history + "&status=recovery").body
-    assert b"Recovery files" in request(review).body
-    assert b"Legacy deployments need recovery review" in request("action=operations").body
-    assert request(apply, "POST", apply_body).status.startswith("409")
-    Path(artifacts["boot"]["target"]).unlink()
-    pending.unlink()
-
-    with monkeypatch.context() as patch:
-        def fail_dhcp_write(target, label, original, content, mode):
-            if target == str(dhcp):
-                raise OSError(EACCES, "Permission denied", target)
-            return install(target, label, original, content, mode)
-
-        patch.setattr(provmanager, "_install_managed_file", fail_dhcp_write)
-        failed = request(apply, "POST", apply_body)
-    assert failed.status.startswith("500") and b"All attempted file changes were rolled back" in failed.body
-    assert inventory.read_bytes() == b"# previous inventory\n" and dhcp.read_bytes() == b"# external edit\n"
-    assert not Path(artifacts["boot"]["target"]).exists() and not Path(artifacts["kickstart"]["target"]).exists()
-    assert not (revision_dir / "applied.json").exists()
-    assert not pending.exists()
-    assert b'"outcome": "rolled_back"' in audit.read_bytes()
-
-    applied = request(apply, "POST", apply_body)
-    assert ("Location", f"?{review}") in applied.headers
-    for item in artifacts.values():
-        assert Path(item["target"]).read_bytes() == (revision_dir / item["file"]).read_bytes()
-    assert Path(artifacts["boot"]["target"]).stat().st_mode & 0o777 == 0o644
-    assert validations == [dhcp.read_bytes()] * 3
-    assert b"applied successfully" in request(review).body
-    assert request(apply, "POST", apply_body).status.startswith("409")
-    assert (revision_dir / "applied.json").is_file()
-    assert not pending.exists()
-    index = request(history + "&status=applied")
-    assert b"build.example</a></td><td>Applied</td>" in index.body
-    assert index.body.count(b'<input type="hidden" name="status" value="applied">') == 2
-    assert b"0 matching revision(s)" in request(history + "&status=staged").body
-    assert b"<td>Current</td>" in request("action=operations").body
+    boot_target = Path(provmanager._boot_publish_target(host, config))
+    expected_boot = b"# build.example\n"
+    boot_target.write_bytes(expected_boot)
+    boot_target.chmod(0o644)
+    kickstart_target = Path(provmanager._kickstart_publish_target(host, config))
+    kickstart_target.write_bytes(b"# setup\n")
+    Path(config.hosts_file).write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": [host]}))
+    legacy = directories["generated"] / ("deployment-" + "1" * 32)
+    legacy.mkdir()
+    (legacy / "manifest.json").write_text("{}")
+    for action in ("deployment_history", "deployment_review", "deployment_stage", "deployment_apply", "deployment_apply_submit"):
+        for method in ("GET", "POST"):
+            assert request(f"action={action}&host_id=h&revision={'1' * 32}", method).status == "404 Not Found"
+    assert (legacy / "manifest.json").read_bytes() == b"{}"
 
     host["inventory_groups"] = ["builders"]
     other = {"id": "other", "hostname": "other.example", "provisioning_state": "ready", "provisioning_interface": "eno1",
@@ -962,7 +846,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     catalogs["hosts"].append(other)
     preview_action = "action=host_view&id=h&checkpoint_preview=1"
     checkpoint_action = "action=checkpoint_save&id=h"
-    live = {Path(item["target"]): Path(item["target"]).read_bytes() for item in artifacts.values()}
+    live = {path: path.read_bytes() for path in (boot_target, kickstart_target, dhcp, inventory)}
     protected = {Path(config.hosts_file): Path(config.hosts_file).read_bytes(), **live}
     audit_before = audit.read_bytes()
     preview = request(preview_action)
@@ -1032,6 +916,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
 
     other["interfaces"]["eno1"].update(ipv4_address="192.0.2.11", mac_address="02:00:00:00:00:02")
     write_hosts()
+    boot_target.write_bytes(b"# newer live boot configuration\n")
     backup_inputs = {path: path.read_bytes() for path in protected}
     boot.write_text("# A newer template\n", encoding="utf-8")
     restore_submit = location.replace("action=host_view", "action=checkpoint_apply", 1)
@@ -1092,13 +977,13 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert restored_hosts[1] == other
     assert b"other_group:" in inventory.read_bytes() and b"builders:" in inventory.read_bytes()
     assert b"host other.example {" in dhcp.read_bytes()
-    assert Path(artifacts["boot"]["target"]).read_bytes() == expected_boot
+    assert boot_target.read_bytes() == expected_boot
     assert checkpoint.read_bytes() == checkpoint_before
     assert not restore_pending.exists()
     operations = request("action=operations").body
     assert b"Recent checkpoint activity" in operations and b">Baseline</a>" in operations
     assert b"Start a deployment" not in operations
-    assert b"Open deployment history" in operations
+    assert b"Deployment history" not in operations
 
     write_hosts()
     assert request(restore_submit, "POST", restore_form()).status == "303 See Other"

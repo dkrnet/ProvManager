@@ -39,8 +39,8 @@ Provisioning is organized into separate stages:
 
 1. **Validate** host and catalog data, references, boot sources, and template inputs.
 2. **Preview** the proposed inventory, DHCP, boot, and Kickstart content without applying changes.
-3. **Generate/stage** validated artifacts with a revision manifest.
-4. **Apply** a selected staged revision after confirmation, backups, and revalidation.
+3. **Save a checkpoint** for the host's validated settings and outputs.
+4. **Apply** a saved checkpoint after confirmation, backups, and revalidation.
 5. **Run Ansible manually** using the published inventory. In-app job submission, execution, and tracking are planned for a future release.
 
 Apply requires explicit permission and confirmation. DHCP service reload is manual.
@@ -275,8 +275,7 @@ Each reports **Current**, **Update required**, or **Unable to check**. Reload
 the DHCP service manually after changing reservations.
 
 **Recent checkpoint activity** shows the last five successful restores and
-flags interrupted checkpoint applies. **Deployment history** links to the
-older coordinated deployment records.
+flags interrupted checkpoint applies.
 
 Administrators with Apply permission can view **Published host files** on the
 **Operations** page. The table shows the most recent recorded Kickstart and
@@ -305,29 +304,17 @@ variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.
 
-### Review older deployments
-
-Use **Operations → Deployment history** to reopen staged or applied revisions
-created before checkpoints. The CGI account needs read access to the revision
-directories under `GENERATED_OUTPUT_DIR`.
-
-#### Recover an interrupted Apply
-
-An Apply writes `pending.json` in the revision directory before changing
-live files. If the request stops before Apply or rollback completes,
-Deployment history shows **Apply pending or interrupted**. Open the revision
-to see the destinations and backup locations. ProvManager blocks retrying
-that revision while the recovery record exists.
+### Recover an interrupted checkpoint apply
 
 Wait for any active Apply request to finish, then pause other publishing
 operations while you investigate. Compare the live files with the previous
-and proposed SHA-256 values in `pending.json`. To roll back, restore a
+and proposed SHA-256 values in `checkpoint-restore-pending.json`. To roll back, restore a
 changed destination from its listed backup. For a destination that did not
 previously exist, remove the new file only after verifying it matches the
 recorded proposed checksum. Investigate any other difference before
 overwriting it. Restore the recorded owner, group, and mode, and verify
 SELinux labels. Once all destinations match the previous state, archive the
-recovery record outside the revision directory and stage a fresh review.
+recovery record and preview the restore again.
 Keep DHCP reload manual.
 
 ### Browse the audit log

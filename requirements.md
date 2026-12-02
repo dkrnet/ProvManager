@@ -418,7 +418,6 @@ All pages described below shall share the presentation, authorization, error, ca
 - For users with Apply permission, Operations shall compare the managed DHCP include with the exact proposed Apply output and report whether the file is current, needs apply, or could not be checked. This check is read-only and does not query the running service.
 - For users with Apply permission, Operations shall compare the published Ansible inventory with the complete proposed inventory and report whether the file is current, needs publishing, or could not be checked. This check is read-only.
 - Each operation shall identify affected hosts, target artifacts, last-change time, requesting user, and result.
-- Deployment history shall let users with Apply permission browse recorded staged and applied revisions, filter by status, and reopen a revision after leaving its review page.
 
 ## Validate — `action=validate` / `action=validate_submit`
 
@@ -438,13 +437,12 @@ All pages described below shall share the presentation, authorization, error, ca
 - Generated artifacts shall be deterministic for identical inputs, subject to explicitly documented timestamp/version fields.
 - Generation shall be blocked on readiness errors, unsafe paths, conflicting target paths, or stale edited input.
 - A generated revision remains staged until explicitly applied.
-- Coordinated staging shall save the reviewed host and shared outputs as an immutable revision in `GENERATED_OUTPUT_DIR`. Require Generate permission and a CSRF-protected POST. Recompute candidates and destination revisions before staging, reject stale reviews, and record file checksums, destination revisions, scope, actor, and validation status. Staging shall not change live destinations.
 
 - Host configuration checkpoints shall be named, immutable snapshots of the host settings and proposed boot, Kickstart, host-only DHCP reservation, and host-only Ansible inventory entry. Include an optional description, author, and creation time. Host preview permissions shall govern access to preview and history. Saving requires Generate permission, a CSRF-protected POST bound to the reviewed content, validation, and an audit record. Save privately under `GENERATED_OUTPUT_DIR` with atomic writes and leave the host catalog and live files untouched. Checkpoint preview and history shall be available from the host details page.
 
 - Checkpoint restore preview shall require Apply permission and remain read-only. Validate the saved host settings against the current catalogs, report conflicting values and their owning hosts, and show changed host fields, proposed destinations, and output status. Construct shared DHCP reservations and Ansible inventory from the saved host settings and current settings for all other hosts. Use the saved boot and Kickstart contents for the proposed restore.
 
-- Applying a checkpoint shall require Apply and host write permissions and a CSRF-protected POST bound to the saved checkpoint, current host catalog, proposed contents, and destination revisions. Recheck under the host catalog and publishing locks. Validate changed DHCP reservations and respect publishing enable flags. Back up changed destinations, including the host catalog, and record recovery information before writing. Roll back attempted writes on failure where possible. Audit the outcome, retain the original checkpoint, and allow it to be applied again after subsequent changes. Operations shall show recent successful restores, interrupted restores and their recovery information, and legacy deployment history. Start new deployments from the host checkpoint workflow.
+- Applying a checkpoint shall require Apply and host write permissions and a CSRF-protected POST bound to the saved checkpoint, current host catalog, proposed contents, and destination revisions. Recheck under the host catalog and publishing locks. Validate changed DHCP reservations and respect publishing enable flags. Back up changed destinations, including the host catalog, and record recovery information before writing. Roll back attempted writes on failure where possible. Audit the outcome, retain the original checkpoint, and allow it to be applied again after subsequent changes. Operations shall show recent successful restores, and interrupted restores with their recovery information. Start new deployments from the host checkpoint workflow.
 
 - Users with Generate and host write permissions shall be able to revise saved checkpoint settings in a separate draft, preview and validate new outputs, and save a new checkpoint referencing the source. Draft preview and saving shall be CSRF-protected. Recheck the preview on save and preserve the source checkpoint and live configuration.
 
@@ -462,18 +460,15 @@ All pages described below shall share the presentation, authorization, error, ca
 
 ## Apply Generated Configuration — `action=apply` / `action=apply_submit`
 
-- The read-only coordinated deployment review shall require Apply permission and host and catalog read access. It shall show the selected host's boot and Kickstart files and the full DHCP and inventory outputs by destination, scope, and status using the direct publishers' candidate validation.
 
 The direct DHCP apply contract extends the read-only initial milestone. It uses `ENABLE_DHCP_APPLY` and the CGI account's filesystem permissions to replace the existing, dedicated `DHCP_HOSTS_FILE`. Preview the exact replacement and confirm by POST. Recompute the reservations on submit and reject changes to the proposed output or current include since confirmation. Validate changed reservations with the configured ISC DHCP executable in configuration test mode against a temporary copy of the main configuration that references the proposed include. Require exactly one standalone include line for the managed file. A failed, unavailable, or timed-out check shall prevent backup and replacement. After a successful check, save a backup under `LOCK_DIR` before replacing the include atomically. This flow has no staged revision. Service reload is manual.
 
-The following requirements govern the complete staged apply workflow, with the same capability and confirmation requirements for direct DHCP apply.
+The following requirements govern checkpoint Apply and direct DHCP Apply.
 - Apply shall require provisioning-admin/admin permission and `ENABLE_SERVICE_RELOAD=True` if it entails service reload/restart. File installation without service reload still requires the appropriate explicit capability and confirmation.
-- The confirmation page shall show staged revision, source revision, target paths, a diff/summary, validation results, backup plan, and expected service effects.
+- The confirmation page shall identify the selected checkpoint when applicable and show target paths, proposed changes, validation status, backup behavior, and expected service effects.
 - Before applying, recheck current input revisions and target hashes; reject stale previews/configurations with `409 Conflict`.
 - Back up affected files, validate the candidate with configured non-destructive validators, install atomically, and run only explicitly configured allowlisted reload commands.
 - A failed validation must prevent deployment. A failed deployment or reload shall attempt rollback and prominently report whether recovery was complete.
-- Coordinated Apply shall verify the staged manifest, candidates, and destination revisions under the individual publishers' locks. Require the applicable publishing settings for changed files, validate changed DHCP content before writing, and back up every changed existing destination before installing any file. Report and audit rollback after a failed installation. Record successfully applied revisions and reject repeat submissions. Service reload remains manual.
-- Before changing a live file, coordinated Apply shall durably record every changed destination, backup, previous revision, and proposed checksum. Keep the recovery record after interruption or incomplete rollback. Show the recovery state in deployment history and reject retries of the affected revision until recovery is resolved.
 - Keep generated DHCP host reservations in `DHCP_HOSTS_FILE`. An administrator adds the include at the end of `DHCP_CONFIG_FILE` once. ProvManager shall leave the main file untouched.
 - Apply must not be exposed as a GET link or executed by page refresh.
 

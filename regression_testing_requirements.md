@@ -336,8 +336,8 @@ Ensure group enumeration covers a user's primary group and supplementary members
 
 # 17. Apply, Configuration Safety, and Rollback
 
-- `apply` shall render the selected stage/revision, source revisions, target paths, diff/summary, validations, backup plan, and expected service effects without mutating deployed state.
-- `apply_submit` shall require POST, a valid CSRF token, proper role, documented confirmation, and current staging manifest.
+- `apply` shall render the proposed configuration and target paths, diff/summary, validations, backup plan, and expected service effects without mutating deployed state.
+- `apply_submit` shall require POST, a valid CSRF token, proper role, documented confirmation, and current reviewed candidate.
 - If the apply requires a service reload, verify `ENABLE_SERVICE_RELOAD=False` blocks it; `True` does not itself bypass capability or command allowlists.
 - File-only installation shall still require explicit permission and confirmation; the feature gate must not silently turn on operations.
 - Immediately before write, recheck source revisions and target hashes. Modified sources or externally changed targets shall yield `409` rather than overwriting changes.
@@ -369,6 +369,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - Verify checkpoint restore preview retains current settings of other hosts, identifies owners of conflicting network values, enforces Apply permission, and leaves checkpoints, live files, the host catalog, and audit log unchanged.
 - Verify checkpoint Apply requires POST, authorized roles, and a current confirmation token. Check rejection when a destination changes or DHCP validation fails. Simulate an interruption and a denied host catalog write. Verify recovery visibility, rollback of previously attempted changes, successful reapply, preservation of unrelated hosts, and unchanged checkpoint contents.
 - Verify that revising a checkpoint detects conflicts and stale output, produces a new checkpoint with a source link, enforces permissions, and leaves the original checkpoint and live configuration untouched.
+- Verify Operations exposes checkpoint activity and recovery and that legacy deployment routes return 404 without changing previously saved files.
 
 ## 19.1 Settings
 
