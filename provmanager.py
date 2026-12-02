@@ -118,6 +118,7 @@ ACTION_CAPABILITIES = {
     "deployment_review": "apply",
     "deployment_history": "apply",
     "deployment_stage": "generate",
+    "checkpoint_save": "generate",
     "deployment_apply": "apply",
     "deployment_apply_submit": "apply",
     "preview": "preview",
@@ -275,6 +276,7 @@ AUDIT_ACTIONS = {
     "template_update": ("Template", "Template edit"),
     "template_source_update": ("Template", "Template source edit"),
     "deployment_stage": ("Host", "Coordinated deployment staging"),
+    "checkpoint_save": ("Host", "Saved configuration checkpoint"),
     "deployment_apply_submit": ("Deployment revision", "Coordinated deployment apply"),
     "settings_update": ("Site configuration", "Settings edit"),
 }
@@ -3952,6 +3954,240 @@ def _deployment_output_root(config, artifacts):
     return root
 
 
+CHECKPOINT_LIMIT = 32 * 1024 * 1024
+
+
+def _checkpoint_root(config):
+    paths = (config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
+             config.dhcp_config_file, config.dhcp_hosts_file, config.inventory_output_file,
+             config.site_config_file, config.audit_log_file, config.per_user_config_dir, *config.installer_roots)
+    return _deployment_output_root(config, [{"target": path} for path in paths if path])
+
+
+def _checkpoint_prefix(host_id):
+    return "checkpoint-" + _host_catalog_revision(host_id.encode("utf-8")) + "-"
+
+
+def _checkpoint_read(path, host_id, revision):
+    try:
+        payload = _read_managed_output(path, "checkpoint", CHECKPOINT_LIMIT + 1)
+        if len(payload) > CHECKPOINT_LIMIT:
+            raise ValueError
+        data = json.loads(payload)
+        if (
+            data["format"] != 1 or data["host_id"] != host_id or data["revision"] != revision
+            or not all(isinstance(data[key], str) for key in ("name", "description", "actor", "created_at", "settings"))
+            or not _is_utc_timestamp(data["created_at"])
+            or set(data["outputs"]) != {"UEFI boot", "Kickstart", "DHCP reservation", "Ansible inventory entry"}
+            or not all(isinstance(value, str) for value in data["outputs"].values())
+        ):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        raise CatalogError("The checkpoint could not be read.") from error
+    return data
+
+
+def _checkpoint_candidates(config, host, catalogs, findings):
+    outputs, errors = {}, {}
+    for kind, label in (("boot", "UEFI boot"), ("kickstart", "Kickstart")):
+        try:
+            _, _, content = _host_file_candidate(config, kind, host["id"], catalogs, findings)
+            outputs[label] = content.decode("utf-8")
+        except CatalogError as error:
+            errors[label] = str(error)
+    reservations, _, _ = _dhcp_reservations([host], findings)
+    live_candidates, _, _ = _dhcp_reservations(catalogs["hosts"], findings)
+    if reservations and reservations[0] in live_candidates:
+        outputs["DHCP reservation"] = reservations[0] + "\n"
+    else:
+        errors["DHCP reservation"] = "This host has no eligible, conflict-free DHCP reservation."
+    try:
+        inventory, _, _ = _inventory_data([host], findings, publishing=True)
+        if not inventory["all"]["hosts"]:
+            raise CatalogError("This host has no eligible inventory entry.")
+        outputs["Ansible inventory entry"] = yaml.safe_dump(inventory, sort_keys=False, allow_unicode=True)
+    except CatalogError as error:
+        errors["Ansible inventory entry"] = str(error)
+    return outputs, errors
+
+
+def _checkpoint_sensitive(value):
+    if isinstance(value, dict):
+        return any((isinstance(key, str) and _sensitive_key(key)) or _checkpoint_sensitive(item)
+                   for key, item in value.items())
+    if isinstance(value, (tuple, list)):
+        return any(_checkpoint_sensitive(item) for item in value)
+    return False
+
+
+def _checkpoint_settings(host):
+    try:
+        if _checkpoint_sensitive(host):
+            raise CatalogError("Remove sensitive settings before saving this checkpoint.")
+        return yaml.safe_dump(host, sort_keys=True, allow_unicode=True)
+    except (RecursionError, yaml.YAMLError) as error:
+        raise CatalogError("The host settings cannot be saved in a checkpoint.") from error
+
+
+def _checkpoint_preview(outputs, errors):
+    parts = []
+    for label in ("UEFI boot", "Kickstart", "DHCP reservation", "Ansible inventory entry"):
+        if label in outputs:
+            content = f"<pre>{html.escape(outputs[label])}</pre>"
+        else:
+            content = f"<p>{html.escape(errors[label])}</p>"
+        parts.append(f"<h3>{label}</h3>{content}")
+    return "".join(parts)
+
+
+def _checkpoint_token(secret, identity, host_id, settings, outputs):
+    snapshot = json.dumps([settings, outputs], sort_keys=True).encode("utf-8")
+    return _host_edit_token(secret, identity.username, host_id, _host_catalog_revision(snapshot), "checkpoint_save")
+
+
+def _host_checkpoints(config, host, catalogs, findings, identity, secret, params):
+    host_id = host["id"]
+    base = urlencode({"action": "host_view", "id": host_id})
+    content = '<h2 id="configuration-checkpoints">Configuration checkpoints</h2>'
+    content += f'<p><a href="?{html.escape(base + "&checkpoint_preview=1")}#configuration-checkpoints">Preview configuration</a></p>'
+    revision = _query_value(params, "checkpoint")
+    try:
+        root = _checkpoint_root(config)
+        storage_error = ""
+    except CatalogError as error:
+        storage_error = str(error)
+    if _query_value(params, "checkpoint_preview") == "1":
+        outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
+        content += _checkpoint_preview(outputs, errors)
+        if "generate" in identity.capabilities and not errors and len(secret) >= 32 and not storage_error:
+            try:
+                settings = _checkpoint_settings(host)
+            except CatalogError as error:
+                content += f"<p>{html.escape(str(error))}</p>"
+            else:
+                submit = html.escape(urlencode({"action": "checkpoint_save", "id": host_id}))
+                token = _checkpoint_token(secret, identity, host_id, settings, outputs)
+                content += (
+                    f'<form method="post" action="?{submit}"><input type="hidden" name="csrf" value="{token}">'
+                    '<label for="checkpoint-name">Checkpoint name (required)</label>'
+                    '<input id="checkpoint-name" name="name" maxlength="120" required>'
+                    '<label for="checkpoint-description">Description</label>'
+                    '<textarea id="checkpoint-description" name="description" maxlength="2000"></textarea>'
+                    '<p><button type="submit">Save checkpoint</button></p></form>'
+                )
+    if storage_error:
+        return content + f"<p>{html.escape(storage_error)}</p>"
+    prefix = _checkpoint_prefix(host_id)
+    if revision:
+        try:
+            if not re.fullmatch(r"[0-9a-f]{32}", revision):
+                raise CatalogError("Choose a valid checkpoint ID.")
+            saved = _checkpoint_read(os.path.join(root, prefix + revision + ".json"), host_id, revision)
+        except (CatalogError, OSError) as error:
+            message = str(error) if isinstance(error, CatalogError) else "The checkpoint is unavailable."
+            content += f'<p role="alert">{html.escape(message)}</p>'
+        else:
+            if _query_value(params, "result") == "checkpoint_saved":
+                content += '<p role="status">Checkpoint saved.</p>'
+            content += f'<h3>{html.escape(saved["name"])}</h3>'
+            content += f'<p>{html.escape(saved["description"])}</p>' if saved["description"] else ""
+            content += '<details><summary>Saved host settings</summary>'
+            content += f'<pre>{html.escape(saved["settings"])}</pre></details>'
+            content += _checkpoint_preview(saved["outputs"], {})
+    history = []
+    unreadable = False
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                match = re.fullmatch(re.escape(prefix) + r"([0-9a-f]{32})\.json", entry.name)
+                if match:
+                    try:
+                        saved = _checkpoint_read(entry.path, host_id, match[1])
+                        history.append({key: saved[key] for key in ("revision", "name", "created_at", "actor")})
+                    except (CatalogError, OSError):
+                        unreadable = True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        unreadable = True
+    content += "<h3>Checkpoint history</h3>"
+    if unreadable:
+        content += "<p>Some checkpoints could not be read.</p>"
+    if not history:
+        return content + "<p>No saved checkpoints.</p>"
+    rows = []
+    for saved in sorted(history, key=lambda item: (item["created_at"], item["revision"]), reverse=True):
+        query = html.escape(base + "&checkpoint=" + saved["revision"])
+        rows.append(
+            f'<tr><th scope="row"><a href="?{query}#configuration-checkpoints">{html.escape(saved["name"])}</a></th>'
+            f'<td>{html.escape(saved["created_at"])}</td><td>{html.escape(saved["actor"])}</td></tr>'
+        )
+    return (content + '<table><thead><tr><th scope="col">Name</th><th scope="col">Saved (UTC)</th>'
+            f'<th scope="col">Saved by</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
+
+
+def _save_checkpoint(config, host_id, environ, body, identity):
+    def page(message, status):
+        return _html_response("Save checkpoint", f"<p>{html.escape(message)}</p>", status,
+                              public=False, identity=identity, config=config)
+
+    if not {"hosts_read", "catalogs_read", "preview"}.issubset(identity.capabilities):
+        return page("Host and catalog preview access is required.", "403 Forbidden")
+    if environ.get("REQUEST_METHOD", "GET") != "POST":
+        response = page("This action requires POST.", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", "POST"),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("Saving requires a configured CSRF secret.", "503 Service Unavailable")
+    if len(body) > HOST_FORM_LIMIT:
+        return page("The checkpoint form is too large.", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("Submit the URL-encoded checkpoint form.", "415 Unsupported Media Type")
+    try:
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=3)
+        if set(fields) != {"csrf", "name", "description"}:
+            raise ValueError
+        token, name, description = (fields[key][0].strip() for key in ("csrf", "name", "description"))
+        if (not re.fullmatch(r"[0-9a-f]{64}", token) or not name or len(name) > 120 or not name.isprintable()
+            or len(description) > 2000 or any(not char.isprintable() and char not in "\r\n\t" for char in description)):
+            raise ValueError
+    except (ValueError, UnicodeError):
+        return page("The checkpoint form is invalid.", "400 Bad Request")
+    action = "checkpoint_save"
+    try:
+        catalogs, findings = _validated_catalog_snapshot(config)
+        host = next((record for record in catalogs["hosts"] if record["id"] == host_id), None)
+        if host is None:
+            return page("The host was not found.", "404 Not Found")
+        outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
+        settings = _checkpoint_settings(host)
+        if errors or not hmac.compare_digest(token, _checkpoint_token(secret, identity, host_id, settings, outputs)):
+            return page("The configuration could not be verified. Return to the host and preview it again.", "409 Conflict")
+        root = _checkpoint_root(config)
+        revision = uuid.uuid4().hex
+        event_id = str(uuid.uuid4())
+        data = {"format": 1, "revision": revision, "host_id": host_id, "name": name, "description": description,
+                "created_at": datetime.now(timezone.utc).isoformat(), "actor": identity.username,
+                "audit_event_id": event_id, "settings": settings, "outputs": outputs}
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        if len(payload) > CHECKPOINT_LIMIT:
+            raise CatalogError("The checkpoint exceeds the storage size limit.")
+        path = os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json")
+        with _managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"):
+            with _open_host_audit(config) as audit:
+                _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
+                _install_managed_file(path, "checkpoint", None, payload, 0o600)
+                _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
+    except HostCatalogConflict as error:
+        return page(str(error), "409 Conflict")
+    except CatalogError as error:
+        return page(str(error), "400 Bad Request")
+    except OSError:
+        return page("Checkpoint save could not be confirmed. Check the generated-output directory and audit log.", "500 Internal Server Error")
+    query = urlencode({"action": "host_view", "id": host_id, "checkpoint": revision, "result": "checkpoint_saved"})
+    return Response("303 See Other", (("Location", f"?{query}#configuration-checkpoints"), ("Cache-Control", "no-store")), b"")
+
+
 def _deployment_review(config: Config, host_id: str, identity: Identity, secret: str, revision: str) -> Tuple[str, str]:
     catalogs, findings = _validated_catalog_snapshot(config)
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
@@ -5895,6 +6131,8 @@ def dispatch(
             return replace(response, headers=response.headers + (("Allow", "GET"),))
         content, status = _deployment_history(active, params)
         return _html_response(title, content, status, public=False, identity=identity, config=active)
+    if action == "checkpoint_save":
+        return _save_checkpoint(active, _query_value(params, "id"), environ, body, identity)
     if action == "deployment_stage":
         return _stage_deployment(active, _query_value(params, "host_id"), environ, body, identity)
     if action in ("deployment_apply", "deployment_apply_submit"):
@@ -6030,6 +6268,10 @@ def dispatch(
                 detail = '<p role="status">Host restored. Enable it when it is ready for provisioning.</p>' + detail
         if can_validate:
             if catalog_action == "hosts" and "catalogs_read" in identity.capabilities:
+                detail += _host_checkpoints(
+                    active, record, catalogs, findings, identity,
+                    environ.get("PROVMANAGER_CSRF_SECRET", ""), params,
+                )
                 if all(isinstance(record.get(field), str) and record[field] for field in ("boot_template_id", "kickstart_template_id")):
                     combined_query = urlencode({"action": "boot_kickstart_preview", "host_id": record_id})
                     detail += '<p><a href="?{}">Preview boot and Kickstart</a></p>'.format(html.escape(combined_query, quote=True))

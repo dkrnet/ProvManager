@@ -440,6 +440,8 @@ All pages described below shall share the presentation, authorization, error, ca
 - A generated revision remains staged until explicitly applied.
 - Coordinated staging shall save the reviewed host and shared outputs as an immutable revision in `GENERATED_OUTPUT_DIR`. Require Generate permission and a CSRF-protected POST. Recompute candidates and destination revisions before staging, reject stale reviews, and record file checksums, destination revisions, scope, actor, and validation status. Staging shall not change live destinations.
 
+- Host configuration checkpoints shall be named, immutable snapshots of the host settings and proposed boot, Kickstart, host-only DHCP reservation, and host-only Ansible inventory entry. Include an optional description, author, and creation time. Host preview permissions shall govern access to preview and history. Saving requires Generate permission, a CSRF-protected POST bound to the reviewed content, validation, and an audit record. Save privately under `GENERATED_OUTPUT_DIR` with atomic writes and leave the host catalog and live files untouched. Checkpoint preview and history shall be available from the host details page.
+
 ## Inventory Generation
 
 - The generated Ansible inventory shall include only eligible enabled hosts and their intended groups/variables in stable order.

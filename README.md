@@ -218,6 +218,22 @@ whose provisioning interface has MAC address `bc:24:11:60:b4:cc` publishes
 to `TFTP_ROOT/grub.cfg-01-bc-24-11-60-b4-cc`. Review the target and rendered
 content, then confirm. Existing files are backed up before replacement.
 
+### Save a host configuration checkpoint
+
+Open a host's details and select **Preview configuration** under
+**Configuration checkpoints**. The preview shows the rendered UEFI boot and
+Kickstart files, the host's DHCP reservation, and its Ansible inventory entry
+with group memberships. If all four outputs are available, users with
+Generate permission can enter a name and optional description and select
+**Save checkpoint**.
+
+Open any saved set from **Checkpoint history** on the host. It shows the
+saved outputs and host settings even after the current settings change. The
+CGI account needs write access to the private `GENERATED_OUTPUT_DIR`, the
+configured lock directory, and the audit log. Saving a checkpoint leaves the
+host catalog and published files untouched. Checkpoint reapply will be added
+in a later slice.
+
 ### Check provisioning status
 
 **Operations** puts items that need attention at the top. **Catalog validation**

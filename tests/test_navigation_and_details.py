@@ -969,6 +969,47 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert b"<td>Current</td>" in dashboard
     assert b"Latest applied deployment" in dashboard
 
+    host["inventory_groups"] = ["builders"]
+    other = {"id": "other", "hostname": "other.example", "provisioning_state": "ready", "provisioning_interface": "eno1",
+             "interfaces": {"eno1": {"mac_address": "02:00:00:00:00:02", "ipv4_address": "192.0.2.11"}}}
+    catalogs["hosts"].append(other)
+    preview_action = "action=host_view&id=h&checkpoint_preview=1"
+    checkpoint_action = "action=checkpoint_save&id=h"
+    live = {Path(item["target"]): Path(item["target"]).read_bytes() for item in artifacts.values()}
+    protected = {Path(config.hosts_file): Path(config.hosts_file).read_bytes(), **live}
+    audit_before = audit.read_bytes()
+    preview = request(preview_action)
+    assert b"host build.example {" in preview.body and b"builders:" in preview.body
+    assert b"other.example" not in preview.body
+    assert b"Save checkpoint" not in request(preview_action, identity=viewer).body
+    assert audit.read_bytes() == audit_before
+
+    def checkpoint_form(page, name):
+        token = re.search(rb'name="csrf" value="([0-9a-f]+)"', page.body)[1].decode()
+        return urlencode({"csrf": token, "name": name, "description": "Known <good> settings"}).encode()
+
+    form = checkpoint_form(preview, "Baseline")
+    assert request(checkpoint_action).status == "405 Method Not Allowed"
+    assert request(checkpoint_action, "POST", form, viewer).status == "403 Forbidden"
+    host["inventory_groups"] = ["changed"]
+    assert request(checkpoint_action, "POST", form).status == "409 Conflict"
+    assert not list(directories["generated"].glob("checkpoint-*"))
+    host["inventory_groups"] = ["builders"]
+    saved = request(checkpoint_action, "POST", form)
+    assert saved.status == "303 See Other"
+    assert all(path.read_bytes() == content for path, content in protected.items())
+    checkpoint, = directories["generated"].glob("checkpoint-*.json")
+    assert checkpoint.stat().st_mode & 0o777 == 0o600
+    assert audit.read_bytes().count(b'"action": "checkpoint_save"') == 2
+
+    host["inventory_groups"] = ["changed"]
+    location = dict(saved.headers)["Location"].split("#")[0][1:]
+    reviewed_checkpoint = request(location)
+    assert b"Checkpoint saved." in reviewed_checkpoint.body and b"Checkpoint history" in reviewed_checkpoint.body
+    assert b"Known &lt;good&gt; settings" in reviewed_checkpoint.body
+    assert b"builders:" in reviewed_checkpoint.body and b"changed:" not in reviewed_checkpoint.body
+    assert b"The checkpoint is unavailable." in request(location.replace("id=h&", "id=other&")).body
+
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
     config = _config(tmp_path)
