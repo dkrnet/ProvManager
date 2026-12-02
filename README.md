@@ -225,7 +225,7 @@ shows each catalog's status and links to its findings. **Host readiness**
 counts hosts by provisioning state, with separate counts for disabled hosts
 and hosts with validation errors.
 
-With Apply permission, **Shared files** compares DHCP reservations and the
+With Apply permission, **Shared Configurations** compares DHCP reservations and the
 full Ansible inventory on disk with the output ProvManager would publish.
 Each reports **Current**, **Update required**, or **Unable to check**. Reload
 the DHCP service manually after changing reservations.

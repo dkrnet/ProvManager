@@ -1890,10 +1890,10 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
             ("Ansible inventory", _inventory_status(config, catalogs, findings)),
         ):
             if status != "Current":
-                attention.append(f'<a href="#shared-files">{label} · {status}</a>')
+                attention.append(f'<a href="#shared-configurations">{label} · {status}</a>')
             detail = f"<br><small>{html.escape(explanation)}</small>" if explanation else ""
             shared.append((label, f"<strong>{status}</strong>{detail}"))
-        shared_table = _operations_summary_table("Shared files", shared)
+        shared_table = _operations_summary_table("Shared Configurations", shared)
         if config.enable_dhcp_apply:
             shared_links.append('<a href="?action=apply">Apply DHCP reservations</a>')
         if config.enable_inventory_publish:
@@ -1901,11 +1901,11 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
     shared_actions = f'<p class="operations-table-links">{" · ".join(shared_links)}</p>' if shared_links else ""
     if can_apply:
         sections.append(
-            '<h2 id="shared-files">Shared files</h2>' + shared_table + shared_actions
+            '<h2 id="shared-configurations">Shared Configurations</h2>' + shared_table + shared_actions
             + "<p>DHCP status reflects the include file on disk. Service reload is manual.</p>"
         )
     elif shared_actions:
-        sections.append('<h2 id="shared-files">Shared files</h2>' + shared_actions)
+        sections.append('<h2 id="shared-configurations">Shared Configurations</h2>' + shared_actions)
     deployment_sections = []
     if can_apply:
         deployment_sections = _operations_deployments(config, catalogs, findings, attention)

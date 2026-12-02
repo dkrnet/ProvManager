@@ -1034,7 +1034,7 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert b"rack: 2" in original and b"beta.example" in original
     assert b"<td><strong>Current</strong></td>" in request("operations").body
     user = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_user"])
-    assert b'aria-label="Shared files"' not in request("operations", identity=user).body
+    assert b'aria-label="Shared Configurations"' not in request("operations", identity=user).body
     hosts[0]["inventory_variables"] = {"api_token": "private-test-value"}
     blocked = request("inventory_publish")
     assert blocked.status.startswith("400") and b"private-test-value" not in blocked.body
