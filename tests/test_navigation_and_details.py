@@ -1111,6 +1111,9 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     draft_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', editor)[1].decode()
     original = json.loads(checkpoint_before)
     source = original["revision"]
+    cancel_query = f"action=host_view&id=h&checkpoint={source}"
+    cancel_link = f'href="?{cancel_query.replace("&", "&amp;")}#configuration-checkpoints">Cancel</a>'.encode()
+    assert cancel_link in editor
     revise_submit = checkpoint_action + "&source=" + source
     settings = provmanager.yaml.safe_load(original["settings"])
     settings["interfaces"]["eno1"]["ipv4_address"] = "192.0.2.11"
@@ -1126,7 +1129,10 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     fields["settings"] = provmanager.yaml.safe_dump(settings)
     preview = request(revise_submit, "POST", urlencode(fields).encode()).body
     assert b"fixed-address 192.0.2.12;" in preview
-    assert b">Save as new checkpoint</button>" in preview
+    assert b">Save as new checkpoint</button> " + b"<a " + cancel_link in preview
+    cancelled = request(cancel_query).body
+    assert b">Clone checkpoint</a>" in cancelled
+    assert b">Preview cloned configuration</button>" not in cancelled
     fields["intent"] = "save"
     fields["csrf"] = re.search(rb'<textarea hidden name="csrf">([0-9a-f]+)</textarea>', preview)[1].decode()
     assert len(list(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))) == 1

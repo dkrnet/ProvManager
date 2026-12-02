@@ -4173,6 +4173,11 @@ def _checkpoint_restore_preview(config, host_id, saved, identity, secret):
     )
 
 
+def _checkpoint_clone_cancel(host_id, source):
+    query = html.escape(urlencode({"action": "host_view", "id": host_id, "checkpoint": source}))
+    return f'<a href="?{query}#configuration-checkpoints">Cancel</a>'
+
+
 def _checkpoint_draft_form(host_id, source, token, settings, name="", description=""):
     action = html.escape(urlencode({"action": "checkpoint_save", "id": host_id, "source": source}))
     return (
@@ -4183,7 +4188,8 @@ def _checkpoint_draft_form(host_id, source, token, settings, name="", descriptio
         f'<textarea id="draft-description" name="description" maxlength="2000">{html.escape(description)}</textarea>'
         '<label for="draft-settings">Host settings (YAML)</label>'
         f'<textarea id="draft-settings" name="settings" rows="24" cols="80" required>{html.escape(settings)}</textarea>'
-        '<p><button name="intent" value="preview" type="submit">Preview cloned configuration</button></p></form>'
+        '<p><button name="intent" value="preview" type="submit">Preview cloned configuration</button>'
+        f' {_checkpoint_clone_cancel(host_id, source)}</p></form>'
     )
 
 
@@ -4206,7 +4212,8 @@ def _checkpoint_draft_preview(identity, secret, host, source, settings, name, de
     hidden = "".join(f'<textarea hidden name="{key}">{html.escape(value)}</textarea>' for key, value in fields.items())
     return (
         _checkpoint_preview(outputs, {})
-        + f'<form method="post" action="?{action}">{hidden}<p><button type="submit">Save as new checkpoint</button></p></form>'
+        + f'<form method="post" action="?{action}">{hidden}<p><button type="submit">Save as new checkpoint</button>'
+        + f' {_checkpoint_clone_cancel(host_id, source)}</p></form>'
         + f"<details><summary>Edit the draft</summary>{draft}</details>"
     )
 
