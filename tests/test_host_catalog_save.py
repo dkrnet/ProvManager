@@ -183,6 +183,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'value="boot"' in boot_options and b'value="ks"' not in boot_options
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
+              "skip_checkpoint": "yes",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image", "enabled": "false",
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
               "provisioning_interface": "eno2", "provisioning_state": "ready",

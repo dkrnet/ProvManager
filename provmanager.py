@@ -4212,6 +4212,60 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             f'<th scope="col">Saved by</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
+def _write_checkpoint(root, audit, identity, host, catalogs, name, description, settings, outputs, source=""):
+    revision = uuid.uuid4().hex
+    host_id = host["id"]
+    event_id = str(uuid.uuid4())
+    data = {"format": 1, "revision": revision, "host_id": host_id, "name": name, "description": description,
+            "created_at": datetime.now(timezone.utc).isoformat(), "actor": identity.username,
+            "audit_event_id": event_id, "settings": settings, "outputs": outputs,
+            "references": _host_catalog_references(host, catalogs["templates"])}
+    if source:
+        data["source"] = source
+    payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    if len(payload) > CHECKPOINT_LIMIT:
+        raise CatalogError("The checkpoint exceeds the storage size limit.")
+    path = os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json")
+    _host_edit_audit(audit, identity, event_id, host_id, "prepared", "checkpoint_save")
+    _install_managed_file(path, "checkpoint", None, payload, 0o600)
+    _host_edit_audit(audit, identity, event_id, host_id, "saved", "checkpoint_save")
+    return revision
+
+
+def _checkpoint_for_host_edit(config, host, catalogs, findings):
+    if not host:
+        raise CatalogError("The current host settings could not be read.")
+    root = _checkpoint_root(config)
+    settings = _checkpoint_settings(host)
+    outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
+    if errors:
+        raise CatalogError("The original configuration is not ready to checkpoint. " + " ".join(errors.values()))
+    comparable = {key: value for key, value in host.items() if key not in ("updated_at", "updated_by")}
+    prefix = _checkpoint_prefix(host["id"])
+    references = _host_catalog_references(host, catalogs["templates"])
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                match = re.fullmatch(re.escape(prefix) + r"([0-9a-f]{32})\.json", entry.name)
+                if not match:
+                    continue
+                try:
+                    saved = _checkpoint_read(entry.path, host["id"], match[1])
+                    if saved["outputs"] != outputs or saved.get("references", references) != references:
+                        continue
+                    old = yaml.safe_load(saved["settings"])
+                except (CatalogError, OSError, yaml.YAMLError, RecursionError):
+                    continue
+                if isinstance(old, dict):
+                    old.pop("updated_at", None)
+                    old.pop("updated_by", None)
+                    if old == comparable:
+                        return root, settings, outputs, True
+    except FileNotFoundError:
+        raise CatalogError("The checkpoint directory is unavailable.") from None
+    return root, settings, outputs, False
+
+
 def _save_checkpoint(config, host_id, source, environ, body, identity):
     def page(message, status):
         return _html_response("Save checkpoint", f"<p>{html.escape(message)}</p>", status,
@@ -4288,23 +4342,9 @@ def _save_checkpoint(config, host_id, source, environ, body, identity):
             settings = _checkpoint_settings(host)
         if errors or not hmac.compare_digest(token, _checkpoint_token(secret, identity, host_id, settings, outputs, source=source)):
             return page("The configuration could not be verified. Preview it again before saving.", "409 Conflict")
-        revision = uuid.uuid4().hex
-        event_id = str(uuid.uuid4())
-        data = {"format": 1, "revision": revision, "host_id": host_id, "name": name, "description": description,
-                "created_at": datetime.now(timezone.utc).isoformat(), "actor": identity.username,
-                "audit_event_id": event_id, "settings": settings, "outputs": outputs,
-                "references": _host_catalog_references(host, catalogs["templates"])}
-        if source:
-            data["source"] = source
-        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        if len(payload) > CHECKPOINT_LIMIT:
-            raise CatalogError("The checkpoint exceeds the storage size limit.")
-        path = os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json")
         with _managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"):
             with _open_host_audit(config) as audit:
-                _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
-                _install_managed_file(path, "checkpoint", None, payload, 0o600)
-                _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
+                revision = _write_checkpoint(root, audit, identity, host, catalogs, name, description, settings, outputs, source)
     except HostCatalogConflict as error:
         return page(str(error), "409 Conflict")
     except CatalogError as error:
@@ -5954,6 +5994,28 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 for value, name in choices.items()
             )
             selectors.append(f'<label for="{field}">{label}</label><select id="{field}" name="{field}">{options}</select>')
+        checkpoint_controls = ""
+        if not creating:
+            checkpoint_token = ""
+            try:
+                _, settings, outputs, covered = _checkpoint_for_host_edit(config, current_host, catalogs, findings)
+            except (CatalogError, OSError) as error:
+                covered = False
+                message_text = str(error) if isinstance(error, CatalogError) else "Checkpoint storage could not be checked."
+            else:
+                if not covered:
+                    if "generate" in identity.capabilities:
+                        checkpoint_token = _checkpoint_token(secret, identity, record_id, settings, outputs)
+                        message_text = "Saving will create a checkpoint of the current configuration before applying these edits."
+                    else:
+                        message_text = "A user with Generate permission can checkpoint the current configuration."
+            if not covered:
+                checkpoint_controls = (
+                    f'<fieldset><legend>Before saving</legend><p>{html.escape(message_text)}</p>'
+                    f'<input type="hidden" name="checkpoint_before" value="{checkpoint_token}">'
+                    '<label><input type="checkbox" name="skip_checkpoint" value="yes">'
+                    ' Save without checkpointing the current configuration</label></fieldset>'
+                )
         return message + (
             '<form method="post" action="{}">'
             '<input type="hidden" name="revision" value="{}"><input type="hidden" name="csrf" value="{}">'
@@ -5964,10 +6026,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<textarea id="template-variables" name="variables" rows="6" spellcheck="false">{}</textarea>'
             '{}'
             '{}'
+            '{}'
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
             *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags, variables_text)),
-            variable_help, _host_role_picker(roles, role_options) + "".join(selectors), html.escape(cancel_url, quote=True),
+            variable_help, _host_role_picker(roles, role_options) + "".join(selectors), checkpoint_controls, html.escape(cancel_url, quote=True),
         )
 
     if required_method == "GET":
@@ -6002,6 +6065,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         expected_fields = {"hostname", "description", "tags", "variables", "enabled", "provisioning_state", "provisioning_interface", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
+        checkpoint_before, skip_checkpoint = [], []
+        if not creating:
+            checkpoint_before = fields.pop("checkpoint_before", [])
+            skip_checkpoint = fields.pop("skip_checkpoint", [])
+            if len(checkpoint_before) > 1 or skip_checkpoint not in ([], ["yes"]):
+                raise ValueError
         removed_nics = tuple(fields.pop("remove_nic", []))
         if any(not INTERFACE_NAME_PATTERN.fullmatch(name) for name in removed_nics) or len(set(removed_nics)) != len(removed_nics):
             raise ValueError
@@ -6119,8 +6188,29 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     tuple(new_interfaces), removed_nics, create=creating,
                     template_variables=template_variables,
                 )
-                if config.enable_dhcp_apply and action == "host_update":
+                if not creating and (not skip_checkpoint or config.enable_dhcp_apply):
                     previous_catalogs, previous_findings = _validated_catalog_snapshot(config, payload)
+                if not creating and not skip_checkpoint:
+                    original = next((item for item in previous_catalogs["hosts"] if item["id"] == record_id), None)
+                    with _managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"):
+                        try:
+                            root, settings, outputs, covered = _checkpoint_for_host_edit(
+                                config, original, previous_catalogs, previous_findings
+                            )
+                        except (CatalogError, OSError) as error:
+                            raise CatalogError(
+                                "The current configuration could not be checkpointed. Resolve the issue or explicitly choose Save without checkpointing."
+                            ) from error
+                        if not covered:
+                            expected = _checkpoint_token(secret, identity, record_id, settings, outputs)
+                            if "generate" not in identity.capabilities or not checkpoint_before or not hmac.compare_digest(checkpoint_before[0], expected):
+                                raise CatalogError(
+                                    "Checkpoint the current configuration or explicitly choose Save without checkpointing."
+                                )
+                            step = "Save a checkpoint of the current host configuration"
+                            _write_checkpoint(root, audit, identity, original, previous_catalogs, "Before host edit",
+                                              "", settings, outputs)
+                if config.enable_dhcp_apply and action == "host_update":
                     current_catalogs, current_findings = _validated_catalog_snapshot(config, updated)
                     before, _, _ = _dhcp_reservations(previous_catalogs["hosts"], previous_findings)
                     after, _, _ = _dhcp_reservations(current_catalogs["hosts"], current_findings)

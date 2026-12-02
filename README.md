@@ -242,6 +242,12 @@ with group memberships. If all four outputs are available, users with
 Generate permission can enter a name and optional description and select
 **Save checkpoint**.
 
+When editing a host without a checkpoint that matches its current configuration,
+**Save** first creates a **Before host edit** checkpoint if the original
+configuration is ready and you have Generate permission. To proceed without
+one, explicitly select **Save without checkpointing the current configuration**.
+If a required checkpoint cannot be saved, the host edit is blocked.
+
 Open any saved set from **Checkpoint history** on the host. It shows the
 saved outputs and host settings even after the current settings change. The
 CGI account needs write access to the private `GENERATED_OUTPUT_DIR`, the

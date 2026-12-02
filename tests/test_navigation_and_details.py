@@ -1135,6 +1135,51 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert checkpoint.read_bytes() == checkpoint_before
     assert all(path.read_bytes() == content for path, content in before_revise.items())
 
+    def snapshot_current(active, host_payload=None):
+        return snapshot(active, host_payload if host_payload is not None else Path(config.hosts_file).read_bytes())
+
+    monkeypatch.setattr(provmanager, "_validated_catalog_snapshot", snapshot_current)
+    edit = request("action=host_edit&id=h").body
+    assert b'name="skip_checkpoint" value="yes"' in edit
+    edit_fields = {
+        key: re.search(fr'name="{key}" value="([0-9a-f]+)"'.encode(), edit)[1].decode()
+        for key in ("revision", "csrf", "checkpoint_before")
+    }
+    edit_fields.update(hostname="build.example", description="After the edit", tags="", variables="{}",
+                       enabled="true", provisioning_state="ready", provisioning_interface="eno1",
+                       installer_id="i", kickstart_template_id="ks", boot_template_id="boot")
+    host_path = Path(config.hosts_file)
+    original_host = provmanager.load_catalog(config.hosts_file)[0]
+    original_payload = host_path.read_bytes()
+    previous_files = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))
+    missing_choice = {key: value for key, value in edit_fields.items() if key != "checkpoint_before"}
+    assert request("action=host_update&id=h", "POST", urlencode(missing_choice).encode()).status == "400 Bad Request"
+    assert host_path.read_bytes() == original_payload
+    with monkeypatch.context() as patch:
+        def fail_checkpoint(target, label, original, content, mode):
+            if label == "checkpoint":
+                raise OSError(EACCES, "Permission denied", target)
+            return install(target, label, original, content, mode)
+        patch.setattr(provmanager, "_install_managed_file", fail_checkpoint)
+        failed = request("action=host_update&id=h", "POST", urlencode(edit_fields).encode())
+    assert failed.status == "500 Internal Server Error"
+    assert host_path.read_bytes() == original_payload
+    saved_edit = request("action=host_update&id=h", "POST", urlencode(edit_fields).encode())
+    assert saved_edit.status == "303 See Other"
+    pre_edit, = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) - previous_files
+    saved_before = json.loads(pre_edit.read_bytes())
+    assert saved_before["name"] == "Before host edit"
+    assert provmanager.yaml.safe_load(saved_before["settings"]) == original_host
+    assert provmanager.load_catalog(config.hosts_file)[0]["description"] == "After the edit"
+    assert all(path.read_bytes() == content for path, content in before_revise.items() if path != host_path)
+    host_path.write_bytes(original_payload)
+    covered_edit = request("action=host_edit&id=h").body
+    assert b'name="skip_checkpoint"' not in covered_edit
+    files_after_save = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))
+    covered_response = request("action=host_update&id=h", "POST", urlencode(missing_choice).encode())
+    assert covered_response.status == "303 See Other"
+    assert set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) == files_after_save
+
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
     config = _config(tmp_path)
