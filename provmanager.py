@@ -4183,7 +4183,7 @@ def _checkpoint_draft_form(host_id, source, token, settings, name="", descriptio
         f'<textarea id="draft-description" name="description" maxlength="2000">{html.escape(description)}</textarea>'
         '<label for="draft-settings">Host settings (YAML)</label>'
         f'<textarea id="draft-settings" name="settings" rows="24" cols="80" required>{html.escape(settings)}</textarea>'
-        '<p><button name="intent" value="preview" type="submit">Preview revised configuration</button></p></form>'
+        '<p><button name="intent" value="preview" type="submit">Preview cloned configuration</button></p></form>'
     )
 
 

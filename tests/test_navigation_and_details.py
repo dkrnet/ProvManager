@@ -1107,7 +1107,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert b">Clone checkpoint</a>" in request(applied_location).body
     revise_link = applied_location + "&checkpoint_revise=1"
     editor = request(revise_link).body
-    assert b">Preview revised configuration</button>" in editor
+    assert b">Preview cloned configuration</button>" in editor
     draft_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', editor)[1].decode()
     original = json.loads(checkpoint_before)
     source = original["revision"]
