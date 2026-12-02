@@ -305,6 +305,9 @@ Administrators with Apply permission can view **Published host files** on the
 UEFI boot publication per host, including its path, status, and timestamp.
 ProvManager compares the recorded revision with the currently rendered output
 and checks whether the file on disk is present and matches.
+Use the publishing review links on Operations or the host detail page to
+publish output from the current settings and templates. A checkpoint restore
+preview compares against the saved checkpoint.
 
 Publication records are private JSON files under `LOCK_DIR`. When a file
 already matches the proposed output, confirming the publishing review

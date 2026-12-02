@@ -1937,7 +1937,7 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
         sections.append('<h2 id="shared-configurations">Shared Configurations</h2>' + shared_actions)
     if can_apply:
         sections.append(_operations_checkpoints(config, catalogs, attention))
-        publication, issues = _publication_dashboard(config, catalogs, findings)
+        publication, issues = _publication_dashboard(config, catalogs, findings, identity)
         if issues:
             attention.append(f'<a href="#published-host-files">Published host files needing attention ({issues})</a>')
         sections.append(publication)
@@ -4050,7 +4050,10 @@ def _checkpoint_restore_preview(config, host_id, saved, identity, secret):
     confirmation = ""
     if _checkpoint_apply_eligible(plan):
         if all(row.status == "Current" for row in plan):
-            confirmation = "<p>The host and all outputs already match this checkpoint.</p>"
+            confirmation = (
+                "<p>The host and all outputs already match this checkpoint. "
+                "Operations checks what ProvManager would publish from current settings and templates.</p>"
+            )
         elif "hosts_write" in identity.capabilities and len(secret) >= 32:
             try:
                 pending = _checkpoint_pending(_checkpoint_root(config))
@@ -4842,7 +4845,16 @@ def _record_publication(config, kind, host_id, actor, target, locator, content, 
             os.unlink(temporary)
 
 
-def _publication_dashboard(config, catalogs, findings):
+def _host_publish_link(config, host, kind, label):
+    if not getattr(config, f"enable_{kind}_publish") or not host.get(f"{kind}_template_id"):
+        return ""
+    if host.get("enabled", True) is False or host.get("provisioning_state") not in ("ready", "staged"):
+        return ""
+    query = html.escape(urlencode({"action": f"{kind}_publish", "host_id": host["id"]}))
+    return f'<a href="?{query}">Review {label} publishing</a>'
+
+
+def _publication_dashboard(config, catalogs, findings, identity):
     heading = '<h2 id="published-host-files">Published host files</h2>'
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
         return heading + "<p>Status is unavailable until the catalogs can be loaded.</p>", 0
@@ -4879,14 +4891,22 @@ def _publication_dashboard(config, catalogs, findings):
             issues += status != "Current"
             target_text = html.escape(record["target"]) if record else "—"
             timestamp = html.escape(record["published_at"]) if record else "—"
+            review = ""
+            if status in ("Needs publishing", "Published file missing", "Published file changed") and {
+                "hosts_read", "catalogs_read"
+            }.issubset(identity.capabilities):
+                link = _host_publish_link(config, host, kind, label)
+                if link:
+                    review = f"<br>{link}"
             rows.append(
                 f"<tr><th scope=\"row\">{_record_link('hosts', host)}</th><td>{label}</td>"
-                f"<td><code>{target_text}</code></td><td>{status}</td><td>{timestamp}</td></tr>"
+                f"<td><code>{target_text}</code></td><td>{status}{review}</td><td>{timestamp}</td></tr>"
             )
     if not rows:
         return heading + "<p>No host publications have been recorded.</p>", 0
     return (
         heading + f"<details><summary>{len(rows) - issues} current · {issues} needing attention</summary>"
+        + "<p>File status compares the published files with the output from current host settings and templates.</p>"
         + '<table aria-label="Published host files"><thead><tr><th scope="col">Host</th>'
         '<th scope="col">File</th><th scope="col">Published path</th><th scope="col">Status</th>'
         f'<th scope="col">Last published (UTC)</th></tr></thead><tbody>{"".join(rows)}</tbody></table></details>', issues
@@ -6592,6 +6612,13 @@ def dispatch(
                     notice = '<p role="status">Host retired.</p>'
                 elif result == "restored" and record.get("provisioning_state") == "unconfigured" and record.get("enabled") is False:
                     notice = '<p role="status">Host restored. Enable it when it is ready for provisioning.</p>'
+            if {"apply", "catalogs_read"}.issubset(identity.capabilities):
+                publish_links = [
+                    link for kind, label in (("kickstart", "Kickstart"), ("boot", "UEFI boot"))
+                    if (link := _host_publish_link(active, record, kind, label))
+                ]
+                if publish_links:
+                    detail = f'<p>{" · ".join(publish_links)}</p>' + detail
             if can_validate:
                 query = html.escape(urlencode({"action": "validate", **_validation_scope("hosts", record_id)}), quote=True)
                 actions.append(f'<a href="?{query}">Validate host</a>')

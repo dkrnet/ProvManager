@@ -732,7 +732,7 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
 
     def request(action, method="GET", body=b"", identity=admin, active=config):
         return dispatch(
-            {"QUERY_STRING": urlencode({"action": action, "host_id": "h"}), "REMOTE_USER": identity.username,
+            {"QUERY_STRING": urlencode({"action": action, "host_id": "h", "id": "h"}), "REMOTE_USER": identity.username,
              "REQUEST_METHOD": method, "CONTENT_TYPE": "application/x-www-form-urlencoded",
              "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
             body, active, lambda username, current: identity,
@@ -787,7 +787,11 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     assert b"Published file missing" in request("operations").body
     target.write_bytes(b"# replacement\n")
     source.write_text("# new candidate\n", encoding="utf-8")
-    assert b"Needs publishing" in request("operations").body
+    operations = request("operations").body
+    publish_link = b'action=kickstart_publish&amp;host_id=h">Review Kickstart publishing</a>'
+    assert b"Needs publishing" in operations and publish_link in operations
+    assert publish_link in request("host_view").body
+    assert publish_link not in request("host_view", identity=viewer).body
     source.write_text("# replacement\n", encoding="utf-8")
     saved_record.unlink()
     review = request("kickstart_publish")
@@ -1088,6 +1092,10 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert b"other_group:" in inventory.read_bytes() and b"builders:" in inventory.read_bytes()
     assert b"host other.example {" in dhcp.read_bytes()
     assert boot_target.read_bytes() == expected_boot
+    assert b"The host and all outputs already match this checkpoint." in request(restore_query).body
+    operations = request("action=operations").body
+    assert b"Needs publishing" in operations and b"Review UEFI boot publishing" in operations
+
     assert checkpoint.read_bytes() == checkpoint_before
     assert not restore_pending.exists()
     operations = request("action=operations").body
