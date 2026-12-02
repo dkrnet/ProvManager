@@ -1104,6 +1104,42 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert request(restore_submit, "POST", restore_form()).status == "303 See Other"
     assert checkpoint.read_bytes() == checkpoint_before
 
+    revise_link = applied_location + "&checkpoint_revise=1"
+    editor = request(revise_link).body
+    assert b">Preview revised configuration</button>" in editor
+    draft_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', editor)[1].decode()
+    original = json.loads(checkpoint_before)
+    source = original["revision"]
+    revise_submit = checkpoint_action + "&source=" + source
+    settings = provmanager.yaml.safe_load(original["settings"])
+    settings["interfaces"]["eno1"]["ipv4_address"] = "192.0.2.11"
+    fields = {"csrf": draft_token, "settings": provmanager.yaml.safe_dump(settings),
+              "name": "Alternate address", "description": "", "intent": "preview"}
+    before_revise = {path: path.read_bytes() for path in protected}
+    denied = request(revise_submit, "POST", urlencode(fields).encode(), identity=viewer)
+    assert denied.status == "403 Forbidden"
+    conflicting = request(revise_submit, "POST", urlencode(fields).encode()).body
+    assert b"Provisioning IPv4 address 192.0.2.11 is used by other.example" in conflicting
+    assert b">Save as new checkpoint</button>" not in conflicting
+    settings["interfaces"]["eno1"]["ipv4_address"] = "192.0.2.12"
+    fields["settings"] = provmanager.yaml.safe_dump(settings)
+    preview = request(revise_submit, "POST", urlencode(fields).encode()).body
+    assert b"fixed-address 192.0.2.12;" in preview
+    assert b">Save as new checkpoint</button>" in preview
+    fields["intent"] = "save"
+    fields["csrf"] = re.search(rb'<textarea hidden name="csrf">([0-9a-f]+)</textarea>', preview)[1].decode()
+    assert len(list(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))) == 1
+    previous_template = boot.read_bytes()
+    boot.write_bytes(b"# Source changed since draft preview\n")
+    assert request(revise_submit, "POST", urlencode(fields).encode()).status == "409 Conflict"
+    boot.write_bytes(previous_template)
+    revised = request(revise_submit, "POST", urlencode(fields).encode())
+    assert revised.status == "303 See Other"
+    revised_page = request(dict(revised.headers)["Location"].split("#")[0][1:]).body
+    assert b"Source checkpoint" in revised_page and b"fixed-address 192.0.2.12;" in revised_page
+    assert checkpoint.read_bytes() == checkpoint_before
+    assert all(path.read_bytes() == content for path, content in before_revise.items())
+
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
     config = _config(tmp_path)

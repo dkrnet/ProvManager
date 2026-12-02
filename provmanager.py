@@ -4012,8 +4012,8 @@ def _checkpoint_preview(outputs, errors):
     return "".join(parts)
 
 
-def _checkpoint_token(secret, identity, host_id, settings, outputs):
-    snapshot = json.dumps([settings, outputs], sort_keys=True).encode("utf-8")
+def _checkpoint_token(secret, identity, host_id, settings, outputs, *, source=""):
+    snapshot = json.dumps([source, settings, outputs], sort_keys=True).encode("utf-8")
     return _host_edit_token(secret, identity.username, host_id, _host_catalog_revision(snapshot), "checkpoint_save")
 
 
@@ -4040,13 +4040,13 @@ def _checkpoint_restore_conflicts(config, selected, hosts):
     return conflicts
 
 
-def _checkpoint_restore_plan(config, current, document, saved):
+def _checkpoint_proposal(config, host_id, document, settings):
     try:
-        selected = yaml.safe_load(saved["settings"])
-        if not isinstance(selected, dict) or selected.get("id") != current["id"]:
-            raise CatalogError("The checkpoint does not contain settings for this host.")
+        selected = yaml.safe_load(settings)
+        if not isinstance(selected, dict) or selected.get("id") != host_id:
+            raise CatalogError("The host settings must keep the original host ID.")
         _checkpoint_settings(selected)
-        hosts = [selected if host["id"] == current["id"] else host for host in document["records"]]
+        hosts = [selected if host["id"] == host_id else host for host in document["records"]]
         proposed = yaml.safe_dump({**document, "records": hosts}, sort_keys=False, allow_unicode=True)
     except (yaml.YAMLError, RecursionError) as error:
         raise CatalogError("The saved host settings are invalid.") from error
@@ -4054,10 +4054,17 @@ def _checkpoint_restore_plan(config, current, document, saved):
     conflicts = _checkpoint_restore_conflicts(config, selected, hosts)
     conflicts.extend(
         finding.message for finding in findings if finding.severity == "error"
-        and (not finding.catalog or (finding.catalog == "hosts" and finding.record_id == current["id"]))
+        and (not finding.catalog or (finding.catalog == "hosts" and finding.record_id == host_id))
+    )
+    return selected, proposed_catalogs, findings, list(dict.fromkeys(conflicts))
+
+
+def _checkpoint_restore_plan(config, current, document, saved):
+    selected, proposed_catalogs, findings, conflicts = _checkpoint_proposal(
+        config, current["id"], document, saved["settings"]
     )
     if conflicts:
-        return selected, [], list(dict.fromkeys(conflicts))
+        return selected, [], conflicts
     outputs = saved["outputs"]
     plan = _deployment_plan(config, selected, proposed_catalogs, findings, saved_host_outputs={
         "boot": outputs["UEFI boot"].encode("utf-8"),
@@ -4166,6 +4173,44 @@ def _checkpoint_restore_preview(config, host_id, saved, identity, secret):
     )
 
 
+def _checkpoint_draft_form(host_id, source, token, settings, name="", description=""):
+    action = html.escape(urlencode({"action": "checkpoint_save", "id": host_id, "source": source}))
+    return (
+        f'<form method="post" action="?{action}"><input type="hidden" name="csrf" value="{token}">'
+        '<label for="draft-name">New checkpoint name (required)</label>'
+        f'<input id="draft-name" name="name" maxlength="120" required value="{html.escape(name)}">'
+        '<label for="draft-description">Description</label>'
+        f'<textarea id="draft-description" name="description" maxlength="2000">{html.escape(description)}</textarea>'
+        '<label for="draft-settings">Host settings (YAML)</label>'
+        f'<textarea id="draft-settings" name="settings" rows="24" cols="80" required>{html.escape(settings)}</textarea>'
+        '<p><button name="intent" value="preview" type="submit">Preview revised configuration</button></p></form>'
+    )
+
+
+def _checkpoint_draft_token(secret, identity, host_id, source):
+    return _host_edit_token(secret, identity.username, host_id, source, "checkpoint_revise")
+
+
+def _checkpoint_draft_preview(identity, secret, host, source, settings, name, description, outputs, errors):
+    host_id = host["id"]
+    draft = _checkpoint_draft_form(
+        host_id, source, _checkpoint_draft_token(secret, identity, host_id, source), settings, name, description
+    )
+    if errors:
+        return '<p role="alert">Resolve the findings before saving.</p>' + "".join(
+            f"<p>{html.escape(label)} · {html.escape(message)}</p>" for label, message in errors.items()
+        ) + draft
+    action = html.escape(urlencode({"action": "checkpoint_save", "id": host_id, "source": source}))
+    token = _checkpoint_token(secret, identity, host_id, settings, outputs, source=source)
+    fields = {"csrf": token, "name": name, "description": description, "settings": settings, "intent": "save"}
+    hidden = "".join(f'<textarea hidden name="{key}">{html.escape(value)}</textarea>' for key, value in fields.items())
+    return (
+        _checkpoint_preview(outputs, {})
+        + f'<form method="post" action="?{action}">{hidden}<p><button type="submit">Save as new checkpoint</button></p></form>'
+        + f"<details><summary>Edit the draft</summary>{draft}</details>"
+    )
+
+
 def _host_checkpoints(config, host, catalogs, findings, identity, secret, params):
     host_id = host["id"]
     base = urlencode({"action": "host_view", "id": host_id})
@@ -4224,6 +4269,16 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
                 else:
                     query = html.escape(base + "&checkpoint=" + revision + "&checkpoint_restore=1")
                     content += f'<p><a href="?{query}#configuration-checkpoints">Preview restore</a></p>'
+            if {"generate", "hosts_write"}.issubset(identity.capabilities) and len(secret) >= 32:
+                if _query_value(params, "checkpoint_revise") == "1":
+                    token = _checkpoint_draft_token(secret, identity, host_id, revision)
+                    content += '<h3>Revise checkpoint</h3>' + _checkpoint_draft_form(host_id, revision, token, saved["settings"])
+                else:
+                    query = html.escape(base + "&checkpoint=" + revision + "&checkpoint_revise=1")
+                    content += f'<p><a href="?{query}#configuration-checkpoints">Revise checkpoint</a></p>'
+            if isinstance(parent := saved.get("source"), str) and re.fullmatch(r"[0-9a-f]{32}", parent):
+                query = html.escape(base + "&checkpoint=" + parent)
+                content += f'<p><a href="?{query}#configuration-checkpoints">Source checkpoint</a></p>'
     history = []
     unreadable = False
     try:
@@ -4256,13 +4311,15 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             f'<th scope="col">Saved by</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
-def _save_checkpoint(config, host_id, environ, body, identity):
+def _save_checkpoint(config, host_id, source, environ, body, identity):
     def page(message, status):
         return _html_response("Save checkpoint", f"<p>{html.escape(message)}</p>", status,
                               public=False, identity=identity, config=config)
 
     if not {"hosts_read", "catalogs_read", "preview"}.issubset(identity.capabilities):
         return page("Host and catalog preview access is required.", "403 Forbidden")
+    if source and "hosts_write" not in identity.capabilities:
+        return page("Host write access is required to revise a checkpoint.", "403 Forbidden")
     if environ.get("REQUEST_METHOD", "GET") != "POST":
         response = page("This action requires POST.", "405 Method Not Allowed")
         return replace(response, headers=response.headers + (("Allow", "POST"),))
@@ -4274,8 +4331,11 @@ def _save_checkpoint(config, host_id, environ, body, identity):
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("Submit the URL-encoded checkpoint form.", "415 Unsupported Media Type")
     try:
-        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=3)
-        if set(fields) != {"csrf", "name", "description"}:
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=5)
+        expected = {"csrf", "name", "description"}
+        if source:
+            expected |= {"settings", "intent"}
+        if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
             raise ValueError
         token, name, description = (fields[key][0].strip() for key in ("csrf", "name", "description"))
         if (not re.fullmatch(r"[0-9a-f]{64}", token) or not name or len(name) > 120 or not name.isprintable()
@@ -4285,20 +4345,55 @@ def _save_checkpoint(config, host_id, environ, body, identity):
         return page("The checkpoint form is invalid.", "400 Bad Request")
     action = "checkpoint_save"
     try:
-        catalogs, findings = _validated_catalog_snapshot(config)
-        host = next((record for record in catalogs["hosts"] if record["id"] == host_id), None)
-        if host is None:
-            return page("The host was not found.", "404 Not Found")
-        outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
-        settings = _checkpoint_settings(host)
-        if errors or not hmac.compare_digest(token, _checkpoint_token(secret, identity, host_id, settings, outputs)):
-            return page("The configuration could not be verified. Return to the host and preview it again.", "409 Conflict")
         root = _checkpoint_root(config)
+        if source:
+            if not re.fullmatch(r"[0-9a-f]{32}", source) or fields["intent"][0] not in ("preview", "save"):
+                return page("The checkpoint draft form is invalid.", "400 Bad Request")
+            preview = fields["intent"][0] == "preview"
+            if preview and not hmac.compare_digest(token, _checkpoint_draft_token(secret, identity, host_id, source)):
+                return page("The checkpoint draft could not be verified.", "403 Forbidden")
+            try:
+                _checkpoint_read(os.path.join(root, _checkpoint_prefix(host_id) + source + ".json"), host_id, source)
+            except FileNotFoundError:
+                return page("The source checkpoint was not found.", "404 Not Found")
+            document = _parse_catalog_document(_read_managed_output(config.hosts_file, "host catalog"))
+            if not any(record["id"] == host_id for record in document["records"]):
+                return page("The host was not found.", "404 Not Found")
+            settings = fields["settings"][0]
+            try:
+                host, catalogs, findings, conflicts = _checkpoint_proposal(config, host_id, document, settings)
+                settings = _checkpoint_settings(host)
+            except CatalogError as error:
+                if not preview:
+                    raise
+                content = f'<p role="alert">{html.escape(str(error))}</p>' + _checkpoint_draft_form(
+                    host_id, source, token, settings, name, description
+                )
+                return _html_response("Revise checkpoint", content, "400 Bad Request", public=False, identity=identity, config=config)
+            if conflicts:
+                outputs = {}
+                errors = {f"Finding {number}": message for number, message in enumerate(conflicts, 1)}
+            else:
+                outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
+            if preview:
+                content = _checkpoint_draft_preview(identity, secret, host, source, settings, name, description, outputs, errors)
+                return _html_response("Revise checkpoint", content, public=False, identity=identity, config=config)
+        else:
+            catalogs, findings = _validated_catalog_snapshot(config)
+            host = next((record for record in catalogs["hosts"] if record["id"] == host_id), None)
+            if host is None:
+                return page("The host was not found.", "404 Not Found")
+            outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
+            settings = _checkpoint_settings(host)
+        if errors or not hmac.compare_digest(token, _checkpoint_token(secret, identity, host_id, settings, outputs, source=source)):
+            return page("The configuration could not be verified. Preview it again before saving.", "409 Conflict")
         revision = uuid.uuid4().hex
         event_id = str(uuid.uuid4())
         data = {"format": 1, "revision": revision, "host_id": host_id, "name": name, "description": description,
                 "created_at": datetime.now(timezone.utc).isoformat(), "actor": identity.username,
                 "audit_event_id": event_id, "settings": settings, "outputs": outputs}
+        if source:
+            data["source"] = source
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
         if len(payload) > CHECKPOINT_LIMIT:
             raise CatalogError("The checkpoint exceeds the storage size limit.")
@@ -6408,7 +6503,7 @@ def dispatch(
         return _apply_checkpoint(active, _query_value(params, "id"), _query_value(params, "checkpoint"),
                                  environ, body, identity)
     if action == "checkpoint_save":
-        return _save_checkpoint(active, _query_value(params, "id"), environ, body, identity)
+        return _save_checkpoint(active, _query_value(params, "id"), _query_value(params, "source"), environ, body, identity)
     if action == "deployment_stage":
         return _stage_deployment(active, _query_value(params, "host_id"), environ, body, identity)
     if action in ("deployment_apply", "deployment_apply_submit"):

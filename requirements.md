@@ -446,6 +446,8 @@ All pages described below shall share the presentation, authorization, error, ca
 
 - Applying a checkpoint shall require Apply and host write permissions and a CSRF-protected POST bound to the saved checkpoint, current host catalog, proposed contents, and destination revisions. Recheck under the host catalog and publishing locks. Validate changed DHCP reservations and respect publishing enable flags. Back up changed destinations, including the host catalog, and record recovery information before writing. Roll back attempted writes on failure where possible. Audit the outcome, retain the original checkpoint, and allow it to be applied again after subsequent changes. Operations shall show recent successful restores, interrupted restores and their recovery information, and legacy deployment history. Start new deployments from the host checkpoint workflow.
 
+- Users with Generate and host write permissions shall be able to revise saved checkpoint settings in a separate draft, preview and validate new outputs, and save a new checkpoint referencing the source. Draft preview and saving shall be CSRF-protected. Recheck the preview on save and preserve the source checkpoint and live configuration.
+
 ## Inventory Generation
 
 - The generated Ansible inventory shall include only eligible enabled hosts and their intended groups/variables in stable order.

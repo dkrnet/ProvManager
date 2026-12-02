@@ -238,8 +238,12 @@ Select **Preview restore** first. The preview lists host fields and file destina
 change. It shows the full proposed DHCP reservations and Ansible inventory
 using the saved settings for this host and the current settings for every
 other host. Conflicts identify the value and the host that uses it. If
-resolving a conflict requires different host settings, save those settings
-as a new checkpoint. Restore preview is read-only.
+resolving a conflict requires different host settings, open the saved set
+and select **Revise checkpoint**. Edit the saved host settings in YAML, enter
+a new name, and preview the revised outputs. Once the checks pass, select
+**Save as new checkpoint**. The new checkpoint links back to its source.
+The draft and save leave the original checkpoint, host catalog, and
+published files untouched. Restore preview is read-only.
 
 Select **Apply checkpoint** to restore the saved host settings and publish
 the affected outputs. Enable publishing for each output that will change.
