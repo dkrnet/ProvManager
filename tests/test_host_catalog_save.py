@@ -277,6 +277,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert set(saved["interfaces"]) == {"eno1", "eno3"}
     assert saved["provisioning_interface"] == saved["network_interfaces"]["storage"] == "eno3"
     create_form = request("host_create")
+    picker = create_form.body.split(b'class="network-name-picker">', 1)[1].split(b"</select>", 1)[0]
+    assert picker.count(b'<option value="provisioning">provisioning</option>') == 1
+    assert b'<option value="storage">storage</option>' in picker
     assert create_form.status == "200 OK"
     hosts_list = request("hosts").body
     assert b'</table><div class="list-summary"><a href="?action=host_create">Add host</a><form class="pagination"' in hosts_list
@@ -287,7 +290,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "revision": _host_catalog_revision(hosts.read_bytes()), "csrf": create_token,
         "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true", "variables": "{}",
         "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "", "provisioning_state": "",
-        "new_nic.network_names": "provisioning", "new_nic.name": "eno1",
+        "new_nic.network_names": "provisioning, backup, monitoring", "new_nic.name": "eno1",
         "new_nic.mac_address": "02:00:00:00:00:04",
         "new_nic.1.name": "eno2", "new_nic.1.mac_address": "02:00:00:00:00:05",
         "new_nic.1.provisioning": "yes",
@@ -302,12 +305,16 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert added["enabled"] is True
     assert added["provisioning_state"] == "unconfigured" and added["provisioning_interface"] == "eno2"
     assert list(added["interfaces"]) == ["eno1", "eno2"]
+    assert added["network_interfaces"] == {"provisioning": "eno1", "backup": "eno1", "monitoring": "eno1"}
     create_events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()][-2:]
     assert [event["action"] for event in create_events] == ["host_create_submit", "host_create_submit"]
 
     before_clone = _parse_catalog_document(hosts.read_bytes())["records"]
     clone_form = request("host_clone")
     assert clone_form.status == "200 OK"
+    picker = clone_form.body.split(b'class="network-name-picker">', 1)[1].split(b"</select>", 1)[0]
+    assert picker.count(b'<option value="provisioning">provisioning</option>') == 1
+    assert b'<option value="monitoring">monitoring</option>' in picker
     assert b'action=host_clone_submit&amp;id=h' in clone_form.body
     assert b'name="hostname" value=""' in clone_form.body
     assert b'02:00:00:00:00:01' not in clone_form.body and b"private-value" not in clone_form.body

@@ -5616,6 +5616,22 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     f'<p>Unused network names: {html.escape(", ".join(unused))}. '
                     'Enter any names you want to keep in the appropriate interface fields before saving.</p>'
                 )
+        network_options = ""
+        if creating:
+            names = sorted({
+                name
+                for record in catalogs["hosts"]
+                if record["id"] != target_id and isinstance(aliases := record.get("network_interfaces"), dict)
+                for name in aliases
+                if isinstance(name, str) and VARIABLE_NAME_PATTERN.fullmatch(name)
+            })
+            if names:
+                network_options = (
+                    '<label hidden>Add existing network name <select class="network-name-picker">'
+                    '<option value="">Select a network</option>'
+                    + "".join(f'<option value="{html.escape(name)}">{html.escape(name)}</option>' for name in names)
+                    + '</select></label>'
+                )
         new_nics = new_nics or {0: {}}
         nic_rows = []
         for index, nic in sorted(new_nics.items()):
@@ -5630,6 +5646,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and index == 0 and field in ("name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
+                if field == "network_names":
+                    new_fields.append(network_options)
             checked = " checked" if nic.get("provisioning") else ""
             new_fields.append(f'<label><input type="checkbox" name="{prefix}provisioning" value="yes"{checked}> Use as provisioning interface</label>')
             nic_rows.append(f'<fieldset data-index="{index}"><legend>New interface</legend>{"".join(new_fields)}</fieldset>')
@@ -5644,6 +5662,18 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
               const button = document.getElementById("add-nic-row");
               let index = Math.max(...Array.from(rows.children, row => Number(row.dataset.index)));
               button.hidden = false;
+              for (const picker of rows.querySelectorAll(".network-name-picker")) {
+                picker.closest("label").hidden = false;
+              }
+              rows.addEventListener("change", event => {
+                const picker = event.target;
+                if (!picker.matches(".network-name-picker") || !picker.value) return;
+                const input = picker.closest("fieldset").querySelector('input[name$=".network_names"]');
+                const names = input.value.split(",").map(name => name.trim()).filter(Boolean);
+                if (!names.includes(picker.value)) names.push(picker.value);
+                input.value = names.join(", ");
+                picker.value = "";
+              });
               button.addEventListener("click", () => {
                 const row = rows.firstElementChild.cloneNode(true);
                 row.dataset.index = String(++index);
