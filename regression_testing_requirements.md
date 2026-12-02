@@ -205,7 +205,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - Markdown descriptions and help shall render common headings, lists, emphasis, code, links, and strikethrough safely; the fallback path shall escape untrusted HTML.
 - Template source text shall display as escaped plaintext, never as interpreted Markdown or HTML.
 - The Markdown Help page shall show supported examples only to authorized users and be linked from relevant editing pages.
-- Store UTC timestamps, render local-time capable markup where appropriate, and safely display malformed legacy timestamps without exceptions.
+- Store UTC timestamps, render local-time capable markup where appropriate, and safely display malformed timestamps without exceptions.
 
 # 10. Lists, Search, Pagination, and Preferences
 
@@ -370,7 +370,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - Verify checkpoint restore preview retains current settings of other hosts, identifies owners of conflicting network values, enforces Apply permission, and leaves checkpoints, live files, the host catalog, and audit log unchanged.
 - Verify checkpoint Apply requires POST, authorized roles, and a current confirmation token. Check rejection when a destination changes or DHCP validation fails. Simulate an interruption and a denied host catalog write. Verify recovery visibility, rollback of previously attempted changes, successful reapply, preservation of unrelated hosts, and unchanged checkpoint contents.
 - Verify that revising a checkpoint detects conflicts and stale output, produces a new checkpoint with a source link, enforces permissions, and leaves the original checkpoint and live configuration untouched.
-- Verify Operations exposes checkpoint activity and recovery and that legacy deployment routes return 404 without changing previously saved files.
+- Verify Operations exposes checkpoint activity and recovery and that removed deployment routes return 404 without changing previously saved files.
 
 ## 19.1 Settings
 

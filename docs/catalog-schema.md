@@ -1,6 +1,6 @@
 # Catalog schema version 1
 
-ProvManager’s initial read-only catalog loader accepts UTF-8 YAML documents with this envelope:
+ProvManager accepts UTF-8 YAML documents with this envelope:
 
 ```yaml
 schema_version: 1
@@ -11,7 +11,7 @@ records: []
 
 An empty catalog is represented by an empty `records` list. A missing file, empty physical file, malformed YAML document, unsupported schema version, invalid record collection, unsafe YAML tag, or duplicate record ID is an administrative error and is never treated as an empty catalog.
 
-The initial implementation opens catalog files for reading only. Loading or viewing a catalog does not create, normalize, rewrite, or repair it.
+Loading or viewing a catalog does not modify its contents.
 
 Validation reports one-based YAML line and column numbers when available. If a
 field is missing or a finding applies to the whole record, the location points
@@ -43,9 +43,8 @@ forms allow `{{ interfaces.eno2.ipv4_address }}`. A missing NIC or field still
 produces a missing-value finding when the template needs it.
 Boot templates can use `{{ provisioning_ipv4_address }}` and
 `{{ provisioning_mac_address }}` after adding them to their allowlist.
-The selected NIC also supplies the existing `ipv4_address` and `mac_address`
-template variables for these hosts. You can omit the top-level
-`mac_addresses` and `ipv4_address` when migrating to the interface mapping.
+The selected NIC supplies the `ipv4_address` and `mac_address` template
+variables. Define NIC addresses in the `interfaces` mapping.
 Each NIC requires a MAC. Static IPv4 settings require an address and netmask.
 
 Set an optional `connection_name: "Storage connection"` on a NIC to name its
@@ -69,8 +68,7 @@ The same template works on another host whose `storage` alias points to
 To assign both a Kickstart and a boot template to a host, use
 `kickstart_template_id: rocky-ks` and `boot_template_id: rocky-boot`.
 Each ID must refer to a template with the matching `template_type`.
-Host Detail offers a separate preview link for each. Existing records may
-keep `template_id` on its own. Remove it when using the typed references.
+Select **Preview configuration** on the host details page to preview both.
 
 Hosts may declare `inventory_groups: [web, linux]` to join Ansible groups in the
 inventory preview. Use unique, case-sensitive identifiers made of ASCII letters,

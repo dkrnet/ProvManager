@@ -153,7 +153,7 @@ Membership in the following OS groups determines effective permissions. The appl
 - Authenticated pages shall display `ProvManager VERSION` in a centered, unobtrusive footer when the version is nonempty. Public authentication pages shall show neither a logout link nor a version footer.
 - A consistent navigation bar shall provide `Hosts`, `Installers`, `Ansible Roles`, `Templates`, and permitted `Operations`, `Settings`, and `Audit Log` destinations.
 - Navigation and action links shall only appear where the user has the required capability; denied direct requests still require backend enforcement.
-- All visible timestamps shall be stored in UTC and rendered in the browser's local timezone; unparseable legacy values shall display safely without breaking a page.
+- All visible timestamps shall be stored in UTC and rendered in the browser's local timezone; unparseable values shall display safely without breaking a page.
 - Status and result messages shall be clear, concise, and avoid disclosing paths/command output to users without permission.
 
 ## Tables, Forms, and Controls
@@ -203,7 +203,7 @@ Membership in the following OS groups determines effective permissions. The appl
 - Every managed record shall have an immutable identifier, a unique name within its resource type, optional Markdown description, creation timestamp, update timestamp, creator username, and last-editor username.
 - Record timestamps shall be ISO 8601 UTC. A logical user-facing name may change without breaking references because cross-record references shall use stable IDs.
 - Reject duplicate IDs, duplicate canonical names, invalid reference IDs, malformed document structures, and ambiguous schema versions before writing.
-- Unknown fields in existing YAML shall be preserved on updates when harmless, and a schema migration shall be required before a destructive conversion.
+- Updates shall preserve unrecognized YAML fields when harmless.
 - All YAML input shall be parsed using a safe loader; never deserialize Python objects, instantiate arbitrary classes, or execute templating code during storage parsing.
 - All record files shall use UTF-8 and deterministic formatting/order where practical to make review and backups intelligible.
 - User edits must never replace an entire shared file with an older copy without conflict detection.
@@ -223,7 +223,6 @@ Each host record shall support:
 | `ipv6_address` | Optional valid IPv6 address |
 | `network` | Optional network/subnet identifier or network metadata |
 | `installer_id` | Optional reference to an installer |
-| `template_id` | Legacy single-template reference. Use alone. |
 | `kickstart_template_id`, `boot_template_id` | Optional independent references to templates of type `kickstart` and `boot`, respectively |
 | `role_ids` | Ordered, deduplicated references to Ansible roles |
 | `enabled` | Whether included in active provisioning output |
@@ -283,7 +282,7 @@ Each template record shall support `id`, `name`, `description`, `template_type`,
 
 ## Relationships and Integrity
 
-- Hosts may reference one installer, one legacy template or one template of each supported typed reference, and multiple roles. A ready or staged host must select at least one template. Validate each selected template and its dependencies independently. Templates may reference an installer and multiple roles.
+- Hosts may reference one installer, one template of each supported type, and multiple roles. A ready or staged host must select at least one template. Validate each selected template and its dependencies independently. Templates may reference an installer and multiple roles.
 - Record detail pages shall display inbound and outbound dependencies with links where authorized.
 - Deletion or disabling of a referenced installer, role, or template shall warn about impacted hosts and block generation for those hosts until fixed.
 - On every mutation, validate the full set of changed records and their relationships before persisting.
@@ -406,8 +405,8 @@ All pages described below shall share the presentation, authorization, error, ca
 - Expose the derived `ipv4_prefix` in the interface and network namespaces and as `provisioning_ipv4_prefix`. Render slash notation from a valid `ipv4_netmask`.
 - Hosts may declare `network_interfaces` as a mapping of logical network identifiers to NIC names defined in `interfaces`. Templates may allowlist `networks` or individual `networks.<alias>.<field>` references. Resolve `interface` to the NIC name and all supported interface fields from that NIC's record.
 - Add Host and Clone Host shall offer existing network names from the host catalog for each new interface and allow entering multiple existing or new names.
-- Resolve reserved, allowlisted `ipv4_address`, `mac_address`, `mac_addresses`, and `role_ids` from host metadata. Use the first MAC for `mac_address` on legacy hosts. Emit normalized MACs and directly assigned role IDs as comma-separated text in catalog order. No assigned roles resolves to empty text.
-- Accept literal allowlisted references of the form `interfaces.<name>.<field>` for `mac_address`, `ipv4_address`, `ipv4_netmask`, and `ipv4_gateway`. Interface names are 1–15 ASCII letters, digits, underscores, or hyphens, with no leading hyphen. Expose `provisioning_interface` and the same fields prefixed by `provisioning_` for the designated NIC. For hosts using the interface schema, the selected NIC supplies the existing scalar IPv4 and MAC variables and the IPv4 address for Ansible inventory. Legacy host records retain their existing behavior.
+- Resolve reserved, allowlisted `ipv4_address`, `mac_address`, `mac_addresses`, and `role_ids` from host metadata. Emit normalized MACs and directly assigned role IDs as comma-separated text in catalog order. No assigned roles resolves to empty text.
+- Accept literal allowlisted references of the form `interfaces.<name>.<field>` for `mac_address`, `ipv4_address`, `ipv4_netmask`, and `ipv4_gateway`. Interface names are 1–15 ASCII letters, digits, underscores, or hyphens, with no leading hyphen. Expose `provisioning_interface` and the same fields prefixed by `provisioning_` for the designated NIC. The selected NIC supplies the scalar IPv4 and MAC variables and the IPv4 address for Ansible inventory.
 - Resolve allowlisted `installer_kernel_path`, `installer_initrd_path`, and `installer_efi_path` from the host's selected installer. Preserve the stored TFTP-relative paths. These names are reserved for installer data, and an unavailable path counts as missing.
 - Installers may declare `kickstart_path` (a local path without parent traversal or a credential-free HTTP(S) URL without a fragment) and `stage2_path` (a rescue boot locator). Both values must be nonempty strings without whitespace or control characters. Expose them as reserved `installer_kickstart_path` and `installer_stage2_path` variables when allowlisted. Validate syntax without reading or fetching the targets.
 - A Kickstart retrieval locator may contain the `{{ short_hostname }}` placeholder. Resolve it per host before boot template substitution. The combined boot and Kickstart preview shall show both rendered outputs, the resolved retrieval locator, and the proposed local target `KICKSTART_ROOT/<short_hostname>.cfg`. Report filename collisions among enabled hosts assigned Kickstart templates.
@@ -578,7 +577,7 @@ Controlled Ansible execution, including job review, submission, worker integrati
 
 # Acceptance Criteria for Initial Complete Release
 
-An initial complete release shall be accepted when an authorized user can log in, navigate uniform list/detail/form pages, create and edit valid hosts, link installer/role/template records, see accurate readiness validation, preview generated boot and inventory artifacts, and have an authorized administrator explicitly stage and apply an audited configuration without unintended writes. Read-only roles must be incapable of mutation even with crafted requests. All file writes must be concurrency-safe, all advertised security boundaries must be regression-tested, and the application must deploy in a disconnected internal environment using Python 3.9–3.12 and the documented dependencies.
+An initial complete release shall be accepted when an authorized user can log in, navigate uniform list/detail/form pages, create and edit valid hosts, link installer/role/template records, see accurate readiness validation, preview generated boot and inventory artifacts, and have an authorized administrator explicitly save and apply an audited host configuration checkpoint without unintended writes. Read-only roles must be incapable of mutation even with crafted requests. All file writes must be concurrency-safe, all advertised security boundaries must be regression-tested, and the application must deploy in a disconnected internal environment using Python 3.9–3.12 and the documented dependencies.
 
 The initial complete release includes Ansible inventory publication for manual use. Controlled Ansible execution is outside its acceptance criteria.
 

@@ -224,8 +224,7 @@ Open an installer, Ansible role, or template and select **Retire** to archive
 the record. Current host and template references, including references from
 disabled records, must be resolved first. ProvManager also checks references
 recorded for the latest published boot and Kickstart files that still match
-what was published. An older publication that still matches its recorded checksum
-blocks retirement until its references are verified through publishing review.
+what was published.
 
 **Restore** makes the record editable and leaves it disabled until you
 enable it. Retire and Restore preserve the record's ID and source files and
@@ -296,10 +295,9 @@ UEFI boot publication per host, including its path, status, and timestamp.
 ProvManager compares the recorded revision with the currently rendered output
 and checks whether the file on disk is present and matches.
 
-Publication records are private JSON files under `LOCK_DIR`. To track a file
-published before this feature, open its publishing review and confirm. When
-the existing file already matches, ProvManager records it without rewriting
-the file. If a hostname or MAC change gives the file a new path, publishing
+Publication records are private JSON files under `LOCK_DIR`. When a file
+already matches the proposed output, confirming the publishing review
+records it without rewriting it. If a hostname or MAC change gives the file a new path, publishing
 to the new path leaves the old file in place for the administrator to review.
 
 ### Publish the Ansible inventory
@@ -520,20 +518,11 @@ directory. The form uses the shared CSRF secret, lock directory, and audit log.
 ### Template catalog editing
 
 Use **Templates → Add template** or **Edit template** on its detail page.
-Boot and Kickstart template sources live under `TEMPLATES_ROOT`, which
-defaults to `/data/provisioning/templates/`. Keep it separate from
-`TFTP_ROOT` and `KICKSTART_ROOT`. Published boot and Kickstart files stay
-in those existing output directories. Ansible template sources continue
-to use `ANSIBLE_ROOT`.
-
-For an existing installation, create the template directory and make it
-readable by the CGI account. Move the boot and Kickstart **source templates**
-listed in the template catalog there and update their absolute
-`content_path` values. Leave generated host files and installer boot
-assets where they are. If using a different location, set `TEMPLATES_ROOT`
-in the site configuration. Run **Validation** after the move. To edit
-sources through ProvManager, the CGI account also needs permission to
-replace files in their source directories.
+Create `TEMPLATES_ROOT` for boot and Kickstart source templates. It defaults
+to `/data/provisioning/templates/` and must be separate from `TFTP_ROOT` and
+`KICKSTART_ROOT`, which hold the published files. Ansible template sources
+use `ANSIBLE_ROOT`. Give the CGI account read access to the source directories
+and permission to replace files there if using the source editor.
 
 Choose the template type and an existing source file under that type's
 configured root. Enter allowed and required variable names one per line.
@@ -609,8 +598,7 @@ and any network aliases that still refer to it.
 
 The host editor changes hostname, description, tags, installer, templates,
 and ordered Ansible roles. Enter tags one per line. Check roles to assign them
-and use **Move up** and **Move down** to set their order. If migrating an older host record, remove
-`template_id` from its YAML before assigning typed templates in the editor. Generate a
+and use **Move up** and **Move down** to set their order. Generate a
 stable secret on the server with `openssl rand -hex 32`. In the
 administrator-only Apache configuration, add this directive inside the
 existing `<Location>` block that covers the ProvManager CGI URL:
