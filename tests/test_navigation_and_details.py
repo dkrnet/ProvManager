@@ -416,12 +416,19 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
     viewer = Identity("viewer", "Viewer", frozenset(), ROLE_CAPABILITIES["provisioning_viewer"])
     response = _dispatch("action=operations", admin, config)
     assert response.status == "200 OK"
-    for label, value in (("Total hosts", 4), ("Enabled and ready", 1), ("Enabled and staged", 1), ("Hosts with validation errors", 1)):
-        assert f'{label}</th><td>{value}</td>'.encode() in response.body
-    assert all(f"<strong>{stage}</strong>".encode() in response.body for stage in ("Generate", "Apply", "Execute"))
+    readiness = response.body.split(b'<table aria-label="Host readiness">')[1].split(b"</table>")[0]
+    assert re.findall(rb'<th scope="col">([^<]+)</th>', readiness) == [
+        b"Total hosts", b"Unconfigured", b"Ready", b"Staged", b"Provisioning",
+        b"Completed", b"Failed", b"Disabled", b"Retired", b"Has errors",
+    ]
+    assert re.findall(rb"<td>([^<]+)</td>", readiness) == [b"4", b"0", b"1", b"1", b"0", b"0", b"0", b"1", b"0", b"1"]
+    assert b'action=validate&amp;catalog=hosts">Has errors</a>' in response.body
+    assert b'action=validate&amp;catalog=templates">Valid</a>' in response.body
+    validation = _dispatch("action=validate&catalog=hosts", admin, config)
+    assert validation.status == "200 OK" and b"Invalid address" in validation.body
     user_page = _dispatch("action=operations", user, config)
     assert user_page.status == "200 OK" and b"DHCP reservations" in user_page.body
-    assert b"<strong>Generate</strong>" not in user_page.body
+    assert b'id="deployment-history"' not in user_page.body
     assert _dispatch("action=operations", viewer, config).status == "403 Forbidden"
     post = dispatch({"QUERY_STRING": "action=operations", "REMOTE_USER": admin.username, "REQUEST_METHOD": "POST"},
                     config=config, identity_resolver=lambda username, active: admin)
@@ -529,7 +536,7 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
 
     assert request("apply_submit", identity=viewer).status.startswith("403")
     assert request("apply_submit").status.startswith("405")
-    assert b"<strong>Needs apply</strong>" in request("operations").body
+    assert b"<strong>Update required</strong>" in request("operations").body
     stale = confirmation()
     assert include.read_bytes() == b"# original\n"
     interface["ipv4_address"] = "192.0.2.11"
@@ -589,7 +596,7 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     assert b'action="?action=apply_submit"' not in unchanged.body
     assert list(tmp_path.glob("dhcp-reservations-*.bak")) == [backup]
     interface["ipv4_address"] = "192.0.2.12"
-    assert b"<strong>Needs apply</strong>" in request("operations").body
+    assert b"<strong>Update required</strong>" in request("operations").body
     changed = request("apply")
     assert b"<li>Added: 0</li><li>Changed: 1 (example.test)</li><li>Removed: 0</li>" in changed.body
     host["hostname"] = "replacement.test"
@@ -865,7 +872,9 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert request(apply, "POST", b"csrf=" + b"0" * 64).status.startswith("403")
     staged_boot = revision_dir / artifacts["boot"]["file"]
     expected_boot = staged_boot.read_bytes()
+    assert b"<td>Ready to apply</td>" in request("action=operations").body
     staged_boot.write_bytes(b"tampered")
+    assert b"<td>Stale</td>" in request("action=operations").body
     assert request(apply, "POST", apply_body).status.startswith("409")
     staged_boot.write_bytes(expected_boot)
 
@@ -904,6 +913,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert Path(artifacts["boot"]["target"]).read_bytes() == expected_boot
     assert b"Apply pending or interrupted" in request(history + "&status=recovery").body
     assert b"Recovery files" in request(review).body
+    assert b"Deployments need recovery review" in request("action=operations").body
     assert request(apply, "POST", apply_body).status.startswith("409")
     Path(artifacts["boot"]["target"]).unlink()
     pending.unlink()
@@ -937,7 +947,9 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert b"build.example</a></td><td>Applied</td>" in index.body
     assert index.body.count(b'<input type="hidden" name="status" value="applied">') == 2
     assert b"0 matching revision(s)" in request(history + "&status=staged").body
-    assert b"<td>Current</td>" in request("action=operations").body
+    dashboard = request("action=operations").body
+    assert b"<td>Current</td>" in dashboard
+    assert b"Latest applied deployment" in dashboard
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
@@ -992,7 +1004,7 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert request("inventory_publish_submit").status.startswith("405")
     assert b"Review full inventory for publishing" in request("preview").body
     dashboard = request("operations").body
-    assert b"<h2>Ansible inventory</h2><p><strong>Unable to check</strong>. The published inventory is missing." in dashboard
+    assert b"<strong>Unable to check</strong><br><small>The published inventory is missing." in dashboard
     reviewed = confirmation()
     assert not target.exists()
     hosts[0]["inventory_variables"] = {"rack": 2}
@@ -1002,18 +1014,18 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert ("Location", "?action=preview&result=inventory_published") in result.headers
     original = target.read_bytes()
     assert b"rack: 2" in original and b"beta.example" in original
-    assert b"<h2>Ansible inventory</h2><p><strong>Current</strong>" in request("operations").body
+    assert b"<td><strong>Current</strong></td>" in request("operations").body
     user = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_user"])
-    assert b"<h2>Ansible inventory</h2>" not in request("operations", identity=user).body
+    assert b'aria-label="Shared files"' not in request("operations", identity=user).body
     hosts[0]["inventory_variables"] = {"api_token": "private-test-value"}
     blocked = request("inventory_publish")
     assert blocked.status.startswith("400") and b"private-test-value" not in blocked.body
     dashboard = request("operations").body
-    assert b"<h2>Ansible inventory</h2><p><strong>Unable to check</strong>" in dashboard
+    assert b"<strong>Unable to check</strong>" in dashboard
     assert b"private-test-value" not in dashboard
     assert target.read_bytes() == original
     hosts[0]["inventory_variables"] = {"rack": 3}
-    assert b"<h2>Ansible inventory</h2><p><strong>Needs publishing</strong>" in request("operations").body
+    assert b"<td><strong>Update required</strong></td>" in request("operations").body
     assert request("inventory_publish_submit", "POST", confirmation()).status.startswith("303")
     assert b"rack: 3" in target.read_bytes()
     backup, = backups.glob("inventory-*")

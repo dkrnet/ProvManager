@@ -218,12 +218,22 @@ whose provisioning interface has MAC address `bc:24:11:60:b4:cc` publishes
 to `TFTP_ROOT/grub.cfg-01-bc-24-11-60-b4-cc`. Review the target and rendered
 content, then confirm. Existing files are backed up before replacement.
 
-### Track published host files
+### Check provisioning status
 
-Administrators with Apply permission can also see **DHCP reservations** on
-**Operations**. It compares the managed include on disk with the exact output
-of DHCP Apply and reports **Current**, **Needs apply**, or **Unable to check**.
-The running DHCP service is reloaded manually.
+**Operations** puts items that need attention at the top. **Catalog validation**
+shows each catalog's status and links to its findings. **Host readiness**
+counts hosts by provisioning state, with separate counts for disabled hosts
+and hosts with validation errors.
+
+With Apply permission, **Shared files** compares DHCP reservations and the
+full Ansible inventory on disk with the output ProvManager would publish.
+Each reports **Current**, **Update required**, or **Unable to check**. Reload
+the DHCP service manually after changing reservations.
+
+**Staged files** checks the five most recent staged revisions and links to all
+staged revisions. **Coordinated deployment** shows interrupted applies that
+need review and the latest successful apply. **Deployment history** shows the
+five most recent revisions and links to the full history.
 
 Administrators with Apply permission can view **Published host files** on the
 **Operations** page. The table shows the most recent recorded Kickstart and
@@ -251,10 +261,6 @@ do not affect what is published. Publishing blocks sensitive inventory
 variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.
-
-**Operations → Ansible inventory** shows whether the inventory on disk is
-**Current**, **Needs publishing**, or **Unable to check**. The status compares
-the saved file with the full inventory ProvManager would publish.
 
 ### Review a coordinated deployment
 

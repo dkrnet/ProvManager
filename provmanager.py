@@ -1814,58 +1814,101 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
     )
 
 
+def _operations_summary_table(label, entries):
+    headings = "".join(f'<th scope="col">{heading}</th>' for heading, _ in entries)
+    cells = "".join(f"<td>{value}</td>" for _, value in entries)
+    return (
+        '<div class="operations-table">'
+        f'<table aria-label="{label}"><thead><tr>{headings}</tr></thead>'
+        f'<tbody><tr>{cells}</tr></tbody></table></div>'
+    )
+
+
 def _operations_dashboard(config: Config, identity: Identity) -> str:
     catalogs, findings = _validated_catalog_snapshot(config)
     can_preview = "preview" in identity.capabilities
-    validation_link = ' <a href="?action=validate">Open Validation</a>.' if can_preview else ""
+    can_apply = "apply" in identity.capabilities
+    attention = []
+    validation = []
+    validation_errors = 0
+    for catalog, (label, *_) in CATALOG_ACTIONS.items():
+        if ACTION_CAPABILITIES[catalog] not in identity.capabilities:
+            continue
+        counts = Counter(
+            finding.severity for finding in findings
+            if finding.catalog == catalog or (not finding.catalog and finding.resource == label)
+        )
+        validation_errors += counts["error"]
+        status = "Has errors" if counts["error"] else "Valid"
+        detail = f' <small>({counts["warning"]} warnings)</small>' if counts["warning"] else ""
+        if can_preview:
+            status = f'<a href="?action=validate&amp;catalog={catalog}">{status}</a>'
+        validation.append((label, status + detail))
+    if validation_errors:
+        attention.append('<a href="#catalog-validation">Catalog validation errors</a>')
+    sections = [
+        '<h2 id="catalog-validation">Catalog validation</h2>'
+        + _operations_summary_table("Catalog validation", validation)
+    ]
+
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
-        readiness = f"<p>Host readiness is unavailable because a catalog could not be loaded.{validation_link}</p>"
+        readiness = "<p>Host readiness is unavailable because a catalog could not be loaded.</p>"
     else:
         hosts = catalogs["hosts"]
-        invalid = {finding.record_id for finding in findings if finding.catalog == "hosts" and finding.severity == "error"}
-        eligible_states = Counter(
-            host.get("provisioning_state") for host in hosts
-            if host["id"] not in invalid and host.get("enabled", True) is not False
-        )
-        rows = "".join(
-            f'<tr><th scope="row">{label}</th><td>{count}</td></tr>'
-            for label, count in (
-                ("Total hosts", len(hosts)),
-                ("Enabled and ready", eligible_states["ready"]),
-                ("Enabled and staged", eligible_states["staged"]),
-                ("Hosts with validation errors", len(invalid)),
-            )
-        )
-        readiness = f'<table aria-label="Host readiness"><tbody>{rows}</tbody></table>'
-    stages = []
+        invalid = {f.record_id for f in findings if f.catalog == "hosts" and f.severity == "error"}
+        counts = Counter()
+        for host in hosts:
+            state = host.get("provisioning_state", "unconfigured")
+            if host["id"] in invalid:
+                state = "has errors"
+            elif state != "retired" and host.get("enabled", True) is False:
+                state = "disabled"
+            counts[state] += 1
+        readiness = _operations_summary_table("Host readiness", [
+            ("Total hosts", len(hosts)),
+            *((state.capitalize(), counts[state]) for state in HOST_PROVISIONING_STATES),
+            ("Has errors", counts["has errors"]),
+        ])
+        if counts["failed"]:
+            attention.append(f'<a href="#host-readiness">Hosts in Failed state ({counts["failed"]})</a>')
+    sections.append('<h2 id="host-readiness">Host readiness</h2>' + readiness)
+
+    shared_links = []
     if can_preview:
-        stages.extend((
-            '<li><a href="?action=validate">Validate catalogs</a></li>',
-            '<li>Preview <a href="?action=dhcp_preview">DHCP reservations</a> or '
-            '<a href="?action=preview">Ansible inventory</a></li>',
+        shared_links.extend((
+            '<a href="?action=dhcp_preview">Preview DHCP reservations</a>',
+            '<a href="?action=preview">Preview Ansible inventory</a>',
         ))
-    for capability, label, status in (
-        ("generate", "Generate", "Stage files from the coordinated deployment review."),
-        ("apply", "Apply", "Direct publishing is available from host previews when enabled."),
-        ("execute", "Execute", "Job tracking is unavailable."),
-    ):
-        if capability in identity.capabilities:
-            if capability == "apply" and config.enable_dhcp_apply:
-                stages.append('<li><a href="?action=apply">Apply DHCP reservations</a></li>')
-            else:
-                stages.append(f"<li><strong>{label}</strong> <small>{status}</small></li>")
-    published = ""
-    if "apply" in identity.capabilities:
-        published = (
-            _dhcp_status(config, catalogs, findings)
-            + _inventory_status(config, catalogs, findings)
-            + _publication_dashboard(config, catalogs, findings)
+    if can_apply:
+        shared = []
+        for label, (status, explanation) in (
+            ("DHCP reservations", _dhcp_status(config, catalogs, findings)),
+            ("Ansible inventory", _inventory_status(config, catalogs, findings)),
+        ):
+            if status != "Current":
+                attention.append(f'<a href="#shared-files">{label} · {status}</a>')
+            detail = f"<br><small>{html.escape(explanation)}</small>" if explanation else ""
+            shared.append((label, f"<strong>{status}</strong>{detail}"))
+        sections.append(
+            '<h2 id="shared-files">Shared files</h2>' + _operations_summary_table("Shared files", shared)
+            + "<p>DHCP status reflects the include file on disk. Service reload is manual.</p>"
         )
+        if config.enable_dhcp_apply:
+            shared_links.append('<a href="?action=apply">Apply DHCP reservations</a>')
         if config.enable_inventory_publish:
-            stages.append('<li><a href="?action=inventory_publish">Publish Ansible inventory</a></li>')
-        stages.append('<li><a href="?action=deployment_review">Review a coordinated deployment</a></li>')
-        stages.append('<li><a href="?action=deployment_history">Deployment history</a></li>')
-    return f'<h2>Host readiness</h2>{readiness}{published}<h2>Provisioning stages</h2><ul>{"".join(stages)}</ul>'
+            shared_links.append('<a href="?action=inventory_publish">Publish Ansible inventory</a>')
+    if shared_links:
+        sections.append(f'<p>{" · ".join(shared_links)}</p>')
+    if can_apply:
+        sections.append(_operations_deployments(config, catalogs, findings, attention))
+        publication, issues = _publication_dashboard(config, catalogs, findings)
+        if issues:
+            attention.append(f'<a href="#published-host-files">Published host files needing attention ({issues})</a>')
+        sections.append(publication)
+    notice = "<p>No issues found in the checks shown below.</p>"
+    if attention:
+        notice = "<ul>" + "".join(f"<li>{item}</li>" for item in attention) + "</ul>"
+    return "<h2>Needs attention</h2>" + notice + "".join(sections)
 
 
 def _navigation(identity: Identity) -> str:
@@ -1908,7 +1951,7 @@ def _html_page(title: str, content: str, public: bool = True, identity: Optional
     document = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{0} · ProvManager</title><link rel="icon" href="?action=favicon">
-<style>body{{font-family:system-ui,sans-serif;margin:2rem;line-height:1.45}}header{{height:35px;background:linear-gradient(90deg,#E6E9EF,transparent);color:#7b8290;padding:.5rem 1rem}}main{{max-width:70rem;margin:1.5rem auto}}.utility-row{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.welcome{{margin:.5rem 0}}.catalog-search{{display:flex;justify-content:flex-end;align-items:center;font-size:.9rem}}.visually-hidden{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}}.status-filter label,.validation-filter label{{display:inline;margin:0}}.status-filter,.validation-filter{{display:flex;justify-content:flex-start;align-items:center;gap:.4rem;font-size:.9rem;margin-bottom:.6rem}}nav{{display:flex;gap:.8rem;flex-wrap:wrap}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}th,td{{padding:.4rem;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}}.list-summary{{display:flex;justify-content:space-between;align-items:center;gap:1rem;font-size:.82rem}}.pagination{{font-size:.82rem;text-align:right;margin:.5rem 0}}.pagination select{{font-size:inherit;padding:.1rem .25rem}}.finding-summary{{display:flex;gap:.75rem;flex-wrap:wrap;margin:.75rem 0}}.severity{{display:inline-block;padding:.1rem .4rem;border-radius:.25rem;font-size:.78rem;font-weight:600}}.severity-error{{background:#f8d7da;color:#842029}}.severity-warning{{background:#fff3cd;color:#664d03}}.severity-information{{background:#cff4fc;color:#055160}}label{{display:block;margin-top:.8rem}}input{{padding:.4rem}}footer{{text-align:center;color:#667;margin-top:3rem}}</style></head>
+<style>body{{font-family:system-ui,sans-serif;margin:2rem;line-height:1.45}}header{{height:35px;background:linear-gradient(90deg,#E6E9EF,transparent);color:#7b8290;padding:.5rem 1rem}}main{{max-width:70rem;margin:1.5rem auto}}.utility-row{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.welcome{{margin:.5rem 0}}.catalog-search{{display:flex;justify-content:flex-end;align-items:center;font-size:.9rem}}.visually-hidden{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}}.status-filter label,.validation-filter label{{display:inline;margin:0}}.status-filter,.validation-filter{{display:flex;justify-content:flex-start;align-items:center;gap:.4rem;font-size:.9rem;margin-bottom:.6rem}}nav{{display:flex;gap:.8rem;flex-wrap:wrap}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}th,td{{padding:.4rem;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}}.operations-table{{overflow-x:auto}}.list-summary{{display:flex;justify-content:space-between;align-items:center;gap:1rem;font-size:.82rem}}.pagination{{font-size:.82rem;text-align:right;margin:.5rem 0}}.pagination select{{font-size:inherit;padding:.1rem .25rem}}.finding-summary{{display:flex;gap:.75rem;flex-wrap:wrap;margin:.75rem 0}}.severity{{display:inline-block;padding:.1rem .4rem;border-radius:.25rem;font-size:.78rem;font-weight:600}}.severity-error{{background:#f8d7da;color:#842029}}.severity-warning{{background:#fff3cd;color:#664d03}}.severity-information{{background:#cff4fc;color:#055160}}label{{display:block;margin-top:.8rem}}input{{padding:.4rem}}footer{{text-align:center;color:#667;margin-top:3rem}}</style></head>
 <body>{6}<main><div class="utility-row">{3}{5}</div>{4}<h1>{0}</h1>{1}</main>{2}</body></html>""".format(
         html.escape(title), content, footer, welcome, navigation, top_controls, banner
     )
@@ -3414,24 +3457,20 @@ def _dhcp_candidate(catalogs, findings) -> bytes:
     return ("\n\n".join(reservations) + ("\n" if reservations else "")).encode("utf-8")
 
 
-def _dhcp_status(config, catalogs, findings) -> str:
+def _dhcp_status(config, catalogs, findings):
     explanation = ""
     try:
         content = _dhcp_candidate(catalogs, findings)
         target = _dhcp_include_target(config)
         published = _read_managed_output(target, "DHCP include", len(content) + 1)
-        status = "Current" if published == content else "Needs apply"
+        status = "Current" if published == content else "Update required"
     except CatalogError as error:
         status, explanation = "Unable to check", str(error)
     except FileNotFoundError:
         status, explanation = "Unable to check", "The managed include is missing."
     except OSError:
         status, explanation = "Unable to check", "The managed include could not be read."
-    detail = f" {html.escape(explanation)}" if explanation else ""
-    return (
-        f"<h2>DHCP reservations</h2><p><strong>{status}</strong>.{detail}</p>"
-        "<p>Status reflects the managed include on disk. Service reload is manual.</p>"
-    )
+    return status, explanation
 
 
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:
@@ -3578,30 +3617,22 @@ def _inventory_candidate(config, catalogs, findings) -> bytes:
     return rendered.encode("utf-8")
 
 
-def _inventory_status(config, catalogs, findings) -> str:
+def _inventory_status(config, catalogs, findings):
     explanation = ""
     try:
         content = _inventory_candidate(config, catalogs, findings)
         published = _read_managed_output(config.inventory_output_file, "Ansible inventory", len(content) + 1)
-        status = "Current" if published == content else "Needs publishing"
+        status = "Current" if published == content else "Update required"
     except CatalogError as error:
         status, explanation = "Unable to check", str(error)
     except FileNotFoundError:
         status, explanation = "Unable to check", "The published inventory is missing."
     except OSError:
         status, explanation = "Unable to check", "The published inventory could not be read."
-    detail = f" {html.escape(explanation)}" if explanation else ""
-    return f"<h2>Ansible inventory</h2><p><strong>{status}</strong>.{detail}</p>"
+    return status, explanation
 
 
-def _deployment_history(config, params):
-    selected = _query_value(params, "status")
-    choices = {
-        "": "All", "staged": "Staged", "applied": "Applied", "recovery": "Apply pending or interrupted",
-        "unavailable": "Unable to check",
-    }
-    if selected not in choices:
-        return "<p>Choose a valid deployment status.</p>", "400 Bad Request"
+def _deployment_revisions(config):
     root = config.generated_output_dir
     revisions = []
     skipped = 0
@@ -3651,17 +3682,94 @@ def _deployment_history(config, params):
                 except (CatalogError, OSError, ValueError, RecursionError):
                     status = "unavailable"
                     applied = None
-                if not selected or status == selected:
-                    created_at = datetime.fromisoformat(manifest["created_at"].replace("Z", "+00:00"))
-                    revisions.append((created_at, revision, manifest, status, applied))
+                created_at = datetime.fromisoformat(manifest["created_at"].replace("Z", "+00:00"))
+                revisions.append((created_at, revision, manifest, status, applied))
+    except FileNotFoundError:
+        if os.path.lexists(root):
+            raise
+        return [], 0
+    revisions.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return revisions, skipped
+
+
+DEPLOYMENT_STATUSES = {
+    "staged": "Staged",
+    "applied": "Applied",
+    "recovery": "Apply pending or interrupted",
+    "unavailable": "Unable to check",
+}
+
+
+def _operations_deployments(config, catalogs, findings, attention):
+    staging = '<h2 id="staged-files">Staged files</h2>'
+    coordinated = '<h2 id="coordinated-deployment">Coordinated deployment</h2>'
+    history = '<h2 id="deployment-history">Deployment history</h2>'
+    review = '<p><a href="?action=deployment_review">Review a coordinated deployment</a></p>'
+    full_history = '<p><a href="?action=deployment_history">Open deployment history</a></p>'
+    try:
+        revisions, skipped = _deployment_revisions(config)
+    except OSError:
+        attention.append('<a href="#deployment-history">Deployment records could not be read</a>')
+        return staging + "<p>Status unavailable.</p>" + coordinated + review + history + full_history
+
+    hosts = {host["id"]: host for host in catalogs["hosts"]}
+    counts = Counter(entry[3] for entry in revisions)
+    staged = []
+    labels = {"ready": "Ready to apply", "stale": "Stale", "blocked": "Unable to apply or check"}
+    for created, revision, manifest, _, applied in [entry for entry in revisions if entry[3] == "staged"][:5]:
+        try:
+            _deployment_apply_plan(config, revision, manifest, snapshot=(catalogs, findings))
+            status = "ready"
+        except HostCatalogConflict:
+            status = "stale"
+        except (CatalogError, OSError):
+            status = "blocked"
+        staged.append((created, revision, manifest, status, applied))
+    if any(entry[3] != "ready" for entry in staged):
+        attention.append('<a href="#staged-files">Staged revisions need attention</a>')
+    if staged:
+        staging += (
+            f'<p>{counts["staged"]} staged in total. Status of the {len(staged)} most recent revisions is shown below.</p>'
+            + _deployment_history_table(staged, hosts, labels)
+            + '<p><a href="?action=deployment_history&amp;status=staged">View all staged revisions</a></p>'
+        )
+    else:
+        staging += "<p>No staged revisions.</p>"
+
+    coordinated += f'<p>{counts["recovery"]} pending or interrupted · {counts["applied"]} applied</p>'
+    if counts["recovery"]:
+        attention.append('<a href="#coordinated-deployment">Deployments need recovery review</a>')
+        coordinated += '<p><a href="?action=deployment_history&amp;status=recovery">Review pending or interrupted deployments</a></p>'
+    latest = max(
+        (entry for entry in revisions if entry[3] == "applied"),
+        key=lambda entry: datetime.fromisoformat(entry[4]["timestamp"].replace("Z", "+00:00")),
+        default=None,
+    )
+    if latest:
+        coordinated += "<h3>Latest applied deployment</h3>" + _deployment_history_table([latest], hosts, DEPLOYMENT_STATUSES)
+    if skipped or counts["unavailable"]:
+        attention.append('<a href="#deployment-history">Some deployment records could not be checked</a>')
+        history += f'<p>{skipped} unreadable or invalid manifests skipped · {counts["unavailable"]} results unavailable.</p>'
+    history += _deployment_history_table(revisions[:5], hosts, DEPLOYMENT_STATUSES) if revisions else "<p>No deployment revisions recorded.</p>"
+    return staging + coordinated + review + history + full_history
+
+
+def _deployment_history(config, params):
+    selected = _query_value(params, "status")
+    choices = {"": "All", **DEPLOYMENT_STATUSES}
+    if selected not in choices:
+        return "<p>Choose a valid deployment status.</p>", "400 Bad Request"
+    try:
+        revisions, skipped = _deployment_revisions(config)
     except OSError:
         return "<p>Deployment history could not be read. Check GENERATED_OUTPUT_DIR and CGI read access.</p>", "503 Service Unavailable"
+    if selected:
+        revisions = [entry for entry in revisions if entry[3] == selected]
 
     try:
         hosts = {host["id"]: host for host in load_catalog(config.hosts_file)}
     except CatalogError:
         hosts = {}
-    revisions.sort(key=lambda item: (item[0], item[1]), reverse=True)
     size = config.list_page_size
     pages = max(1, (len(revisions) + size - 1) // size)
     page = _page_number(_query_value(params, "page"), pages)
@@ -3675,8 +3783,14 @@ def _deployment_history(config, params):
         f'<label for="deployment-status">Status</label><select id="deployment-status" name="status">{options}</select>'
         '<button type="submit">Filter</button></form>'
     )
+    table = _deployment_history_table(revisions[(page - 1) * size:page * size], hosts, choices)
+    notice = f"<p>{skipped} unreadable or invalid revision manifests were skipped.</p>" if skipped else ""
+    return controls + notice + _matching_count(len(revisions), "revision(s)", pagination) + table + pagination, "200 OK"
+
+
+def _deployment_history_table(revisions, hosts, choices):
     rows = []
-    for created, revision, manifest, status, applied in revisions[(page - 1) * size:page * size]:
+    for created, revision, manifest, status, applied in revisions:
         host_id = manifest["host_id"]
         host = _record_link("hosts", hosts[host_id]) if host_id in hosts else html.escape(host_id)
         revision_text = f"<code>{revision}</code>"
@@ -3690,15 +3804,10 @@ def _deployment_history(config, params):
         )
     if not rows:
         rows.append('<tr><td colspan="5">No deployment revisions match.</td></tr>')
-    notice = f"<p>{skipped} unreadable or invalid revision manifests were skipped.</p>" if skipped else ""
     headings = "".join(
         f'<th scope="col">{label}</th>' for label in ("Revision", "Host", "Status", "Staged (UTC)", "Applied (UTC)")
     )
-    return (
-        controls + notice + _matching_count(len(revisions), "revision(s)", pagination)
-        + f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>' + pagination,
-        "200 OK",
-    )
+    return f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
 
 
 def _deployment_target_revision(target: str, label: str) -> dict:
@@ -3960,9 +4069,9 @@ def _stage_deployment(config, host_id, environ, body, identity):
     return Response("303 See Other", (("Location", f"?{query}"), ("Cache-Control", "no-store")), b"")
 
 
-def _deployment_apply_plan(config, revision, manifest):
+def _deployment_apply_plan(config, revision, manifest, *, snapshot=None):
     host_id = manifest.get("host_id")
-    catalogs, findings = _validated_catalog_snapshot(config)
+    catalogs, findings = snapshot if snapshot is not None else _validated_catalog_snapshot(config)
     host = next((item for item in catalogs["hosts"] if item["id"] == host_id), None)
     if host is None:
         raise HostCatalogConflict("The staged host is no longer available.")
@@ -4379,10 +4488,11 @@ def _record_publication(config, kind, host_id, actor, target, locator, content):
 
 
 def _publication_dashboard(config, catalogs, findings):
-    heading = "<h2>Published host files</h2>"
+    heading = '<h2 id="published-host-files">Published host files</h2>'
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
-        return heading + "<p>Status is unavailable until the catalogs can be loaded.</p>"
+        return heading + "<p>Status is unavailable until the catalogs can be loaded.</p>", 0
     rows = []
+    issues = 0
     for host in catalogs["hosts"]:
         for kind, label in (("kickstart", "Kickstart"), ("boot", "UEFI boot")):
             record = None
@@ -4411,6 +4521,7 @@ def _publication_dashboard(config, catalogs, findings):
                     status = "Needs review"
                 except OSError:
                     status = "Published file unavailable"
+            issues += status != "Current"
             target_text = html.escape(record["target"]) if record else "—"
             timestamp = html.escape(record["published_at"]) if record else "—"
             rows.append(
@@ -4418,11 +4529,12 @@ def _publication_dashboard(config, catalogs, findings):
                 f"<td><code>{target_text}</code></td><td>{status}</td><td>{timestamp}</td></tr>"
             )
     if not rows:
-        return heading + "<p>No host publications have been recorded.</p>"
+        return heading + "<p>No host publications have been recorded.</p>", 0
     return (
-        heading + '<table aria-label="Published host files"><thead><tr><th scope="col">Host</th>'
+        heading + f"<details><summary>{len(rows) - issues} current · {issues} needing attention</summary>"
+        + '<table aria-label="Published host files"><thead><tr><th scope="col">Host</th>'
         '<th scope="col">File</th><th scope="col">Published path</th><th scope="col">Status</th>'
-        f'<th scope="col">Last published (UTC)</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
+        f'<th scope="col">Last published (UTC)</th></tr></thead><tbody>{"".join(rows)}</tbody></table></details>', issues
     )
 
 
@@ -6035,15 +6147,23 @@ def dispatch(
         scope_id = _query_value(params, "record_id")
         if host_id:
             scope_catalog, scope_id = "hosts", host_id
-        if (scope_catalog or scope_id) and (scope_catalog not in CATALOG_ACTIONS or not scope_id):
-            return _html_response("Invalid request", "<p>A valid catalog and record ID are required.</p>", "400 Bad Request", public=False, identity=identity, config=active)
+        if (scope_catalog or scope_id) and scope_catalog not in CATALOG_ACTIONS:
+            return _html_response("Invalid request", "<p>Choose a valid catalog for scoped validation.</p>", "400 Bad Request", public=False, identity=identity, config=active)
         title = "Validation"
         if scope_catalog:
             capability = ACTION_CAPABILITIES[scope_catalog]
             if capability not in identity.capabilities:
                 return _html_response("Forbidden", "<p>You do not have permission to view this catalog.</p>", "403 Forbidden", public=False, identity=identity, config=active)
         catalogs, findings = _validated_catalog_snapshot(active)
-        if scope_catalog:
+        if scope_catalog and not scope_id:
+            catalog_title = CATALOG_ACTIONS[scope_catalog][0]
+            title = f"{catalog_title} validation"
+            catalogs = {scope_catalog: catalogs[scope_catalog]}
+            findings = [
+                finding for finding in findings
+                if finding.catalog == scope_catalog or (not finding.catalog and finding.resource == catalog_title)
+            ]
+        elif scope_catalog:
             catalog_title = CATALOG_ACTIONS[scope_catalog][0]
             catalog_error = next(
                 (finding for finding in findings if not finding.catalog and finding.resource == catalog_title and finding.severity == "error"),
