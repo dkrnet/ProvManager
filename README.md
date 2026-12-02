@@ -231,8 +231,9 @@ Each reports **Current**, **Update required**, or **Unable to check**. Reload
 the DHCP service manually after changing reservations.
 
 **Staged files** checks the five most recent staged revisions and links to all
-staged revisions. **Coordinated deployment** shows interrupted applies that
-need review and the latest successful apply. **Deployment history** shows the
+staged revisions. **Coordinated deployment** counts Pending revisions awaiting
+Apply, Interrupted revisions with a recovery record, and Applied revisions.
+It also shows the latest successful apply. **Deployment history** shows the
 five most recent revisions and links to the full history.
 
 Administrators with Apply permission can view **Published host files** on the

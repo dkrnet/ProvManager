@@ -1824,6 +1824,10 @@ def _operations_summary_table(label, entries):
     )
 
 
+def _operations_section(content):
+    return f'<section class="operations-section">{content}</section>'
+
+
 def _operations_dashboard(config: Config, identity: Identity) -> str:
     catalogs, findings = _validated_catalog_snapshot(config)
     can_preview = "preview" in identity.capabilities
@@ -1889,26 +1893,31 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
                 attention.append(f'<a href="#shared-files">{label} · {status}</a>')
             detail = f"<br><small>{html.escape(explanation)}</small>" if explanation else ""
             shared.append((label, f"<strong>{status}</strong>{detail}"))
-        sections.append(
-            '<h2 id="shared-files">Shared files</h2>' + _operations_summary_table("Shared files", shared)
-            + "<p>DHCP status reflects the include file on disk. Service reload is manual.</p>"
-        )
+        shared_table = _operations_summary_table("Shared files", shared)
         if config.enable_dhcp_apply:
             shared_links.append('<a href="?action=apply">Apply DHCP reservations</a>')
         if config.enable_inventory_publish:
             shared_links.append('<a href="?action=inventory_publish">Publish Ansible inventory</a>')
-    if shared_links:
-        sections.append(f'<p>{" · ".join(shared_links)}</p>')
+    shared_actions = f'<p class="operations-table-links">{" · ".join(shared_links)}</p>' if shared_links else ""
     if can_apply:
-        sections.append(_operations_deployments(config, catalogs, findings, attention))
+        sections.append(
+            '<h2 id="shared-files">Shared files</h2>' + shared_table + shared_actions
+            + "<p>DHCP status reflects the include file on disk. Service reload is manual.</p>"
+        )
+    elif shared_actions:
+        sections.append('<h2 id="shared-files">Shared files</h2>' + shared_actions)
+    deployment_sections = []
+    if can_apply:
+        deployment_sections = _operations_deployments(config, catalogs, findings, attention)
         publication, issues = _publication_dashboard(config, catalogs, findings)
         if issues:
             attention.append(f'<a href="#published-host-files">Published host files needing attention ({issues})</a>')
-        sections.append(publication)
-    notice = "<p>No issues found in the checks shown below.</p>"
-    if attention:
-        notice = "<ul>" + "".join(f"<li>{item}</li>" for item in attention) + "</ul>"
-    return "<h2>Needs attention</h2>" + notice + "".join(sections)
+        deployment_sections.append(publication)
+    rows = "".join(f"<tr><td>{item}</td></tr>" for item in attention)
+    if not rows:
+        rows = "<tr><td>No issues found in the checks shown below.</td></tr>"
+    notice = f'<h2 id="needs-attention">Needs attention</h2><table aria-labelledby="needs-attention"><tbody>{rows}</tbody></table>'
+    return "".join(_operations_section(section) for section in [notice, *sections, *deployment_sections])
 
 
 def _navigation(identity: Identity) -> str:
@@ -1951,7 +1960,7 @@ def _html_page(title: str, content: str, public: bool = True, identity: Optional
     document = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{0} · ProvManager</title><link rel="icon" href="?action=favicon">
-<style>body{{font-family:system-ui,sans-serif;margin:2rem;line-height:1.45}}header{{height:35px;background:linear-gradient(90deg,#E6E9EF,transparent);color:#7b8290;padding:.5rem 1rem}}main{{max-width:70rem;margin:1.5rem auto}}.utility-row{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.welcome{{margin:.5rem 0}}.catalog-search{{display:flex;justify-content:flex-end;align-items:center;font-size:.9rem}}.visually-hidden{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}}.status-filter label,.validation-filter label{{display:inline;margin:0}}.status-filter,.validation-filter{{display:flex;justify-content:flex-start;align-items:center;gap:.4rem;font-size:.9rem;margin-bottom:.6rem}}nav{{display:flex;gap:.8rem;flex-wrap:wrap}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}th,td{{padding:.4rem;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}}.operations-table{{overflow-x:auto}}.list-summary{{display:flex;justify-content:space-between;align-items:center;gap:1rem;font-size:.82rem}}.pagination{{font-size:.82rem;text-align:right;margin:.5rem 0}}.pagination select{{font-size:inherit;padding:.1rem .25rem}}.finding-summary{{display:flex;gap:.75rem;flex-wrap:wrap;margin:.75rem 0}}.severity{{display:inline-block;padding:.1rem .4rem;border-radius:.25rem;font-size:.78rem;font-weight:600}}.severity-error{{background:#f8d7da;color:#842029}}.severity-warning{{background:#fff3cd;color:#664d03}}.severity-information{{background:#cff4fc;color:#055160}}label{{display:block;margin-top:.8rem}}input{{padding:.4rem}}footer{{text-align:center;color:#667;margin-top:3rem}}</style></head>
+<style>body{{font-family:system-ui,sans-serif;margin:2rem;line-height:1.45}}header{{height:35px;background:linear-gradient(90deg,#E6E9EF,transparent);color:#7b8290;padding:.5rem 1rem}}main{{max-width:70rem;margin:1.5rem auto}}.utility-row{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.welcome{{margin:.5rem 0}}.catalog-search{{display:flex;justify-content:flex-end;align-items:center;font-size:.9rem}}.visually-hidden{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}}.status-filter label,.validation-filter label{{display:inline;margin:0}}.status-filter,.validation-filter{{display:flex;justify-content:flex-start;align-items:center;gap:.4rem;font-size:.9rem;margin-bottom:.6rem}}nav{{display:flex;gap:.8rem;flex-wrap:wrap}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}th,td{{padding:.4rem;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}}.operations-section{{padding:1rem 0 1.5rem;border-bottom:1px solid #ddd}}.operations-section:last-child{{border-bottom:0}}.operations-section h2{{margin:0 0 .65rem}}.operations-table{{overflow-x:auto}}.operations-table-links{{margin:.45rem 0 0}}.list-summary{{display:flex;justify-content:space-between;align-items:center;gap:1rem;font-size:.82rem}}.pagination{{font-size:.82rem;text-align:right;margin:.5rem 0}}.pagination select{{font-size:inherit;padding:.1rem .25rem}}.finding-summary{{display:flex;gap:.75rem;flex-wrap:wrap;margin:.75rem 0}}.severity{{display:inline-block;padding:.1rem .4rem;border-radius:.25rem;font-size:.78rem;font-weight:600}}.severity-error{{background:#f8d7da;color:#842029}}.severity-warning{{background:#fff3cd;color:#664d03}}.severity-information{{background:#cff4fc;color:#055160}}label{{display:block;margin-top:.8rem}}input{{padding:.4rem}}footer{{text-align:center;color:#667;margin-top:3rem}}</style></head>
 <body>{6}<main><div class="utility-row">{3}{5}</div>{4}<h1>{0}</h1>{1}</main>{2}</body></html>""".format(
         html.escape(title), content, footer, welcome, navigation, top_controls, banner
     )
@@ -3704,13 +3713,13 @@ def _operations_deployments(config, catalogs, findings, attention):
     staging = '<h2 id="staged-files">Staged files</h2>'
     coordinated = '<h2 id="coordinated-deployment">Coordinated deployment</h2>'
     history = '<h2 id="deployment-history">Deployment history</h2>'
-    review = '<p><a href="?action=deployment_review">Review a coordinated deployment</a></p>'
-    full_history = '<p><a href="?action=deployment_history">Open deployment history</a></p>'
+    review = '<a href="?action=deployment_review">Review a coordinated deployment</a>'
+    full_history = '<p class="operations-table-links"><a href="?action=deployment_history">Open deployment history</a></p>'
     try:
         revisions, skipped = _deployment_revisions(config)
     except OSError:
         attention.append('<a href="#deployment-history">Deployment records could not be read</a>')
-        return staging + "<p>Status unavailable.</p>" + coordinated + review + history + full_history
+        return [staging + "<p>Status unavailable.</p>", coordinated + f"<p>{review}</p>", history + full_history]
 
     hosts = {host["id"]: host for host in catalogs["hosts"]}
     counts = Counter(entry[3] for entry in revisions)
@@ -3730,16 +3739,22 @@ def _operations_deployments(config, catalogs, findings, attention):
     if staged:
         staging += (
             f'<p>{counts["staged"]} staged in total. Status of the {len(staged)} most recent revisions is shown below.</p>'
-            + _deployment_history_table(staged, hosts, labels)
-            + '<p><a href="?action=deployment_history&amp;status=staged">View all staged revisions</a></p>'
         )
-    else:
-        staging += "<p>No staged revisions.</p>"
+    staging += (
+        _deployment_history_table(staged, hosts, labels, empty_message="No staged revisions.")
+        + '<p class="operations-table-links"><a href="?action=deployment_history&amp;status=staged">View all staged revisions</a></p>'
+    )
 
-    coordinated += f'<p>{counts["recovery"]} pending or interrupted · {counts["applied"]} applied</p>'
+    coordinated += _operations_summary_table("Coordinated deployment", [
+        ("Pending", counts["staged"]),
+        ("Interrupted", counts["recovery"]),
+        ("Applied", counts["applied"]),
+    ])
+    links = [review]
     if counts["recovery"]:
         attention.append('<a href="#coordinated-deployment">Deployments need recovery review</a>')
-        coordinated += '<p><a href="?action=deployment_history&amp;status=recovery">Review pending or interrupted deployments</a></p>'
+        links.append('<a href="?action=deployment_history&amp;status=recovery">Review deployments needing recovery</a>')
+    coordinated += f'<p class="operations-table-links">{" · ".join(links)}</p>'
     latest = max(
         (entry for entry in revisions if entry[3] == "applied"),
         key=lambda entry: datetime.fromisoformat(entry[4]["timestamp"].replace("Z", "+00:00")),
@@ -3750,8 +3765,10 @@ def _operations_deployments(config, catalogs, findings, attention):
     if skipped or counts["unavailable"]:
         attention.append('<a href="#deployment-history">Some deployment records could not be checked</a>')
         history += f'<p>{skipped} unreadable or invalid manifests skipped · {counts["unavailable"]} results unavailable.</p>'
-    history += _deployment_history_table(revisions[:5], hosts, DEPLOYMENT_STATUSES) if revisions else "<p>No deployment revisions recorded.</p>"
-    return staging + coordinated + review + history + full_history
+    history += _deployment_history_table(
+        revisions[:5], hosts, DEPLOYMENT_STATUSES, empty_message="No deployment revisions recorded."
+    )
+    return [staging, coordinated, history + full_history]
 
 
 def _deployment_history(config, params):
@@ -3788,7 +3805,7 @@ def _deployment_history(config, params):
     return controls + notice + _matching_count(len(revisions), "revision(s)", pagination) + table + pagination, "200 OK"
 
 
-def _deployment_history_table(revisions, hosts, choices):
+def _deployment_history_table(revisions, hosts, choices, *, empty_message="No deployment revisions match."):
     rows = []
     for created, revision, manifest, status, applied in revisions:
         host_id = manifest["host_id"]
@@ -3803,7 +3820,7 @@ def _deployment_history_table(revisions, hosts, choices):
             f'<td>{staged}</td><td>{applied_text}</td></tr>'
         )
     if not rows:
-        rows.append('<tr><td colspan="5">No deployment revisions match.</td></tr>')
+        rows.append(f'<tr><td colspan="5">{html.escape(empty_message)}</td></tr>')
     headings = "".join(
         f'<th scope="col">{label}</th>' for label in ("Revision", "Host", "Status", "Staged (UTC)", "Applied (UTC)")
     )

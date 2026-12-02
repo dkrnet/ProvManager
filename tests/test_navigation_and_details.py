@@ -872,7 +872,16 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert request(apply, "POST", b"csrf=" + b"0" * 64).status.startswith("403")
     staged_boot = revision_dir / artifacts["boot"]["file"]
     expected_boot = staged_boot.read_bytes()
-    assert b"<td>Ready to apply</td>" in request("action=operations").body
+    def dashboard_counts(pending, interrupted, applied):
+        dashboard = request("action=operations").body
+        table = dashboard.split(b'<table aria-label="Coordinated deployment">')[1].split(b"</table>")[0]
+        assert re.findall(rb'<th scope="col">([^<]+)</th>', table) == [b"Pending", b"Interrupted", b"Applied"]
+        assert re.findall(rb"<td>([0-9]+)</td>", table) == [str(count).encode() for count in (pending, interrupted, applied)]
+        return dashboard
+
+    dashboard = dashboard_counts(1, 0, 0)
+    assert b"<td>Ready to apply</td>" in dashboard
+    assert re.search(rb'</table><p class="operations-table-links"><a [^>]+>View all staged revisions', dashboard)
     staged_boot.write_bytes(b"tampered")
     assert b"<td>Stale</td>" in request("action=operations").body
     assert request(apply, "POST", apply_body).status.startswith("409")
@@ -913,7 +922,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert Path(artifacts["boot"]["target"]).read_bytes() == expected_boot
     assert b"Apply pending or interrupted" in request(history + "&status=recovery").body
     assert b"Recovery files" in request(review).body
-    assert b"Deployments need recovery review" in request("action=operations").body
+    assert b"Deployments need recovery review" in dashboard_counts(0, 1, 0)
     assert request(apply, "POST", apply_body).status.startswith("409")
     Path(artifacts["boot"]["target"]).unlink()
     pending.unlink()
@@ -947,7 +956,7 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert b"build.example</a></td><td>Applied</td>" in index.body
     assert index.body.count(b'<input type="hidden" name="status" value="applied">') == 2
     assert b"0 matching revision(s)" in request(history + "&status=staged").body
-    dashboard = request("action=operations").body
+    dashboard = dashboard_counts(0, 0, 1)
     assert b"<td>Current</td>" in dashboard
     assert b"Latest applied deployment" in dashboard
 
