@@ -385,6 +385,10 @@ def test_catalog_retirement_checks_current_and_published_references(tmp_path: Pa
     provmanager._record_publication(config, "boot", "h", admin.username, str(target), None, b"active", references)
     blocked = request(f"{kind}_retire", "POST", retire)
     assert blocked.status == "409 Conflict" and b"published UEFI boot configuration for build.example" in blocked.body
+    detail = request(f"{kind}_view").body
+    assert b"No records reference this item." in detail
+    assert b"<h2>Published references</h2>" in detail
+    assert b"published UEFI boot configuration for build.example references this record." in detail
     publication = Path(provmanager._publication_path(config, "boot", "h"))
     old_record = json.loads(publication.read_bytes())
     del old_record["references"]

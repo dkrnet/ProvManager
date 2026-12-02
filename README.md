@@ -227,7 +227,7 @@ Open an installer, Ansible role, or template and select **Retire** to archive
 the record. Current host and template references, including references from
 disabled records, must be resolved first. ProvManager also checks references
 recorded for the latest published boot and Kickstart files that still match
-what was published.
+what was published. The detail page shows these in **Published references**.
 
 **Restore** makes the record editable and leaves it disabled until you
 enable it. Retire and Restore preserve the record's ID and source files and

@@ -5014,7 +5014,12 @@ def _catalog_retirement_blockers(config, catalog, record_id, catalogs):
         blockers.append(f"{label} {name} references this record.")
     if os.path.isabs(config.generated_output_dir) and _checkpoint_pending(config.generated_output_dir):
         blockers.append("Resolve the interrupted checkpoint apply before retiring records.")
-    for host in catalogs["hosts"]:
+    return blockers + _published_catalog_references(config, catalog, record_id, catalogs["hosts"])
+
+
+def _published_catalog_references(config, catalog, record_id, hosts):
+    references_found = []
+    for host in hosts:
         for kind, label in (("boot", "UEFI boot"), ("kickstart", "Kickstart")):
             record = _read_publication(config, kind, host["id"])
             if not record:
@@ -5032,10 +5037,10 @@ def _catalog_retirement_blockers(config, catalog, record_id, catalogs):
             if revision["sha256"] == record.get("sha256"):
                 name = host.get("hostname") or host["id"]
                 if references is None:
-                    blockers.append(f"The published {label} configuration for {name} has unverified references. Review its publication first.")
+                    references_found.append(f"The published {label} configuration for {name} has unverified references. Review its publication first.")
                 else:
-                    blockers.append(f"The published {label} configuration for {name} references this record.")
-    return blockers
+                    references_found.append(f"The published {label} configuration for {name} references this record.")
+    return references_found
 
 
 def _catalog_lifecycle(action, environ, body, record_id, config, identity):
@@ -6338,6 +6343,15 @@ def dispatch(
                 public=False, identity=identity, config=active,
             )
         detail = _record_detail(catalog_action, record, catalogs)
+        if catalog_action != "hosts" and "hosts_read" in identity.capabilities:
+            try:
+                published = _published_catalog_references(active, catalog_action, record_id, catalogs["hosts"])
+            except (CatalogError, OSError):
+                detail += "<h2>Published references</h2><p>Published references could not be verified.</p>"
+            else:
+                if published:
+                    items = "".join(f"<li>{html.escape(message)}</li>" for message in published)
+                    detail += f"<h2>Published references</h2><ul>{items}</ul>"
         if catalog_action in ("installers", "roles", "templates") and "catalogs_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
             kind = catalog_action[:-1]
             edit_query = html.escape(urlencode({"action": f"{kind}_edit", "id": record_id}), quote=True)
