@@ -2227,7 +2227,7 @@ def _audit_page(config, params):
                         name_indexes[catalog] = {}
                 names = name_indexes.get(catalog, {})
                 display_targets = [
-                    f"{target} ({names[target]})" if target in names and names[target] != target else target
+                    f"{names[target]} ({target})" if target in names and names[target] != target else target
                     for target in targets
                 ]
                 resource_text = f"{resource} {', '.join(display_targets)}"

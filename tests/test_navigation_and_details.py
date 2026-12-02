@@ -150,7 +150,7 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert result.body.count(b'<option value="1" selected>1</option>') == 2
     assert result.body.count(b'<option value="3">3</option></select> of 3') == 2
     assert b"&lt;editor&gt;" in result.body
-    assert b"Ansible role role-a (Base &lt;Team&gt;)" in result.body
+    assert b"Ansible role Base &lt;Team&gt; (role-a)" in result.body
     assert b"1 matching audit event" in _dispatch("action=audit&resource=base", auditor, config).body
     assert b"<td><editor></td>" not in result.body and b"invalid log data" not in result.body
     assert b"1 unreadable or unsupported log entries" in result.body
