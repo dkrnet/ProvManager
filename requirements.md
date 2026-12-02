@@ -442,6 +442,8 @@ All pages described below shall share the presentation, authorization, error, ca
 
 - Host configuration checkpoints shall be named, immutable snapshots of the host settings and proposed boot, Kickstart, host-only DHCP reservation, and host-only Ansible inventory entry. Include an optional description, author, and creation time. Host preview permissions shall govern access to preview and history. Saving requires Generate permission, a CSRF-protected POST bound to the reviewed content, validation, and an audit record. Save privately under `GENERATED_OUTPUT_DIR` with atomic writes and leave the host catalog and live files untouched. Checkpoint preview and history shall be available from the host details page.
 
+- Checkpoint restore preview shall require Apply permission and remain read-only. Validate the saved host settings against the current catalogs, report conflicting values and their owning hosts, and show changed host fields, proposed destinations, and output status. Construct shared DHCP reservations and Ansible inventory from the saved host settings and current settings for all other hosts. Use the saved boot and Kickstart contents for the proposed restore.
+
 ## Inventory Generation
 
 - The generated Ansible inventory shall include only eligible enabled hosts and their intended groups/variables in stable order.

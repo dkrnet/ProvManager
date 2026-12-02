@@ -231,8 +231,13 @@ Open any saved set from **Checkpoint history** on the host. It shows the
 saved outputs and host settings even after the current settings change. The
 CGI account needs write access to the private `GENERATED_OUTPUT_DIR`, the
 configured lock directory, and the audit log. Saving a checkpoint leaves the
-host catalog and published files untouched. Checkpoint reapply will be added
-in a later slice.
+host catalog and published files untouched. Users with Apply permission can select **Preview restore** on a saved
+checkpoint. The preview lists host fields and file destinations that would
+change. It shows the full proposed DHCP reservations and Ansible inventory
+using the saved settings for this host and the current settings for every
+other host. Conflicts identify the value and the host that uses it. If
+resolving a conflict requires different host settings, save those settings
+as a new checkpoint. Restore preview is read-only.
 
 ### Check provisioning status
 

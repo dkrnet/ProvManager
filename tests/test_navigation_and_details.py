@@ -808,7 +808,13 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
             {"id": "ks", "template_type": "kickstart", "content_path": str(kickstart)},
         ],
     }
-    monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: (catalogs, []))
+    def snapshot(active, host_payload=None):
+        if host_payload is None:
+            return catalogs, []
+        host_records = provmanager._parse_catalog_document(host_payload)["records"]
+        return {**catalogs, "hosts": host_records}, []
+
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", snapshot)
     admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
 
     def request(action, method="GET", body=b"", identity=admin):
@@ -1013,6 +1019,28 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     assert b"Known &lt;good&gt; settings" in reviewed_checkpoint.body
     assert b"builders:" in reviewed_checkpoint.body and b"changed:" not in reviewed_checkpoint.body
     assert b"The checkpoint is unavailable." in request(location.replace("id=h&", "id=other&")).body
+    assert b">Preview restore</a>" in reviewed_checkpoint.body
+    restore_query = location + "&checkpoint_restore=1"
+    checkpoint_before = checkpoint.read_bytes()
+    audit_after_save = audit.read_bytes()
+    other["inventory_groups"] = ["other_group"]
+    restore = request(restore_query)
+    assert b"Host settings that would change: inventory_groups." in restore.body
+    assert b"Proposed DHCP reservations" in restore.body and b"host other.example {" in restore.body
+    assert b"Proposed Ansible inventory" in restore.body and b"other_group:" in restore.body
+    assert b"changed:" not in restore.body
+    assert b"<h3>Restore preview</h3>" not in request(restore_query, identity=viewer).body
+
+    other["interfaces"]["eno1"].update(ipv4_address="192.0.2.10", mac_address="02:00:00:00:00:01")
+    conflict = request(restore_query).body
+    assert b"Restore is blocked." in conflict
+    assert b"Provisioning IPv4 address 192.0.2.10 is used by other.example (other)." in conflict
+    assert b"Provisioning MAC address 02:00:00:00:00:01 is used by other.example (other)." in conflict
+    assert b"Proposed DHCP reservations" not in conflict
+    assert checkpoint.read_bytes() == checkpoint_before
+    assert audit.read_bytes() == audit_after_save
+    assert all(path.read_bytes() == content for path, content in protected.items())
+
 
 
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:

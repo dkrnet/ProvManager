@@ -366,6 +366,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 # 19. Settings and Audit
 
 - Verify host checkpoint previews show only the selected host's DHCP reservation and inventory entry. Verify method and role denial, stale review rejection, private storage and audit records, no writes to the host catalog or live files, and review of saved outputs after the current host changes. Verify that a checkpoint cannot be opened under another host.
+- Verify checkpoint restore preview retains current settings of other hosts, identifies owners of conflicting network values, enforces Apply permission, and leaves checkpoints, live files, the host catalog, and audit log unchanged.
 
 ## 19.1 Settings
 

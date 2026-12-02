@@ -3879,7 +3879,7 @@ class DeploymentFile:
     locator: Optional[str]
 
 
-def _deployment_plan(config, selected, catalogs, findings) -> List[DeploymentFile]:
+def _deployment_plan(config, selected, catalogs, findings, *, saved_host_outputs=None) -> List[DeploymentFile]:
     host_id = selected["id"]
     rows = []
     for kind, label, target, enabled in (
@@ -3895,6 +3895,8 @@ def _deployment_plan(config, selected, catalogs, findings) -> List[DeploymentFil
         try:
             if kind in ("boot", "kickstart"):
                 target, locator, content = _host_file_candidate(config, kind, host_id, catalogs, findings)
+                if saved_host_outputs is not None:
+                    content = saved_host_outputs[kind]
             elif kind == "dhcp":
                 target = _dhcp_include_target(config)
                 content = _dhcp_candidate(catalogs, findings)
@@ -4045,6 +4047,101 @@ def _checkpoint_token(secret, identity, host_id, settings, outputs):
     return _host_edit_token(secret, identity.username, host_id, _host_catalog_revision(snapshot), "checkpoint_save")
 
 
+def _checkpoint_restore_conflicts(config, selected, hosts):
+    nic = _host_interface(selected, selected.get("provisioning_interface"))
+    hostname = str(selected.get("hostname") or "").rstrip(".").casefold()
+    kickstart = _kickstart_publish_target(selected, config)
+    conflicts = []
+    for other in hosts:
+        if other["id"] == selected["id"] or other.get("enabled", True) is False or other.get("provisioning_state") in ("disabled", "retired"):
+            continue
+        owner = f'{other.get("hostname") or other["id"]} ({other["id"]})'
+        if hostname and hostname == str(other.get("hostname") or "").rstrip(".").casefold():
+            conflicts.append(f"Hostname {hostname} is used by {owner}.")
+        if kickstart and kickstart == _kickstart_publish_target(other, config):
+            conflicts.append(f"Kickstart destination {kickstart} is used by {owner}.")
+        interfaces = other.get("interfaces")
+        if not isinstance(interfaces, dict):
+            continue
+        for field, label in (("ipv4_address", "Provisioning IPv4 address"), ("mac_address", "Provisioning MAC address")):
+            value = _interface_value(nic, field)
+            if value and any(_interface_value(_host_interface(other, name), field) == value for name in interfaces):
+                conflicts.append(f"{label} {value} is used by {owner}.")
+    return conflicts
+
+
+def _checkpoint_restore_plan(config, current, catalogs, saved):
+    try:
+        selected = yaml.safe_load(saved["settings"])
+        if not isinstance(selected, dict) or selected.get("id") != current["id"]:
+            raise CatalogError("The checkpoint does not contain settings for this host.")
+        _checkpoint_settings(selected)
+        hosts = [selected if host["id"] == current["id"] else host for host in catalogs["hosts"]]
+        proposed = yaml.safe_dump({"schema_version": 1, "records": hosts}, sort_keys=False, allow_unicode=True)
+    except (yaml.YAMLError, RecursionError) as error:
+        raise CatalogError("The saved host settings are invalid.") from error
+    proposed_catalogs, findings = _validated_catalog_snapshot(config, host_payload=proposed.encode("utf-8"))
+    conflicts = _checkpoint_restore_conflicts(config, selected, hosts)
+    conflicts.extend(
+        finding.message for finding in findings if finding.severity == "error"
+        and (not finding.catalog or (finding.catalog == "hosts" and finding.record_id == current["id"]))
+    )
+    if conflicts:
+        return selected, [], list(dict.fromkeys(conflicts))
+    outputs = saved["outputs"]
+    plan = _deployment_plan(config, selected, proposed_catalogs, findings, saved_host_outputs={
+        "boot": outputs["UEFI boot"].encode("utf-8"),
+        "kickstart": outputs["Kickstart"].encode("utf-8"),
+    })
+    return selected, plan, []
+
+
+def _checkpoint_restore_preview(config, current, catalogs, saved):
+    title = "<h3>Restore preview</h3>"
+    try:
+        selected, plan, conflicts = _checkpoint_restore_plan(config, current, catalogs, saved)
+    except CatalogError as error:
+        return title + f'<p role="alert">{html.escape(str(error))}</p>'
+    if conflicts:
+        rows = "".join(f"<li>{html.escape(conflict)}</li>" for conflict in conflicts)
+        return (
+            title + '<p role="alert">Restore is blocked. Resolve these conflicts before applying.</p>'
+            f"<ul>{rows}</ul>"
+            "<p>If the host settings need to change, preview the revised configuration and save it as a new checkpoint.</p>"
+        )
+    changed_fields = sorted(str(key) for key in set(current) | set(selected) if current.get(key) != selected.get(key))
+    settings = (
+        f'<p>Host settings that would change: {html.escape(", ".join(changed_fields))}.</p>'
+        if changed_fields else "<p>The host settings already match this checkpoint.</p>"
+    )
+    rows = []
+    details = []
+    for row in plan:
+        target = html.escape(row.target or "Unavailable")
+        explanation = row.explanation
+        if row.status in ("Needs update", "New file") and not row.enabled:
+            explanation = "Publishing is disabled for this output."
+        changes = f"<br><small>{html.escape(explanation)}</small>" if explanation else ""
+        rows.append(
+            f'<tr><th scope="row">{row.label}</th><td><code>{target}</code></td><td>{row.status}{changes}</td></tr>'
+        )
+        if row.content is not None and row.kind in ("dhcp", "inventory"):
+            text = html.escape(row.content.decode("utf-8"))
+            details.append(f"<details><summary>Proposed {row.label}</summary><pre>{text}</pre></details>")
+    paths = []
+    for label, target_for in (("UEFI boot", _boot_publish_target), ("Kickstart", _kickstart_publish_target)):
+        old, new = target_for(current, config), target_for(selected, config)
+        if old and new and old != new:
+            paths.append(f"<li>{label} destination changes from <code>{html.escape(old)}</code> to <code>{html.escape(new)}</code>.</li>")
+    path_notice = f'<ul>{"".join(paths)}</ul>' if paths else ""
+    return (
+        title + settings + path_notice
+        + '<p>DHCP and Ansible outputs use the saved host settings and the current settings for all other hosts.</p>'
+        + '<table><thead><tr><th scope="col">Output</th><th scope="col">Destination</th><th scope="col">Status</th>'
+        + f'</tr></thead><tbody>{"".join(rows)}</tbody></table>{"".join(details)}'
+    )
+
+
 def _host_checkpoints(config, host, catalogs, findings, identity, secret, params):
     host_id = host["id"]
     base = urlencode({"action": "host_view", "id": host_id})
@@ -4094,6 +4191,12 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             content += '<details><summary>Saved host settings</summary>'
             content += f'<pre>{html.escape(saved["settings"])}</pre></details>'
             content += _checkpoint_preview(saved["outputs"], {})
+            if "apply" in identity.capabilities:
+                if _query_value(params, "checkpoint_restore") == "1":
+                    content += _checkpoint_restore_preview(config, host, catalogs, saved)
+                else:
+                    query = html.escape(base + "&checkpoint=" + revision + "&checkpoint_restore=1")
+                    content += f'<p><a href="?{query}#configuration-checkpoints">Preview restore</a></p>'
     history = []
     unreadable = False
     try:
