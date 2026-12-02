@@ -981,7 +981,11 @@ def test_coordinated_deployment_stages_applies_and_rolls_back(tmp_path: Path, mo
     preview = request(preview_action)
     assert b"host build.example {" in preview.body and b"builders:" in preview.body
     assert b"other.example" not in preview.body
-    assert b"Save checkpoint" not in request(preview_action, identity=viewer).body
+    assert re.search('Retire host</a> · <a href="[^"]+">Validate host</a></p>'.encode(), preview.body)
+    viewer_preview = request(preview_action, identity=viewer).body
+    assert b">Validate host</a>" in viewer_preview
+    assert b">Retire host</a>" not in viewer_preview
+    assert b"Save checkpoint" not in viewer_preview
     assert audit.read_bytes() == audit_before
 
     def checkpoint_form(page, name):

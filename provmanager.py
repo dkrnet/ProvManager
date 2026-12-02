@@ -6252,30 +6252,40 @@ def dispatch(
             and _query_value(params, "result") == "boot_published"
         ):
             detail = '<p role="status">UEFI boot configuration published successfully.</p>' + detail
-        if catalog_action == "hosts" and "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
-            edit_query = urlencode({"action": "host_edit", "id": record_id})
-            clone_query = urlencode({"action": "host_clone", "id": record_id})
-            retired = record.get("provisioning_state") == "retired"
-            lifecycle_query = urlencode({"action": "host_restore" if retired else "host_retire", "id": record_id})
-            detail = '<p><a href="?{}">Edit host</a> · <a href="?{}">Clone host</a> · <a href="?{}">{}</a></p>'.format(
-                html.escape(edit_query, quote=True), html.escape(clone_query, quote=True),
-                html.escape(lifecycle_query, quote=True), "Restore host" if retired else "Retire host",
-            ) + detail
-            result = _query_value(params, "result")
-            if result == "retired" and retired:
-                detail = '<p role="status">Host retired.</p>' + detail
-            elif result == "restored" and record.get("provisioning_state") == "unconfigured" and record.get("enabled") is False:
-                detail = '<p role="status">Host restored. Enable it when it is ready for provisioning.</p>' + detail
+        if catalog_action == "hosts":
+            actions = []
+            notice = ""
+            if "hosts_write" in identity.capabilities and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32:
+                retired = record.get("provisioning_state") == "retired"
+                for action_name, label in (
+                    ("host_edit", "Edit host"),
+                    ("host_clone", "Clone host"),
+                    ("host_restore" if retired else "host_retire", "Restore host" if retired else "Retire host"),
+                ):
+                    query = html.escape(urlencode({"action": action_name, "id": record_id}), quote=True)
+                    actions.append(f'<a href="?{query}">{label}</a>')
+                result = _query_value(params, "result")
+                if result == "retired" and retired:
+                    notice = '<p role="status">Host retired.</p>'
+                elif result == "restored" and record.get("provisioning_state") == "unconfigured" and record.get("enabled") is False:
+                    notice = '<p role="status">Host restored. Enable it when it is ready for provisioning.</p>'
+            if can_validate:
+                query = html.escape(urlencode({"action": "validate", **_validation_scope("hosts", record_id)}), quote=True)
+                actions.append(f'<a href="?{query}">Validate host</a>')
+            if actions:
+                detail = notice + f'<p>{" · ".join(actions)}</p>' + detail
         if can_validate:
-            if catalog_action == "hosts" and "catalogs_read" in identity.capabilities:
-                detail += _host_checkpoints(
-                    active, record, catalogs, findings, identity,
-                    environ.get("PROVMANAGER_CSRF_SECRET", ""), params,
+            if catalog_action == "hosts":
+                if "catalogs_read" in identity.capabilities:
+                    detail += _host_checkpoints(
+                        active, record, catalogs, findings, identity,
+                        environ.get("PROVMANAGER_CSRF_SECRET", ""), params,
+                    )
+            else:
+                query = urlencode({"action": "validate", **_validation_scope(catalog_action, record_id)})
+                detail += '<p><a href="?{}">Validate this {}</a></p>'.format(
+                    html.escape(query, quote=True), html.escape(singular_title.lower())
                 )
-            query = urlencode({"action": "validate", **_validation_scope(catalog_action, record_id)})
-            detail += '<p><a href="?{}">Validate this {}</a></p>'.format(
-                html.escape(query, quote=True), html.escape(singular_title.lower())
-            )
             record_findings = [
                 finding for finding in findings
                 if finding.catalog == catalog_action and finding.record_id == record_id
