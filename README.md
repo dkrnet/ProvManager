@@ -476,6 +476,13 @@ python3 -m venv .venv
    SetEnv PROVMANAGER_CSRF_SECRET "paste-generated-value-here"
    ```
 
+   On an SELinux-enforcing RHEL 9 host using Apache PAM authentication,
+   enable the SELinux boolean that permits Apache to use PAM:
+
+   ```sh
+   sudo setsebool -P httpd_mod_auth_pam on
+   ```
+
    Keep the secret outside Git and the web root. Run
    `sudo apachectl configtest`, then reload Apache if the check passes.
 5. **Provision write access for the features you use.** Give the CGI account
