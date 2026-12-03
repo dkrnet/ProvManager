@@ -36,4 +36,4 @@ allow httpd_sys_script_t httpd_sys_rw_content_t:file {
 };
 
 allow dhcpd_t provmanager_dhcp_include_t:dir { getattr search };
-allow dhcpd_t provmanager_dhcp_include_t:file { getattr open read };
+allow dhcpd_t provmanager_dhcp_include_t:file { getattr open read map };
