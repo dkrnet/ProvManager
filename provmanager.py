@@ -2947,7 +2947,9 @@ def _validation_scope(catalog: str, record_id: str) -> Dict[str, str]:
 
 def _host_list_record(record: Dict[str, Any]) -> Dict[str, Any]:
     if "interfaces" not in record:
-        return record
+        addresses = record.get("mac_addresses")
+        address = _normalize_mac(addresses[0]) if isinstance(addresses, list) and len(addresses) == 1 else None
+        return {**record, "mac_addresses": address}
     interface = _host_interface(record, record.get("provisioning_interface"))
     return {
         **record,
@@ -2984,7 +2986,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
     if action == "hosts":
         records = [_host_list_record(record) for record in _filter_hosts(records, filters, filter_catalogs.get("templates", []))]
     reference_names = {}
-    column_labels = {}
+    column_labels = {"mac_addresses": "MAC Address"} if action == "hosts" else {}
     if action == "templates":
         column_labels = {"installer_id": "Installer", "role_ids": "Ansible Roles"}
         reference_names = {

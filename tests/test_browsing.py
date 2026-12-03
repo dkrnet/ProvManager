@@ -116,6 +116,8 @@ def test_hosts_list_uses_provisioning_interface_addresses(tmp_path: Path) -> Non
         "  - {id: b, hostname: beta.example, ipv4_address: 192.0.2.10, mac_addresses: ['02:00:00:00:00:01']}\n",
     )
     body = _request(config, "sort=ipv4_address").body
+    assert b">MAC Address</a>" in body
+    assert b"02:00:00:00:00:03" not in body
     assert body.index(b"beta.example") < body.index(b"alpha.example")
     assert b"<td>192.0.2.20</td><td>02:00:00:00:00:02</td>" in body
     assert b"<td>192.0.2.10</td><td>02:00:00:00:00:01</td>" in body
