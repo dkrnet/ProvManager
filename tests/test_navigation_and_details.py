@@ -1737,19 +1737,19 @@ def test_list_name_links_to_stable_record_id(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("catalog, kind, name, first_fields, grouped_fields", [
-    ("hosts", "host", "hostname", ["ID", "Hostname", "Description"],
+    ("hosts", "host", "hostname", ["ID", "Hostname", "Description", "Enabled"],
      ["Role Ids", "Inventory Groups", "Inventory Variables"]),
-    ("installers", "installer", "name", ["ID", "Name", "Description", "Source Type"],
+    ("installers", "installer", "name", ["ID", "Name", "Description", "Enabled", "Source Type"],
      ["Kernel Path", "Initrd Path", "Efi Path"]),
-    ("roles", "role", "name", ["ID", "Name", "Description", "Type"],
+    ("roles", "role", "name", ["ID", "Name", "Description", "Enabled", "Type"],
      ["Allowed Variables", "Required Variables", "Variable Defaults"]),
-    ("templates", "template", "name", ["ID", "Name", "Description", "Template Type"],
+    ("templates", "template", "name", ["ID", "Name", "Description", "Enabled", "Template Type"],
      ["Allowed Variables", "Required Variables", "Variable Defaults"]),
 ])
 def test_detail_fields_follow_catalog_order(tmp_path, catalog, kind, name, first_fields, grouped_fields):
     config = _config(tmp_path)
     fields = {"id": "record", name: "demo", "created_by": "admin", "custom_field": "preserved"}
-    fields.update({label.lower().replace(" ", "_"): "value" for label in [*first_fields[3:], *grouped_fields]})
+    fields.update({label.lower().replace(" ", "_"): "value" for label in [*first_fields[4:], *grouped_fields]})
     Path(getattr(config, f"{catalog}_file")).write_text(
         provmanager.yaml.safe_dump({"schema_version": 1, "records": [fields]}), encoding="utf-8"
     )

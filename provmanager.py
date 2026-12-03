@@ -3181,22 +3181,22 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
 
 CATALOG_DETAIL_FIELDS = {
     "hosts": (
-        "enabled", "provisioning_state", "installer_id", "boot_template_id", "kickstart_template_id",
+        "provisioning_state", "installer_id", "boot_template_id", "kickstart_template_id",
         "provisioning_interface", "interfaces", "network_interfaces", "network", "mac_addresses",
         "ipv4_address", "ipv6_address", "role_ids", "inventory_groups", "inventory_variables",
         "variables", "tags",
     ),
     "installers": (
         "os_family", "os_version", "architecture", "boot_modes", "source_path", "iso_path",
-        "kernel_path", "initrd_path", "efi_path", "kickstart_path", "stage2_path", "enabled", "retired",
+        "kernel_path", "initrd_path", "efi_path", "kickstart_path", "stage2_path", "retired",
     ),
     "roles": (
         "role_path", "version", "metadata", "allowed_variables", "required_variables", "variable_defaults",
-        "enabled", "retired",
+        "retired",
     ),
     "templates": (
         "content_path", "installer_id", "role_ids", "allowed_variables", "required_variables",
-        "variable_defaults", "enabled", "retired",
+        "variable_defaults", "retired",
     ),
 }
 
@@ -3208,15 +3208,15 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
         record = {"interfaces": None, **record}
     name_field = "hostname" if catalog_action == "hosts" else "name"
     type_field = {"installers": "source_type", "templates": "template_type"}.get(catalog_action, "type")
-    first = ("id", name_field, "description", type_field)
+    first = ("id", name_field, "description", "enabled", type_field)
     last = ("created_at", "created_by", "updated_at", "updated_by")
     grouped = CATALOG_DETAIL_FIELDS[catalog_action]
     extra = sorted(set(record).difference(first, grouped, last), key=str)
-    always_shown = {"id", name_field, "description", "updated_at", "updated_by"}
+    always_shown = {"id", name_field, "description", "enabled", "updated_at", "updated_by"}
     for key in (*first, *grouped, *extra, *last):
         if key not in record and key not in always_shown:
             continue
-        value = record.get(key)
+        value = record.get(key, True) if key == "enabled" else record.get(key)
         if key == "network_interfaces" and isinstance(aliases, dict):
             continue
         reference = _reference_value(key, value, catalogs)
