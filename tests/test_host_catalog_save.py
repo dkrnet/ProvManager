@@ -143,9 +143,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert form.status == "200 OK"
     assert b"private-value" not in form.body
     variable_field = form.body.split(b'name="variables"', 1)[1].split(b"</textarea>", 1)[0]
-    assert b'&quot;site_name&quot;: &quot;&lt;REPLACE WITH A VALUE&gt;&quot;' in variable_field
+    assert b'site_name=&quot;&lt;REPLACE WITH A VALUE&gt;&quot;' in variable_field
     assert b"mirror_count" not in variable_field and b"hostname" not in variable_field
-    assert b'&quot;notes&quot;: &quot;&lt;REPLACE WITH A VALUE&gt;&quot;' in variable_field
+    assert b'notes=&quot;&lt;REPLACE WITH A VALUE&gt;&quot;' in variable_field
     assert b"extra" not in variable_field
     assert b'<option value="image">Image</option>' in form.body
     assert b'<option value="disabled"' not in form.body
@@ -188,7 +188,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
               "provisioning_interface": "eno2", "provisioning_state": "ready",
               "nic.eno1.network_names": "provisioning, management", "nic.eno2.network_names": "storage",
-              "variables": '{"site_name": "lab", "notes": "test"}',
+              "variables": 'site_name=lab\nnotes=test',
               "nic.eno2.ipv4_address": "192.0.2.20", "nic.eno2.ipv4_netmask": "255.255.255.0"}
     body = urlencode(fields, doseq=True).encode()
     assert request("host_update").status.startswith("405")
@@ -198,11 +198,11 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert hosts.read_bytes() == original
     audit.touch()
     placeholder = request("host_update", "POST", urlencode(
-        {**fields, "variables": '{"site_name": "<REPLACE WITH A VALUE>"}'}, doseq=True,
+        {**fields, "variables": 'site_name=<REPLACE WITH A VALUE>'}, doseq=True,
     ).encode())
     assert b"Replace the template variable placeholders before saving." in placeholder.body
     assert hosts.read_bytes() == original and audit.read_bytes() == b""
-    missing = request("host_update", "POST", urlencode({**fields, "variables": "{}"}, doseq=True).encode())
+    missing = request("host_update", "POST", urlencode({**fields, "variables": ""}, doseq=True).encode())
     assert b"Missing required template variables: notes, site_name." in missing.body
     assert b"Value required: notes, site_name</li>" in missing.body
     assert b"Has a default: mirror_count</li>" in missing.body
@@ -293,7 +293,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     create_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', create_form.body)[1].decode()
     create_fields = {
         "revision": _host_catalog_revision(hosts.read_bytes()), "csrf": create_token,
-        "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true", "variables": "{}",
+        "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true", "variables": "",
         "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "", "provisioning_state": "",
         "new_nic.network_names": "provisioning, backup, monitoring", "new_nic.name": "eno1",
         "new_nic.mac_address": "02:00:00:00:00:04",
@@ -324,7 +324,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'name="hostname" value=""' in clone_form.body
     assert b'02:00:00:00:00:01' not in clone_form.body and b"private-value" not in clone_form.body
     assert b'<option value="ks" selected>Setup</option>' in clone_form.body
-    assert b'&quot;site_name&quot;: &quot;lab&quot;' in clone_form.body
+    assert b'site_name=&quot;lab&quot;' in clone_form.body
     assert request("host_clone", record_id="missing").status.startswith("404")
     assert request("host_clone_submit").status.startswith("405")
     assert request("host_clone", identity=replace(editor, capabilities=frozenset({"hosts_read"}))).status.startswith("403")
@@ -334,7 +334,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "csrf": re.search(rb'name="csrf" value="([0-9a-f]+)"', clone_form.body)[1].decode(),
         "hostname": "clone.example",
         "kickstart_template_id": "ks",
-        "variables": '{"site_name": "lab", "notes": "test"}',
+        "variables": 'site_name=lab\nnotes=test',
         "new_nic.mac_address": "02:00:00:00:00:01",
         "new_nic.1.mac_address": "02:00:00:00:00:07",
     }

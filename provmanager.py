@@ -2020,27 +2020,7 @@ def _editable_template_variable(name: Any, value: Any, *, allow_dotted: bool = F
 
 
 def _parse_template_variables(text: str, *, allow_dotted: bool = False) -> dict:
-    def unique_pairs(pairs):
-        result = {}
-        for name, value in pairs:
-            if name in result:
-                raise ValueError("Duplicate variable")
-            result[name] = value
-        return result
-
-    try:
-        variables = json.loads(text.strip() or "{}", object_pairs_hook=unique_pairs)
-    except (ValueError, RecursionError):
-        raise CatalogError("Enter template variables as a JSON object with unique names.") from None
-    if not isinstance(variables, dict) or any(
-        not _editable_template_variable(name, value, allow_dotted=allow_dotted) for name, value in variables.items()
-    ):
-        raise CatalogError("Use valid, non-sensitive variable names with text, numbers, booleans, or null.")
-    return variables
-
-
-def _parse_template_defaults(text: str) -> dict:
-    defaults = {}
+    variables = {}
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
@@ -2048,18 +2028,22 @@ def _parse_template_defaults(text: str) -> dict:
         name, raw = name.strip(), raw.strip()
         if not separator:
             raise CatalogError(f"Enter one key=value pair per line. Line {number} is missing an equals sign.")
-        if name in defaults:
-            raise CatalogError(f"Duplicate variable default on line {number}.")
+        if name in variables:
+            raise CatalogError(f"Duplicate variable on line {number}.")
         try:
             value = json.loads(raw)
         except (ValueError, RecursionError):
             if raw.startswith('"'):
                 raise CatalogError(f"Invalid quoted text on line {number}.") from None
             value = raw
-        if not _editable_template_variable(name, value, allow_dotted=True):
+        if not _editable_template_variable(name, value, allow_dotted=allow_dotted):
             raise CatalogError(f"Use a valid, non-sensitive name and a scalar value on line {number}.")
-        defaults[name] = value
-    return defaults
+        variables[name] = value
+    return variables
+
+
+def _format_template_variables(variables):
+    return "\n".join(f"{key}={json.dumps(value, ensure_ascii=True)}" for key, value in variables.items())
 
 
 def _template_variable_from_form_fields(name: str) -> bool:
@@ -5491,11 +5475,10 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
                 raw = "\n".join(str(value) for value in raw)
             elif name == "variable_defaults":
                 defaults = raw if isinstance(raw, dict) else {}
-                raw = "\n".join(
-                    f"{key}={json.dumps(value, ensure_ascii=True)}"
-                    for key, value in defaults.items()
+                raw = _format_template_variables({
+                    key: value for key, value in defaults.items()
                     if _editable_template_variable(key, value, allow_dotted=True)
-                )
+                })
             value = html.escape(raw, quote=True) if isinstance(raw, str) else ""
             fields.append(f'<label for="{name}">{label}</label>')
             if name in {"description", "optional_variables", "required_variables", "variable_defaults"}:
@@ -5610,7 +5593,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
     defaults = {}
     if template:
         try:
-            defaults = _parse_template_defaults(values["variable_defaults"])
+            defaults = _parse_template_variables(values["variable_defaults"], allow_dotted=True)
         except CatalogError as error:
             return page(form(values, revision, str(error), role_ids=role_ids), "400 Bad Request")
     event_id = str(uuid.uuid4())
@@ -6023,7 +6006,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             } if isinstance(current_variables, dict) else {}
             for name in _missing_editable_template_variables(current_host, catalogs, config):
                 editable[name] = TEMPLATE_VALUE_PLACEHOLDER
-            variables_text = json.dumps(editable, indent=2, ensure_ascii=True)
+            variables_text = _format_template_variables(editable)
         selected_template_ids = [references.get(field) for field in HOST_TEMPLATE_TYPES]
         variable_notes = []
         for template in catalogs["templates"]:
@@ -6251,7 +6234,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<label for="hostname">Hostname</label><input id="hostname" name="hostname" value="{}" required autofocus>'
             '<label for="description">Description</label><textarea id="description" name="description">{}</textarea>'
             '<label for="tags">Tags <small>(one per line)</small></label><textarea id="tags" name="tags">{}</textarea>'
-            '<label for="template-variables">Template variables <small>(JSON object)</small></label>'
+            '<label for="template-variables">Template variables <small>(one key=value per line)</small></label>'
             '<textarea id="template-variables" name="variables" rows="6" spellcheck="false">{}</textarea>'
             '{}'
             '{}'
@@ -6463,7 +6446,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         template_variables.update(dict.fromkeys(error.names, TEMPLATE_VALUE_PLACEHOLDER))
         return page(form(hostname, description, tags, roles, references, revision,
                          str(error), interface_edits, new_nics, removed_nics,
-                         json.dumps(template_variables, indent=2)), "400 Bad Request")
+                         _format_template_variables(template_variables)), "400 Bad Request")
     except CatalogError as error:
         return page(form(hostname, description, tags, roles, references, revision,
                          str(error), interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
