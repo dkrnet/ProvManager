@@ -508,9 +508,11 @@ With no configured installer root, readable installer paths remain available for
 An inode has one SELinux type, so a boot file cannot be labeled as both
 `tftpdir_rw_t` and `httpd_sys_rw_content_t`. Keep the TFTP label and grant the
 confined ProvManager CGI domain access with the appropriate local policy. The
-repository provides [`provmanager-tftp-read.te.example`](provmanager-tftp-read.te.example)
-for read-only deployments and [`provmanager-tftp.te.example`](provmanager-tftp.te.example)
-for publishing deployments. Both use the common `httpd_sys_script_t` CGI domain.
+repository provides [`provmanager-tftp.te.example`](provmanager-tftp.te.example)
+for validation and UEFI boot publishing. It uses the common
+`httpd_sys_script_t` CGI domain. For validation-only use, omit the write
+permissions from the allow rules in a site-owned copy. Limit ordinary
+filesystem write permissions to the intended publishing directory.
 
 First reproduce the denial and inspect its source and target contexts:
 
@@ -528,17 +530,6 @@ Install the policy build tools, then compile and install the example:
 
 ```sh
 sudo dnf install checkpolicy selinux-policy-devel policycoreutils-python-utils
-cp provmanager-tftp-read.te.example provmanager_tftp_read.te
-checkmodule -M -m -o provmanager_tftp_read.mod provmanager_tftp_read.te
-semodule_package -o provmanager_tftp_read.pp -m provmanager_tftp_read.mod
-sudo semodule -i provmanager_tftp_read.pp
-```
-
-For UEFI boot publishing, use the publishing module instead. Its permissions
-apply to objects labeled `tftpdir_rw_t`. Limit ordinary filesystem write
-permissions for the CGI account to the intended publishing directory.
-
-```sh
 cp provmanager-tftp.te.example provmanager_tftp.te
 checkmodule -M -m -o provmanager_tftp.mod provmanager_tftp.te
 semodule_package -o provmanager_tftp.pp -m provmanager_tftp.mod
@@ -567,10 +558,8 @@ sudo ausearch -m AVC -ts recent
 To remove the local policy module:
 
 ```sh
-sudo semodule -r provmanager_tftp_read
+sudo semodule -r provmanager_tftp
 ```
-
-Use `sudo semodule -r provmanager_tftp` to remove the publishing module.
 
 ### Installer editing
 

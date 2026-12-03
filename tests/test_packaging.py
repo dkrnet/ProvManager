@@ -32,18 +32,19 @@ def test_apache_example_uses_isolated_login_and_scoped_session_settings() -> Non
     assert example.count("SessionMaxAge 28800") == 3
 
 
-def test_selinux_example_grants_only_read_access_to_tftp_content() -> None:
-    example = (ROOT / "provmanager-tftp-read.te.example").read_text(encoding="utf-8")
+def test_selinux_example_matches_documented_tftp_module() -> None:
+    example = (ROOT / "provmanager-tftp.te.example").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "allow httpd_sys_script_t tftpdir_rw_t:dir" in example
     assert "allow httpd_sys_script_t tftpdir_rw_t:file" in example
     assert "allow httpd_sys_script_t tftpdir_rw_t:lnk_file" in example
-    assert "module provmanager_tftp_read 1.0;" in example
-    assert "checkmodule -M -m -o provmanager_tftp_read.mod provmanager_tftp_read.te" in readme
-    assert "semodule_package -o provmanager_tftp_read.pp -m provmanager_tftp_read.mod" in readme
-    assert "sudo semodule -i provmanager_tftp_read.pp" in readme
-    for permission in ("create", "write", "append", "rename", "unlink"):
-        assert permission not in example
+    assert "module provmanager_tftp 1.0;" in example
+    assert "checkmodule -M -m -o provmanager_tftp.mod provmanager_tftp.te" in readme
+    assert "semodule_package -o provmanager_tftp.pp -m provmanager_tftp.mod" in readme
+    assert "sudo semodule -i provmanager_tftp.pp" in readme
+    assert "sudo semodule -r provmanager_tftp" in readme
+    for permission in ("create", "write", "rename", "link", "unlink"):
+        assert permission in example
 
 
 def test_build_stamps_copy_without_modifying_source(tmp_path: Path) -> None:
@@ -59,7 +60,6 @@ def test_build_stamps_copy_without_modifying_source(tmp_path: Path) -> None:
     assert "PROVMANAGER_VERSION = \"1.0.0-dev." in built
     assert (ROOT / "provmanager.py").read_bytes() == source_before
     assert (tmp_path / "output" / "provmanager-form-auth.conf.example").is_file()
-    assert (tmp_path / "output" / "provmanager-tftp-read.te.example").is_file()
     assert (tmp_path / "output" / "provmanager-tftp.te.example").is_file()
     assert (tmp_path / "output" / "provmanager-dhcp-include.te.example").is_file()
     assert "Built ProvManager" in result.stdout
