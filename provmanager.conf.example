@@ -10,7 +10,13 @@ AUDIT_LOG_FILE=/var/log/provmanager/audit.log
 INSTALLER_ROOTS=
 TFTP_ROOT=/var/lib/tftpboot/efi/
 DHCP_CONFIG_FILE=/etc/dhcp/dhcpd.conf
+DHCP_HOSTS_FILE=/etc/dhcp/provmanager-hosts.conf
+# Required for direct DHCP Apply. Set the absolute path to ISC dhcpd.
+DHCP_VALIDATOR_FILE=
+# Show file-save diagnostics and retain rejected DHCP configurations for troubleshooting.
+PUBLISH_VERBOSE=false
 KICKSTART_ROOT=/data/provisioning/kickstart/
+TEMPLATES_ROOT=/data/provisioning/templates/
 ANSIBLE_ROOT=/data/provisioning/ansible/
 INVENTORY_OUTPUT_FILE=/data/provisioning/ansible/inventory/hosts.yml
 GENERATED_OUTPUT_DIR=/data/provisioning/generated/
@@ -36,8 +42,12 @@ SEARCH_HISTORY_LIMIT=10
 MAX_DESCRIPTION_CHARS=65536
 MAX_TEMPLATE_BYTES=1048576
 
-# These gates remain non-operational in the read-only initial milestone even if
-# changed here. Apply, execution, service commands, and system writes are not
-# implemented until their privileged integration contracts are specified.
+# Enable direct replacement of the managed DHCP reservations include.
+ENABLE_DHCP_APPLY=false
+ENABLE_KICKSTART_PUBLISH=false
+ENABLE_BOOT_PUBLISH=false
+ENABLE_INVENTORY_PUBLISH=false
+
+# Execution and automatic service reload are unavailable in this version.
 ENABLE_PROVISIONING_EXECUTION=false
 ENABLE_SERVICE_RELOAD=false

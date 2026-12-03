@@ -2,7 +2,7 @@
 
 **ProvManager** is a lightweight, Python-based web application for managing Linux host and network provisioning. Designed for small, internal, and isolated computing environments, it provides a centralized interface for maintaining host definitions, operating-system installers, Ansible roles, and provisioning templates.
 
-> **Project status: Early development.** This README describes the intended application. Features and workflows documented below are requirements, not a claim that the application is already implemented or ready for production.
+Start with [First-run setup](#first-run-setup) to install ProvManager and choose which publishing workflows to enable.
 
 ## Goals
 
@@ -11,15 +11,15 @@ ProvManager is designed to make host provisioning easier to administer without r
 - A straightforward browser interface deployed as a Python CGI application.
 - Canonical, human-inspectable YAML records.
 - Operating-system group–based permissions.
-- Clear separation between editing records, previewing changes, staging output, applying configuration, and executing provisioning.
+- Clear separation between editing records, previewing changes, saving checkpoints, and applying configuration.
 - Auditable changes, safe file updates, and recovery from failed operations.
 - Compatibility with controlled or air-gapped environments.
 
-## Planned capabilities
+## Capabilities
 
 ### Host management
 
-Create, edit, clone, enable, disable, and retire host records. Host definitions include hostnames, MAC and IP addresses, installer and template references, ordered Ansible roles, variables, tags, and provisioning status. Lists will support searching, filtering, sorting, and pagination.
+Create, edit, clone, enable, disable, and retire host records. Host definitions include hostnames, MAC and IP addresses, installer and template references, ordered Ansible roles, variables, tags, and provisioning status. Lists support searching, filtering, sorting, and pagination.
 
 ### Operating-system installers
 
@@ -39,11 +39,11 @@ Provisioning is organized into separate stages:
 
 1. **Validate** host and catalog data, references, boot sources, and template inputs.
 2. **Preview** the proposed inventory, DHCP, boot, and Kickstart content without applying changes.
-3. **Generate/stage** validated artifacts with a revision manifest.
-4. **Apply** a selected staged revision after confirmation, backups, and revalidation.
-5. **Execute** an explicitly authorized provisioning or Ansible operation, if execution is enabled.
+3. **Save a checkpoint** for the host's validated settings and outputs.
+4. **Apply** a saved checkpoint after confirmation, backups, and revalidation.
+5. **Run Ansible manually** using the published inventory. In-app job submission, execution, and tracking are planned for a future release.
 
-Apply and execution are separate, permission-controlled operations. Service reloads and provisioning execution are disabled by default. Failures are to be reported accurately, with rollback attempted where practical.
+Apply requires explicit permission and confirmation. DHCP service reload is manual.
 
 ## Access control
 
@@ -53,7 +53,7 @@ Authentication is delegated to the HTTP authentication layer, which passes the a
 | --- | --- | --- |
 | `pm_admins` | Application Admin | Full record and operational settings management; authorized provisioning operations; audit access |
 | `pm_auditors` | Application Auditor | Read-only access to records, operational settings, and audit data |
-| `pm_prvadmins` | Provisioning Admin | Manage records and run authorized generation, apply, and execution workflows; read settings |
+| `pm_prvadmins` | Provisioning Admin | Manage records, save checkpoints, and apply configuration; read settings |
 | `pm_prvusers` | Provisioning User | Manage hosts; view catalogs; preview configurations and inventory |
 | `pm_viewers` | Provisioning Viewer | Read-only access to provisioning records and permitted non-sensitive previews |
 
@@ -69,7 +69,7 @@ Every protected action must enforce permissions on the server, including request
 - **Interface:** Server-rendered HTML/CSS with limited JavaScript.
 - **License:** GNU Affero General Public License version 3 only (`AGPL-3.0-only`).
 
-Python 3.13 is not part of the initial supported runtime range because the standard-library `cgi` module was removed in that version. Dependencies for YAML and optional Markdown rendering will be documented with the implementation.
+Python 3.13 is not part of the initial supported runtime range because the standard-library `cgi` module was removed in that version. See [Dependencies and local tests](#dependencies-and-local-tests) for runtime packages.
 
 ## Default filesystem layout
 
@@ -80,18 +80,303 @@ Python 3.13 is not part of the initial supported runtime range because the stand
 | Installer catalog | `/data/provisioning/installers.yaml` |
 | Ansible role catalog | `/data/provisioning/roles.yaml` |
 | Template catalog | `/data/provisioning/templates.yaml` |
-| Kickstart content | `/data/provisioning/kickstart/` |
+| Boot and Kickstart template sources | `/data/provisioning/templates/` |
+| Published Kickstart files | `/data/provisioning/kickstart/` |
 | Ansible content | `/data/provisioning/ansible/` |
 | Generated inventory | `/data/provisioning/ansible/inventory/hosts.yml` |
-| Generated/staged artifacts | `/data/provisioning/generated/` |
+| Private configuration checkpoints | `/data/provisioning/generated/` |
 | Lock files | `/data/provisioning/locks/` |
 | Backups | `/data/provisioning/backups/` |
 | Per-user preferences | `/data/provisioning/user-config/` |
 | Audit log | `/var/log/provmanager/audit.log` |
 | EFI/TFTP root | `/var/lib/tftpboot/efi/` |
-| Managed DHCP configuration target | `/etc/dhcp/dhcpd.conf` |
+| Main DHCP configuration | `/etc/dhcp/dhcpd.conf` |
+| DHCP reservations file | `/etc/dhcp/provmanager-hosts.conf` |
+
+To use a custom banner, set `BANNER_FILE` to the image's browser URL, such as
+`/images/provmanager-banner.png` on the same Apache site or a full HTTPS URL.
+Set `BANNER_DIMENSIONS=750x50` for a 750 × 50 image. The custom image replaces
+the default gradient and title in the banner area.
+
+### Configure DHCP publishing
+
+DHCP preview shows the reservations and the one-time include line for the
+administrator to add at the end of the main ISC DHCP configuration. With the
+default paths, the line is `include "/etc/dhcp/provmanager-hosts.conf";`.
+Ensure the included file exists and is readable by DHCP before activating
+that configuration. ProvManager's preview leaves both files untouched.
+
+To enable DHCP updates, place the managed include in a
+dedicated directory where the Apache account can create and rename files, and
+point `DHCP_HOSTS_FILE` to it. Update the include line to match. Precreate the
+include with ownership, mode, and security labeling that allow Apache to replace
+it and ISC DHCP to read it. On SELinux systems, follow the
+[DHCP include labeling instructions](#selinux-access-to-the-managed-dhcp-include).
+Keep the main DHCP configuration in its administrator-owned directory.
+
+Set `ENABLE_DHCP_APPLY=true` and set `DHCP_VALIDATOR_FILE` to the absolute
+path of the installed ISC `dhcpd` executable. Configure the CSRF secret,
+writable `LOCK_DIR`, and audit log as for host editing. The CGI account needs
+permission to execute the validator and read the main DHCP configuration and
+any other include files. On SELinux systems, check the CGI domain for AVC
+denials if validation cannot run.
+
+As a Provisioning Admin or Application Admin, open **DHCP preview**, choose
+**Apply DHCP reservations**, then confirm. ProvManager tests a
+temporary copy of the full configuration with `dhcpd -t -cf`, substituting
+the proposed reservations for the single standalone `DHCP_HOSTS_FILE` include
+line. Use absolute paths for other includes so the test and service resolve
+them consistently. If validation fails or times out, the managed include
+stays in place. On success the previous include is backed up as
+`dhcp-reservations-*.bak` under `LOCK_DIR`. Reload the service manually.
+[ISC DHCP configuration test documentation](https://kb.isc.org/docs/isc-dhcp-44-manual-pages-dhcpd)
+
+`PUBLISH_VERBOSE` defaults to `false`. Set it to `true` in the site
+configuration to show the failed operation and operating-system error for
+file saves, including catalog edits, audit writes, and publishing. For DHCP
+validation failures, the error page also shows up to 8 KiB of combined
+validator output and the command to rerun the test. A rejected configuration
+and its proposed reservations are kept in a private `dhcp-validation-*`
+directory under `LOCK_DIR`. They may contain configuration text. Remove
+the specific diagnostic directory after use and set the option back to
+`false`.
+
+The review page shows the complete proposed include and summarizes additions,
+changes, and removals when the current include uses ProvManager's output format.
+If the contents already match, there is nothing to apply or back up.
 
 Paths and supported settings are governed by the application requirements and optional `KEY=value` site configuration. Writable directories and privileged integration paths must be provisioned by an administrator; browser requests must not silently create arbitrary privileged directories.
+
+### SELinux access to the managed DHCP include
+
+On an SELinux-enforcing host, set up this policy before enabling
+`ENABLE_DHCP_APPLY`. The CGI needs access to replace the managed include
+and to read the DHCP configuration used by the validator. ISC DHCP needs
+read access to the managed include. The example policy grants the named CGI
+domain access to DHCP configuration labeled `dhcp_etc_t` and gives both
+domains the appropriate access to the dedicated include type. Confirm
+separately that the CGI can execute the configured `DHCP_VALIDATOR_FILE`.
+
+Use a dedicated type for the managed include directory. ProvManager creates a
+temporary file in that directory and renames it over the old include. Label
+the directory and its contents so the replacement inherits the same type.
+[Red Hat file labeling documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/pdf/using_selinux/selinux-examples_getting-started-with-selinux)
+
+This example uses `/var/lib/provmanager-dhcp`, the CGI domain
+`httpd_sys_script_t`, and the ISC DHCP domain `dhcpd_t`. Confirm the domains
+on your host using `ps -eZ` or the `scontext` in an AVC denial before installing
+the [example policy](provmanager-dhcp-include.te.example).
+
+Build and install the policy, then label the precreated include directory.
+Use the same base name for the module and the compiler output file.
+
+```bash
+sudo dnf install checkpolicy selinux-policy-devel policycoreutils-python-utils
+cp provmanager-dhcp-include.te.example provmanager_dhcp_include.te
+checkmodule -M -m -o provmanager_dhcp_include.mod provmanager_dhcp_include.te
+semodule_package -o provmanager_dhcp_include.pp -m provmanager_dhcp_include.mod
+sudo semodule -i provmanager_dhcp_include.pp
+sudo semanage fcontext -a -t provmanager_dhcp_include_t '/var/lib/provmanager-dhcp(/.*)?'
+sudo restorecon -Rv /var/lib/provmanager-dhcp
+```
+
+Set `DHCP_HOSTS_FILE=/var/lib/provmanager-dhcp/provmanager-hosts.conf` and update
+the include line in `dhcpd.conf` to match. Keep other files, including the main
+DHCP configuration, outside this label rule. Set ordinary ownership and
+permissions separately so Apache can replace the include and DHCP can read it.
+
+After applying from the CGI, use `ls -Zd /var/lib/provmanager-dhcp
+/var/lib/provmanager-dhcp/provmanager-hosts.conf` to check both labels. Reload
+DHCP manually. If either service encounters a
+denial, inspect `sudo ausearch -m AVC,USER_AVC -ts recent -i` for its source
+domain, the target type, and the denied permission.
+
+### Publish a per-host Kickstart file
+
+Set `ENABLE_KICKSTART_PUBLISH=true` in the site configuration. Give the CGI
+account permission to create, link, and rename files in `KICKSTART_ROOT`,
+and to write to `LOCK_DIR`, the audit log, and a private `BACKUP_DIR` outside
+the Kickstart root. On SELinux systems, verify that replacements inherit a
+label that the file-serving process can read. New files use mode `0640`.
+
+With Apply permission, open Host Details for an enabled **Ready** or
+**Staged** host and select **Review Kickstart publishing**. Verify the proposed content, local target
+`KICKSTART_ROOT/<short_hostname>.cfg`, and installer retrieval location, then
+confirm. For HTTP(S) retrieval, configure the web server to serve the local
+target at that URL. The installer retrieval setting controls what the
+installer sees. The configured Kickstart root controls where ProvManager writes.
+
+Publishing checks catalog readiness and template rendering. Full Anaconda
+syntax validation and retrieval checks are outside this step. Replacements
+save the previous file and a manifest under `BACKUP_DIR`. Archive older
+backups after ten replacements for the same target to make room for the next
+one.
+
+### Publish a per-host UEFI GRUB configuration
+
+Set `ENABLE_BOOT_PUBLISH=true` and give the CGI account permission to create,
+link, and rename files in `TFTP_ROOT`. Use a private `BACKUP_DIR` outside the
+Kickstart and TFTP roots. On SELinux systems, install the
+[TFTP publishing policy](#selinux-access-to-tftp-boot-files).
+New boot files use mode `0644`. Republishing an existing boot file adds
+read permission for others if needed, even when the rendered content is
+identical.
+
+With Apply permission, open Host Details for an enabled **Ready** or
+**Staged** host and select **Review UEFI boot publishing**. A host
+whose provisioning interface has MAC address `bc:24:11:60:b4:cc` publishes
+to `TFTP_ROOT/grub.cfg-01-bc-24-11-60-b4-cc`. Review the target and rendered
+content, then confirm. Existing files are backed up before replacement.
+
+### Retire or restore catalog records
+
+Each catalog list has a collapsed section below the regular table for its
+retired records. Expand it to open a retired record.
+
+Open an installer, Ansible role, or template and select **Retire** to archive
+the record. Current host and template references, including references from
+disabled records, must be resolved first. ProvManager also checks references
+recorded for the latest published boot and Kickstart files that still match
+what was published. The detail page shows these in **Published references**.
+
+**Restore** makes the record editable and leaves it disabled until you
+enable it. Retire and Restore preserve the record's ID and source files and
+are recorded in the audit log.
+
+### Save a host configuration checkpoint
+
+Open a host's details and select **Create checkpoint** under
+**Configuration checkpoints**. The preview shows the rendered UEFI boot and
+Kickstart files, the host's DHCP reservation, and its Ansible inventory entry
+with group memberships. If all four outputs are available, users with
+Generate permission can enter a name and optional description and select
+**Save checkpoint**.
+
+When editing a host without a checkpoint that matches its current configuration,
+**Save** first creates a **Before host edit** checkpoint if the original
+configuration is ready and you have Generate permission. To proceed without
+one, explicitly select **Save without checkpointing the current configuration**.
+If a required checkpoint cannot be saved, the host edit is blocked.
+
+Open any saved set from **Checkpoint history** on the host. Use **Rename checkpoint**
+to change its display name. Its ID, saved settings, and outputs are preserved.
+The checkpoint page shows the
+saved outputs and host settings even after the current settings change. The
+CGI account needs write access to the private `GENERATED_OUTPUT_DIR`, the
+configured lock directory, and the audit log. Saving a checkpoint leaves the
+host catalog and published files untouched.
+
+Users with Apply and host write permissions can apply a saved checkpoint.
+Select **Preview restore** first. The preview lists host fields and file destinations that would
+change. It shows the full proposed DHCP reservations and Ansible inventory
+using the saved settings for this host and the current settings for every
+other host. Conflicts identify the value and the host that uses it. If
+resolving a conflict requires different host settings, open the saved set
+and select **Clone checkpoint**. Edit the saved host settings in YAML, enter
+a new name, and select **Preview cloned configuration**. Once the checks pass, select
+**Save as new checkpoint**. The new checkpoint links back to its source.
+The draft and save leave the original checkpoint, host catalog, and
+published files untouched. Restore preview is read-only.
+
+Select **Apply checkpoint** to restore the saved host settings and publish
+the affected outputs. Enable publishing for each output that will change.
+The CGI account needs permission to replace the host catalog and changed
+outputs, and to write to `BACKUP_DIR`, `LOCK_DIR`, the generated-output
+directory, and the audit log. ProvManager rechecks the preview, validates
+changed DHCP reservations, and backs up each existing file it will replace.
+If a write fails, it attempts to roll back all attempted file changes.
+Reload the DHCP service manually after a reservation change. If the host
+changes a boot or Kickstart destination, earlier files at other paths remain
+available for an administrator to review.
+
+If an apply is interrupted, **Operations** shows the destinations and backup
+paths. Verify and reconcile the host catalog and published files before
+removing `checkpoint-restore-pending.json` from `GENERATED_OUTPUT_DIR`.
+ProvManager blocks another checkpoint apply while that record exists.
+
+
+### Check provisioning status
+
+After signing in, users with Operations access land on **Operations**.
+Other users land on **Hosts**.
+
+**Operations** puts items that need attention at the top. **Catalog validation**
+shows each catalog's status and links to its findings. **Host readiness**
+counts hosts by provisioning state, with separate counts for disabled hosts
+and hosts with validation errors.
+
+With Apply permission, **Shared Configurations** compares DHCP reservations and the
+full Ansible inventory on disk with the output ProvManager would publish.
+Each reports **Current**, **Update required**, or **Unable to check**. Reload
+the DHCP service manually after changing reservations.
+
+**Recent checkpoint activity** shows the last five successful restores and
+flags interrupted checkpoint applies.
+
+Administrators with Apply permission can view **Published host files** on the
+**Operations** page. The table shows the most recent recorded Kickstart and
+UEFI boot publication per host, including its path, status, and timestamp.
+ProvManager compares the recorded revision with the currently rendered output
+and checks whether the file on disk is present and matches.
+Use the publishing review links on Operations or the host detail page to
+publish output from the current settings and templates. A checkpoint restore
+preview compares against the saved checkpoint.
+
+Publication records are private JSON files under `LOCK_DIR`. When a file
+already matches the proposed output, confirming the publishing review
+records it without rewriting it. If a hostname or MAC change gives the file a new path, publishing
+to the new path leaves the old file in place for the administrator to review.
+
+### Publish the Ansible inventory
+
+Set `ENABLE_INVENTORY_PUBLISH=true` and point `INVENTORY_OUTPUT_FILE` to a
+dedicated inventory file under `ANSIBLE_ROOT`. Give the CGI account permission
+to create, link, and rename files in that directory and to write to
+`LOCK_DIR`, `BACKUP_DIR`, and the audit log. New inventory files use mode
+`0640`. Existing file modes are preserved.
+
+From **Ansible Roles → Inventory preview**, select **Review full inventory
+for publishing**. Review the complete YAML and confirm. Preview filters
+do not affect what is published. Publishing blocks sensitive inventory
+variables and enabled Ready or Staged hosts with validation errors. Each
+replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
+Publishing writes the inventory file and records the operation in the audit log.
+
+### Recover an interrupted checkpoint apply
+
+Wait for any active Apply request to finish, then pause other publishing
+operations while you investigate. Compare the live files with the previous
+and proposed SHA-256 values in `checkpoint-restore-pending.json`. To roll back, restore a
+changed destination from its listed backup. For a destination that did not
+previously exist, remove the new file only after verifying it matches the
+recorded proposed checksum. Investigate any other difference before
+overwriting it. Restore the recorded owner, group, and mode, and verify
+SELinux labels. Once all destinations match the previous state, archive the
+recovery record and preview the restore again.
+Keep DHCP reload manual.
+
+### Browse the audit log
+
+Application Admins and Application Auditors can open **Audit Log** to see
+events newest first. Filter by UTC dates, actor, action, resource, or
+outcome. The CGI account needs read permission on `AUDIT_LOG_FILE` for this
+page. Rotate the log as part of regular administration.
+
+### View effective settings
+
+Open **Settings** to see effective values, their descriptions, and whether
+they came from the site configuration or built-in defaults. The page uses
+your role to determine which settings to display. Application Admins can
+select **Edit settings** to change the page size, description and template
+limits, or verbose file diagnostics. Other settings are managed directly
+in the site configuration.
+
+For web editing, use a dedicated site configuration directory and point
+`PROVMANAGER_CONFIG` in the CGI environment to the existing configuration
+file. The CGI account needs permission to replace that file in its parent
+directory and write to `LOCK_DIR`, `BACKUP_DIR`, and the audit log. Backups
+include a copy of the configuration. Keep the backup directory private.
+Changes take effect on the next CGI request.
 
 ## Safety and reliability
 
@@ -100,20 +385,19 @@ The design requires:
 - Safe YAML parsing, input validation, and constrained filesystem paths.
 - Stable `fcntl` lock files, atomic replacement, and stale-edit detection for shared records.
 - Read-only previews that never modify deployed service files.
-- Source-revision checks and manifests for generated content.
+- Source-revision checks and saved configuration checkpoints.
 - Backups before active configuration changes, with documented rollback handling.
-- Explicit confirmation and role checks for apply and execution actions.
+- Explicit confirmation and role checks for publishing and checkpoint restores.
 - Allowlisted executables and argument-array subprocess invocation rather than shell-interpolated commands.
 - Persistent audit events without passwords, secrets, or unnecessary sensitive output.
 - Automated regression tests that use isolated temporary files and simulated system integrations—not production provisioning resources.
 
 ## Configuration and deployment
 
-ProvManager is intended to run on an existing Python-capable web server with external authentication and suitable access to its configured provisioning directories.
-
-The optional `/etc/provmanager.conf` will use documented `KEY=value` entries. Missing settings use built-in defaults where safe. Operational capabilities that affect system services or execute provisioning jobs are disabled unless explicitly configured.
-
-**Installation is not yet documented as a tested, production-ready procedure.** Refer to the requirements for the intended configuration model; deployment steps will be added as the implementation matures.
+ProvManager runs as a Python CGI behind web-server authentication. The site
+configuration uses `KEY=value` entries. The publishing options default to
+disabled. Enable each one only after setting up its target paths and
+permissions.
 
 ## Development and testing
 
@@ -123,11 +407,14 @@ The project maintains three complementary documents:
 - [`regression_testing_requirements.md`](regression_testing_requirements.md) — required test isolation, cases, and requirement-to-test traceability.
 - [`AGENTS.md`](AGENTS.md) — guidance and guardrails for automated coding contributors.
 
-The planned regression suite uses `pytest` and must run without Apache, root privileges, real provisioning operations, or production accounts and services. Test expectations are defined by the requirements rather than inferred solely from current code.
+The regression suite uses `pytest` and must run without Apache, root privileges, real provisioning operations, or production accounts and services. Test expectations are defined by the requirements rather than inferred solely from current code.
 
-### Initial read-only milestone
+### Current implementation
 
-The current implementation provides the CGI foundation, external-identity role checks, safe catalog browsing, record details, and read-only validation. It reads configured system files and directories but does not modify system-managed paths or run external commands. Apply, execution, service reload, settings mutation, and catalog editing are intentionally unavailable, including when their configuration gates are set to true.
+ProvManager supports host management, catalog browsing and validation, and
+opt-in publishing for DHCP reservations, Kickstart files, UEFI GRUB files, and
+Ansible inventory. Use the published inventory to run Ansible outside
+ProvManager. The execution setting cannot enable job submission in this release.
 
 ### Dependencies and local tests
 
@@ -142,12 +429,69 @@ python3 -m venv .venv
 
 ### First-run setup
 
-1. Copy `provmanager.conf.example` to `/etc/provmanager.conf` and adjust only the required paths and external authentication fields.
-2. Create the five operating-system groups documented under Access control and assign users through the system’s NSS-aware account service.
-3. Create the four YAML catalogs using the version-1 envelope and examples in [`docs/catalog-schema.md`](docs/catalog-schema.md).
-4. Give the CGI service account read access to the configuration, catalogs, and any directories inspected during validation. Do not grant system-path write access for this milestone.
-5. Install `provmanager.cgi`, `provmanager.py`, and the Python dependency where the web server can execute/import them. Adapt [`provmanager-form-auth.conf.example`](provmanager-form-auth.conf.example) for the Apache installation and configure the web server’s authentication layer to set `REMOTE_USER`; ProvManager never handles or validates passwords.
-6. On SELinux systems, configure the narrowly scoped read access described below when boot files retain a TFTP-specific type that the CGI domain cannot read by default.
+1. **Install the CGI.** Use Python 3.9–3.12 and install the packages from
+   `requirements.txt` for the interpreter the CGI will use. Install
+   `provmanager.cgi` and `provmanager.py` together in the configured CGI
+   directory. Make `provmanager.cgi` executable. Its default shebang uses
+   `python3` from the CGI environment's search path. If using a virtual
+   environment, point the installed CGI's shebang to that interpreter.
+2. **Configure paths and groups.** Copy `provmanager.conf.example` to
+   `/etc/provmanager.conf` and set your site paths. If you use a different
+   configuration file, set `PROVMANAGER_CONFIG` in the CGI environment.
+   Create the groups in [Access control](#access-control) and assign users
+   through the site's operating-system or NSS account service.
+3. **Create the four YAML catalogs.** Initialize `HOSTS_FILE`,
+   `INSTALLERS_FILE`, `ROLES_FILE`, and `TEMPLATES_FILE` with the following
+   content, or use the [catalog examples](docs/catalog-schema.md).
+
+   ```yaml
+   schema_version: 1
+   records: []
+   ```
+
+   Give the CGI account read access to the catalogs and configuration, and
+   access to the source directories used in validation. Put boot and
+   Kickstart template sources in `TEMPLATES_ROOT` outside the TFTP and
+   Kickstart publishing directories.
+4. **Configure authentication.** Adapt
+   [the Apache form authentication example](provmanager-form-auth.conf.example)
+   for your HTTPS site. It assumes Apache CGI support, PAM authentication,
+   and the application groups. Apache passes `REMOTE_USER` to ProvManager.
+   For editing, checkpoint creation, or publishing, generate a site secret
+   with `openssl rand -hex 32`. Set it in the administrator-only Apache
+   configuration, inside the `<Location>` for the CGI.
+
+   ```apache
+   SetEnv PROVMANAGER_CSRF_SECRET "paste-generated-value-here"
+   ```
+
+   Keep the secret outside Git and the web root. Run
+   `sudo apachectl configtest`, then reload Apache if the check passes.
+5. **Provision write access for the features you use.** Give the CGI account
+   write and search access to the parent directories of catalogs it will edit.
+   Atomic replacement must preserve the catalog's owner, group, and mode.
+   An example for a CGI running as `apache` is to own editable catalogs as
+   `apache:apache` and keep their mode restricted to the intended users.
+   Individual named ACL entries on replaced files are not copied. Use
+   directory default ACLs where shared access is needed. Create a writable
+   `LOCK_DIR` and a separate audit file at `AUDIT_LOG_FILE`. For example,
+   an audit file owned by `root:apache` with mode `0660` permits CGI reads
+   and appends. Keep lock files in place across saves.
+   For checkpoints, create a private writable `GENERATED_OUTPUT_DIR`
+   separate from source and publishing directories. Provision private
+   `BACKUP_DIR` for publishing and restores, and private
+   `PER_USER_CONFIG_DIR` for saved views and search history.
+6. **Verify the installation.** Sign in, open **Validation**, and fix any
+   catalog or file-access errors. On SELinux systems, use the
+   [TFTP access instructions](#selinux-access-to-tftp-boot-files) if the CGI
+   cannot read boot assets. If enabling DHCP Apply on an SELinux system,
+   follow [SELinux access to the managed DHCP include](#selinux-access-to-the-managed-dhcp-include)
+   before the first Apply. For publishing, follow the setup for
+   [DHCP](#configure-dhcp-publishing),
+   [Kickstart](#publish-a-per-host-kickstart-file),
+   [UEFI boot](#publish-a-per-host-uefi-grub-configuration), and
+   [Ansible inventory](#publish-the-ansible-inventory) before enabling those
+   options. Review the resulting file destinations before the first Apply.
 
 The optional site configuration is plain `KEY=value` data and must not be sourced as shell code. Unknown keys are ignored. Invalid values retain safe defaults and produce an administrative diagnostic.
 
@@ -163,9 +507,10 @@ With no configured installer root, readable installer paths remain available for
 
 An inode has one SELinux type, so a boot file cannot be labeled as both
 `tftpdir_rw_t` and `httpd_sys_rw_content_t`. Keep the TFTP label and grant the
-confined ProvManager CGI domain read-only access with a local policy. The
+confined ProvManager CGI domain access with the appropriate local policy. The
 repository provides [`provmanager-tftp-read.te.example`](provmanager-tftp-read.te.example)
-for the common `httpd_sys_script_t` CGI domain.
+for read-only deployments and [`provmanager-tftp.te.example`](provmanager-tftp.te.example)
+for publishing deployments. Both use the common `httpd_sys_script_t` CGI domain.
 
 First reproduce the denial and inspect its source and target contexts:
 
@@ -182,11 +527,22 @@ broad policy directly from unrelated AVC records.
 Install the policy build tools, then compile and install the example:
 
 ```sh
-sudo dnf install selinux-policy-devel policycoreutils-python-utils
+sudo dnf install checkpolicy selinux-policy-devel policycoreutils-python-utils
 cp provmanager-tftp-read.te.example provmanager_tftp_read.te
 checkmodule -M -m -o provmanager_tftp_read.mod provmanager_tftp_read.te
 semodule_package -o provmanager_tftp_read.pp -m provmanager_tftp_read.mod
 sudo semodule -i provmanager_tftp_read.pp
+```
+
+For UEFI boot publishing, use the publishing module instead. Its permissions
+apply to objects labeled `tftpdir_rw_t`. Limit ordinary filesystem write
+permissions for the CGI account to the intended publishing directory.
+
+```sh
+cp provmanager-tftp.te.example provmanager_tftp.te
+checkmodule -M -m -o provmanager_tftp.mod provmanager_tftp.te
+semodule_package -o provmanager_tftp.pp -m provmanager_tftp.mod
+sudo semodule -i provmanager_tftp.pp
 ```
 
 Persist and apply the TFTP label to the configured default root:
@@ -198,9 +554,7 @@ sudo restorecon -RFv /var/lib/tftpboot/efi
 
 For a non-default `TFTP_ROOT`, substitute its escaped absolute path in the
 `semanage fcontext` expression. Use `-m` instead of `-a` if an explicit local
-mapping for that exact expression already exists. The example grants directory
-traversal and file reads only; it does not grant the CGI process create, write,
-rename, or delete access.
+mapping for that exact expression already exists.
 
 Verify labels and check for new denials after loading the Validation page:
 
@@ -216,13 +570,137 @@ To remove the local policy module:
 sudo semodule -r provmanager_tftp_read
 ```
 
+Use `sudo semodule -r provmanager_tftp` to remove the publishing module.
+
+### Installer editing
+
+Provisioning Admins and Application Admins can use **Installers → Add
+installer** or open an installer and select **Edit installer**. For a Tree
+or Network source, enter the path or URL in **Tree path or network URL**.
+Use an absolute path for a Tree or ISO source, and enter an ISO in **ISO path**. Enter the kernel, initrd, and EFI paths
+relative to `TFTP_ROOT`. The editor saves x86_64 and UEFI settings and
+validates the record before writing it.
+
+Use **Enabled** to disable or re-enable an installer. The edit page lists
+referencing hosts and templates. Reassign any Ready or Staged hosts that
+use the installer before disabling it.
+
+The CGI account needs permission to replace the existing `INSTALLERS_FILE`
+in its parent directory and to write to `LOCK_DIR` and the audit log.
+Installer editing uses the same CSRF secret as host editing.
+
+### Ansible role editing
+
+Use **Ansible Roles → Add role** or **Edit role** on a role's detail page.
+Enter the absolute path to a readable role directory under `ANSIBLE_ROOT`.
+The edit page lists hosts and templates that reference the role. To disable
+it, first remove it from Ready or Staged hosts and from templates they use.
+The CGI account needs permission to replace `ROLES_FILE` in its parent
+directory. The form uses the shared CSRF secret, lock directory, and audit log.
+
+### Template catalog editing
+
+Use **Templates → Add template** or **Edit template** on its detail page.
+Create `TEMPLATES_ROOT` for boot and Kickstart source templates. It defaults
+to `/data/provisioning/templates/` and must be separate from `TFTP_ROOT` and
+`KICKSTART_ROOT`, which hold the published files. Ansible template sources
+use `ANSIBLE_ROOT`. Give the CGI account read access to the source directories
+and permission to replace files there if using the source editor.
+
+Choose the template type and an existing source file under that type's
+configured root. Enter optional and required variable names one per line. Declare each name once across both lists.
+Defaults use a JSON object. Check the Ansible roles to assign and use the
+arrows to order them. Changes write to `TEMPLATES_FILE`. The CGI account
+needs permission to replace that file in its parent directory.
+
+The catalog editor validates declarations against the existing source. To
+change the file itself, select **Edit template source** on the detail page.
+The source editor validates the proposed content against its declarations and
+checks for new host validation errors before saving. It backs up the old source
+under `BACKUP_DIR`. Published host files are updated through their own publishing
+actions.
+
+The CGI account needs permission to replace the source in its parent directory
+and to write to `LOCK_DIR`, `BACKUP_DIR`, and the audit log. Keep backups outside
+`KICKSTART_ROOT`, `TFTP_ROOT`, `TEMPLATES_ROOT`, and `ANSIBLE_ROOT`.
+
+### Filter and edit hosts
+
+On **Hosts**, filter by enabled status, provisioning state, installer,
+template, or Ansible role. Role filtering includes roles assigned directly
+and those inherited from selected templates. Filters combine with search
+and stay in effect when you sort or change pages.
+
+Select **Save this view** below a catalog list to remember its filters and
+sort order for your account. Opening that list again restores the saved
+view. **Reset** shows the default view for the current visit. To replace
+the saved view with the default, reset and save it. For this feature, give
+the CGI account write access to private `PER_USER_CONFIG_DIR` and to
+`LOCK_DIR`.
+
+With the preferences directory configured, the catalog search box suggests
+your recent searches. Each search you submit moves to the top of the list.
+`SEARCH_HISTORY_LIMIT` controls how many distinct terms are remembered.
+Use the magnifying glass inside the search box to open recent searches.
+Select a term to search for it, use its trash icon to remove it, or choose
+**Clear search history** at the bottom. Removing the active term clears
+the search. **Manage search history** provides the same controls when
+JavaScript is disabled.
+
+Use **Add host** below the Hosts list to create a host. Enter its hostname,
+first interface name, and MAC address. Use **Add another interface** to
+enter more NICs before saving. New hosts start as `unconfigured` and
+use the first NIC for provisioning unless you select another.
+
+**Enabled for provisioning** controls whether the host can appear in future
+DHCP and Ansible inventory outputs. Saving this setting leaves deployed
+configuration untouched.
+Use **Provisioning state** to move an existing host between **Unconfigured**
+and **Ready**. Saving as Ready runs the readiness checks. Other lifecycle
+states are not editable through this control.
+
+Supply host-scoped template values in **Template variables**, for example
+`{"site_name": "lab", "mirror_count": 2}`. Values are shared by the selected
+host's templates. Readiness validation checks required values before saving
+as Ready. The form preserves structured values and values whose names are
+recognized as sensitive. Manage those in `hosts.yaml`.
+The editor fills missing required values it can edit with
+`"<REPLACE WITH A VALUE>"`. Replace each marker before saving. If a newly
+selected template requires another value, the submission returns the form
+with the missing value marked.
+
+For hosts with an `interfaces` mapping, **Provisioning interface** selects
+the NIC used by host views and provisioning previews. Enter network aliases
+in each NIC's **Network names** field as a comma-separated list. When adding
+or cloning a host, the **Add existing network name** picker can fill in names
+used elsewhere in the catalog.
+The editor also accepts changes to the MAC, IPV4 address, netmask, gateway,
+and connection name of existing NICs.
+Open **Add interface** to add a NIC by name and MAC address. To replace the
+provisioning NIC in the same save, select **Use as provisioning interface**
+for the new NIC. Before removing a NIC, reassign the provisioning selection
+and any network aliases that still refer to it.
+
+The host editor changes hostname, description, tags, installer, templates,
+and ordered Ansible roles. Enter tags one per line. Check roles to assign them
+and use the up and down arrows to set their order. Catalog saves reserialize
+the YAML. Comments and formatting are discarded.
+
 ### Build output
 
 Run `./build.sh` for a development version such as `1.0.0-dev.N+GITID`, or `./build.sh --release` for `1.0.0+GITID`. Output is written to `build/` by default. Set `PROVMANAGER_BUILD_DIR` to select another application-owned output directory. The script stamps only the copied output and leaves the source version unchanged.
 
 ### Backup and restore
 
-The read-only milestone does not write catalogs or system configuration, so it does not create application backups. Catalogs should be backed up and restored using administrator-controlled filesystem procedures while preserving ownership and permissions. Application-managed atomic writes and backup/rollback workflows will be introduced only with a later explicitly approved mutation milestone.
+Back up the catalogs, site configuration, template sources, checkpoint
+directory, and application state using your site's backup procedures.
+Preserve ownership, permissions, and security labels. ProvManager stores
+backups of changed destinations during checkpoint Apply in `BACKUP_DIR`.
+Direct publishing and source editing also back up files before replacement.
+Direct DHCP Apply stores its previous managed include under `LOCK_DIR`.
+For a host rollback, use [checkpoint restore](#save-a-host-configuration-checkpoint).
+For an interrupted Apply, use the
+[checkpoint recovery procedure](#recover-an-interrupted-checkpoint-apply).
 
 ## Intended audience and scope
 
@@ -232,4 +710,4 @@ It is **not** intended to be an unrestricted remote shell, a general-purpose inf
 
 ## License
 
-ProvManager is planned to be distributed under the **GNU Affero General Public License version 3 only (AGPL-3.0-only)**. See [`LICENSE`](LICENSE) when that file is present in the repository.
+ProvManager is licensed under the **GNU Affero General Public License version 3 only (AGPL-3.0-only)**. See [`LICENSE`](LICENSE).

@@ -136,7 +136,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 ## 5.3 Sample provisioning records
 
 - Use at least two independent hosts, one disabled host, an incomplete host, and a ready host with valid installer/template/role links.
-- Include different IPv4/IPv6 values, normalized and non-normalized MAC input, ordered roles, tags, variables, and a Markdown description.
+- Include different IPV4/IPV6 values, normalized and non-normalized MAC input, ordered roles, tags, variables, and a Markdown description.
 - Include referenced and unreferenced installers, roles, and templates; one deliberately invalid path and one missing required variable for negative testing.
 - Include a versioned YAML document, immutable IDs, creator/editor metadata, UTC timestamps, and an otherwise harmless unknown field to test lossless editing.
 - Include a simulated generated manifest, staged files, preexisting deployed targets, and a controlled DHCP managed section.
@@ -205,7 +205,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - Markdown descriptions and help shall render common headings, lists, emphasis, code, links, and strikethrough safely; the fallback path shall escape untrusted HTML.
 - Template source text shall display as escaped plaintext, never as interpreted Markdown or HTML.
 - The Markdown Help page shall show supported examples only to authorized users and be linked from relevant editing pages.
-- Store UTC timestamps, render local-time capable markup where appropriate, and safely display malformed legacy timestamps without exceptions.
+- Store UTC timestamps, render local-time capable markup where appropriate, and safely display malformed timestamps without exceptions.
 
 # 10. Lists, Search, Pagination, and Preferences
 
@@ -225,10 +225,13 @@ Ensure group enumeration covers a user's primary group and supplementary members
 
 # 11. YAML Schemas, Identity, and Relationships
 
+- Verify shared catalog validation rejects non-boolean enabled values, non-text descriptions, and descriptions exceeding the configured limit.
+- Verify shared catalog validation reports invalid UTC timestamps and blank or non-text creator/editor values when present.
+
 - Verify every catalog's required schema version, structure, stable IDs, unique canonical names, UTC timestamps, creator, and last-editor metadata.
 - Reject invalid YAML, unsupported/ambiguous versions, duplicate IDs/names, missing required fields, invalid references, and unsafe object constructors before any write.
 - Ensure record edits preserve immutable IDs and creator metadata, harmless unknown existing fields, supported role order, and unrelated records.
-- Verify hostnames are normalized for case-insensitive uniqueness and validated as DNS names; validate MAC normalization/uniqueness, IPv4/IPv6 parsing, and managed-network active-address uniqueness.
+- Verify hostnames are normalized for case-insensitive uniqueness and validated as DNS names; validate MAC normalization/uniqueness, IPV4/IPV6 parsing, and managed-network active-address uniqueness.
 - Verify host state values and enabled status obey the documented readiness/dependency rules; a record may be incomplete without incorrectly being marked `ready`.
 - Verify installer `source_type` enumeration (`iso`, `tree`, `network`), the initial `x86_64` architecture and `uefi` boot-mode profile, required source paths and boot files, enabled flag, and allowlist controls.
 - Verify required relative `kernel_path`, `initrd_path`, and `efi_path` values resolve to readable regular files beneath the isolated `TFTP_ROOT`; reject missing files, absolute paths, traversal, control characters, and symlink escapes without modifying the TFTP tree.
@@ -263,6 +266,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - `host_edit` shall prepopulate the current record and revision; `host_update` shall preserve identity, detect stale revisions, invalidate derived output as necessary, and redirect on success.
 - Host changes to installer, template, roles, MAC/IP, or hostname shall mark generated output stale or identify regeneration needs, not silently apply changes.
 - `host_clone` and `host_clone_submit` shall preserve reusable selections, require a distinct hostname/hardware ID, allocate a new stable ID, clear execution history, and default the clone to `unconfigured`.
+- Verify installer, role, and template retirement and restoration enforce permissions and CSRF, block current and recorded published references, preserve records, and audit successful transitions.
 - Verify enable/disable, retire/restore where implemented, and permanent-delete flows require POST, permission, confirmation, and dependency/active-job checks.
 - Disabling shall exclude a host from new active outputs while leaving already-deployed output unchanged until authorized apply.
 - Permanent deletion shall require admin permission and host-name confirmation; history/active-work retention checks shall block unsafe deletion.
@@ -333,8 +337,8 @@ Ensure group enumeration covers a user's primary group and supplementary members
 
 # 17. Apply, Configuration Safety, and Rollback
 
-- `apply` shall render the selected stage/revision, source revisions, target paths, diff/summary, validations, backup plan, and expected service effects without mutating deployed state.
-- `apply_submit` shall require POST, a valid CSRF token, proper role, documented confirmation, and current staging manifest.
+- `apply` shall render the proposed configuration and target paths, diff/summary, validations, backup plan, and expected service effects without mutating deployed state.
+- `apply_submit` shall require POST, a valid CSRF token, proper role, documented confirmation, and current reviewed candidate.
 - If the apply requires a service reload, verify `ENABLE_SERVICE_RELOAD=False` blocks it; `True` does not itself bypass capability or command allowlists.
 - File-only installation shall still require explicit permission and confirmation; the feature gate must not silently turn on operations.
 - Immediately before write, recheck source revisions and target hashes. Modified sources or externally changed targets shall yield `409` rather than overwriting changes.
@@ -361,6 +365,13 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - Verify output view and cancellation controls are authorized and all job actions are audited.
 
 # 19. Settings and Audit
+
+- Verify host checkpoint previews show only the selected host's DHCP reservation and inventory entry. Verify method and role denial, stale review rejection, private storage and audit records, no writes to the host catalog or live files, and review of saved outputs after the current host changes. Verify that a checkpoint cannot be opened under another host.
+- Verify an edit captures the pre-edit configuration when a checkpoint is needed, honors explicit opt-out, skips duplicate checkpoints when already covered, and leaves the host record unchanged when checkpoint creation fails.
+- Verify checkpoint restore preview retains current settings of other hosts, identifies owners of conflicting network values, enforces Apply permission, and leaves checkpoints, live files, the host catalog, and audit log unchanged.
+- Verify checkpoint Apply requires POST, authorized roles, and a current confirmation token. Check rejection when a destination changes or DHCP validation fails. Simulate an interruption and a denied host catalog write. Verify recovery visibility, rollback of previously attempted changes, successful reapply, preservation of unrelated hosts, and unchanged checkpoint contents.
+- Verify that revising a checkpoint detects conflicts and stale output, produces a new checkpoint with a source link, enforces permissions, and leaves the original checkpoint and live configuration untouched.
+- Verify Operations exposes checkpoint activity and recovery and that removed deployment routes return 404 without changing previously saved files.
 
 ## 19.1 Settings
 

@@ -54,10 +54,18 @@ The following names define the application's configuration and defaults. Constan
 | `AUDIT_LOG_FILE` | `/var/log/provmanager/audit.log` | Persistent audit log |
 | `INSTALLER_ROOTS` | empty | Comma-separated approved roots for file-backed installer sources |
 | `TFTP_ROOT` | `/var/lib/tftpboot/efi/` | EFI/TFTP boot root |
-| `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Managed DHCP configuration target |
-| `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Kickstart source/generated files |
+| `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Main DHCP configuration, with an administrator-managed include |
+| `DHCP_HOSTS_FILE` | `/etc/dhcp/provmanager-hosts.conf` | Separate target for generated host reservations |
+| `DHCP_VALIDATOR_FILE` | empty | Absolute path to the ISC DHCP executable used for configuration testing |
+| `PUBLISH_VERBOSE` | `False` | Show file-save diagnostics to authorized users and retain rejected DHCP candidates for troubleshooting |
+| `ENABLE_DHCP_APPLY` | `False` | Allow direct, confirmed installation of the managed DHCP reservations include |
+| `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Published Kickstart files |
+| `TEMPLATES_ROOT` | `/data/provisioning/templates/` | Boot and Kickstart template sources |
+| `ENABLE_KICKSTART_PUBLISH` | `False` | Allow confirmed per-host Kickstart publishing to the configured Kickstart root |
+| `ENABLE_BOOT_PUBLISH` | `False` | Allow confirmed per-host UEFI GRUB configuration publishing to the configured TFTP root |
 | `ANSIBLE_ROOT` | `/data/provisioning/ansible/` | Approved Ansible content root |
 | `INVENTORY_OUTPUT_FILE` | `/data/provisioning/ansible/inventory/hosts.yml` | Generated inventory |
+| `ENABLE_INVENTORY_PUBLISH` | `False` | Allow confirmed publishing of the full Ansible inventory |
 | `GENERATED_OUTPUT_DIR` | `/data/provisioning/generated/` | Staging and preview artifacts |
 | `LOCK_DIR` | `/data/provisioning/locks/` | Stable lock files |
 | `BACKUP_DIR` | `/data/provisioning/backups/` | Pre-change backups |
@@ -145,7 +153,7 @@ Membership in the following OS groups determines effective permissions. The appl
 - Authenticated pages shall display `ProvManager VERSION` in a centered, unobtrusive footer when the version is nonempty. Public authentication pages shall show neither a logout link nor a version footer.
 - A consistent navigation bar shall provide `Hosts`, `Installers`, `Ansible Roles`, `Templates`, and permitted `Operations`, `Settings`, and `Audit Log` destinations.
 - Navigation and action links shall only appear where the user has the required capability; denied direct requests still require backend enforcement.
-- All visible timestamps shall be stored in UTC and rendered in the browser's local timezone; unparseable legacy values shall display safely without breaking a page.
+- All visible timestamps shall be stored in UTC and rendered in the browser's local timezone; unparseable values shall display safely without breaking a page.
 - Status and result messages shall be clear, concise, and avoid disclosing paths/command output to users without permission.
 
 ## Tables, Forms, and Controls
@@ -171,7 +179,9 @@ Membership in the following OS groups determines effective permissions. The appl
 - Search shall not expose content that the user cannot view. Filters shall be combined predictably, preserved across paging, and easy to reset.
 - Per-user filter and view preferences shall be stored under `PER_USER_CONFIG_DIR` using safely mapped per-account file names and atomic writes.
 - Per-user preferences shall remember applicable filters, sort direction, display columns where supported, and auto-refresh preference. Malformed or missing preference files shall safely revert to defaults.
+- Saving a catalog view shall use an explicit CSRF-protected POST. Opening a catalog without explicit filters restores the user's saved view. Reset shows the default view without writing preferences.
 - Search history shall store at most `SEARCH_HISTORY_LIMIT` distinct nonempty terms newest-first. Search history controls shall be keyboard-accessible and must never render unescaped input.
+- Catalog search submissions shall record history through a CSRF-protected POST and redirect to read-only search results. Reloading or sharing a results URL shall not change search history.
 - Auto-refresh, when enabled, shall apply only to read-only list/dashboard views, shall retain the current filter state, and shall never resubmit a POST or interrupt an edit form.
 - Pagination controls shall appear consistently at the same place above or below tables and preserve current filters.
 
@@ -187,11 +197,13 @@ Membership in the following OS groups determines effective permissions. The appl
 
 ## Common Record Rules
 
+- Read-only validation shall report non-boolean `enabled` values and descriptions that are not text or exceed `MAX_DESCRIPTION_CHARS`. An omitted `enabled` field retains the existing enabled default.
+
 - Data files shall contain a documented schema version, stable record identifiers, and a list or mapping of records; the schema shall be documented with examples in the repository.
 - Every managed record shall have an immutable identifier, a unique name within its resource type, optional Markdown description, creation timestamp, update timestamp, creator username, and last-editor username.
 - Record timestamps shall be ISO 8601 UTC. A logical user-facing name may change without breaking references because cross-record references shall use stable IDs.
 - Reject duplicate IDs, duplicate canonical names, invalid reference IDs, malformed document structures, and ambiguous schema versions before writing.
-- Unknown fields in existing YAML shall be preserved on updates when harmless, and a schema migration shall be required before a destructive conversion.
+- Updates shall preserve unrecognized YAML fields when harmless.
 - All YAML input shall be parsed using a safe loader; never deserialize Python objects, instantiate arbitrary classes, or execute templating code during storage parsing.
 - All record files shall use UTF-8 and deterministic formatting/order where practical to make review and backups intelligible.
 - User edits must never replace an entire shared file with an older copy without conflict detection.
@@ -206,15 +218,16 @@ Each host record shall support:
 | `hostname` | Unique canonical DNS hostname; required |
 | `description` | Markdown text |
 | `mac_addresses` | One or more normalized hardware MAC addresses |
-| `ipv4_address` | Optional valid IPv4 address |
-| `ipv6_address` | Optional valid IPv6 address |
+| `interfaces`, `provisioning_interface` | Optional interface mapping and selected NIC. Each NIC requires a MAC. Static IPV4 requires an address and netmask, and any gateway must be on its subnet. |
+| `ipv4_address` | Optional valid IPV4 address |
+| `ipv6_address` | Optional valid IPV6 address |
 | `network` | Optional network/subnet identifier or network metadata |
 | `installer_id` | Optional reference to an installer |
-| `template_id` | Optional reference to a provisioning template |
+| `kickstart_template_id`, `boot_template_id` | Optional independent references to templates of type `kickstart` and `boot`, respectively |
 | `role_ids` | Ordered, deduplicated references to Ansible roles |
 | `enabled` | Whether included in active provisioning output |
-| `provisioning_state` | `unconfigured`, `ready`, `staged`, `provisioning`, `completed`, `failed`, or `disabled` |
-| `variables` | Validated host-specific provisioning variables |
+| `provisioning_state` | `unconfigured`, `ready`, `staged`, `provisioning`, `completed`, `failed`, `disabled`, or `retired` |
+| `variables` | Optional mapping of host-scoped values keyed by case-sensitive names matching `[A-Za-z_][A-Za-z0-9_]*` |
 | `tags` | Search/filter tags |
 | `created_at`, `updated_at`, `created_by`, `updated_by` | Metadata |
 
@@ -223,6 +236,7 @@ Each host record shall support:
 - IP addresses shall be validated by `ipaddress`; uniqueness conflicts among active hosts shall be rejected in a managed network unless explicitly permitted by configuration.
 - A host may be recorded without having all boot requirements configured; it shall not be considered `ready` unless its selected installer/template and required network settings pass readiness checks.
 - A change that makes a ready/staged host unprovisionable shall recalculate or invalidate its readiness and alert the user.
+- Read-only validation shall report on each ready or staged host when its selected installer, template, or a role referenced directly or through the selected template has blocking catalog errors.
 - Host record `provisioning_state` describes configuration/workflow status, not a claim that an OS installation succeeded unless an authorized execution record confirms it.
 - Deleting a host shall require confirmation and must check for active jobs and generated/deployed artifacts that reference it; default behavior shall disable/retire instead of irreversibly deleting operational history.
 
@@ -258,12 +272,17 @@ Each template record shall support `id`, `name`, `description`, `template_type`,
 - `template_type` shall distinguish `kickstart`, `boot`, `ansible`, and other explicitly supported renderer types.
 - Template bodies are source content, not Markdown descriptions; they must be displayed/edited as escaped plaintext with monospace formatting.
 - Rendering shall substitute only an allowlisted set of variables and shall never execute arbitrary Python, shell, Jinja expressions with unsafe functions, or filesystem access.
+- Template records may declare `optional_variables` as a case-sensitive list of unique identifiers matching `[A-Za-z_][A-Za-z0-9_]*` or supported dotted interface references. The union of optional and required names defines the template's allowlist. Variable scopes and precedence govern how values are resolved.
+- Templates may declare `variable_defaults` as a mapping of template-scoped fallback values. Every key must be declared by that template in `optional_variables` or `required_variables`.
+- The host editor shall group editable variables for each selected template into those declared in `required_variables` or referenced in the template source without a non-null default, those with a non-null template default, and the remaining optional variables. The editor shall insert placeholders for missing required values. Values supplied by other form fields shall be excluded from these groups.
+- Templates may declare required names in `required_variables`. Both lists must contain unique names, and a name shall not appear in both.
+- For ready and staged hosts, validation shall report required template variables without values. A host variable takes precedence over the selected template's default for the same name. An explicit null counts as missing.
 - Missing required variables, invalid references, duplicate generated target paths, and malformed rendered output shall block staging/apply.
 - Editing a template shall not automatically overwrite previously deployed files. A preview and explicit apply are required.
 
 ## Relationships and Integrity
 
-- Hosts may reference one installer, one provisioning template, and multiple roles. Templates may reference an installer and multiple roles.
+- Hosts may reference one installer, one template of each supported type, and multiple roles. A ready or staged host must select at least one template. Validate each selected template and its dependencies independently. Templates may reference an installer and multiple roles.
 - Record detail pages shall display inbound and outbound dependencies with links where authorized.
 - Deletion or disabling of a referenced installer, role, or template shall warn about impacted hosts and block generation for those hosts until fixed.
 - On every mutation, validate the full set of changed records and their relationships before persisting.
@@ -279,6 +298,7 @@ Each template record shall support `id`, `name`, `description`, `template_type`,
 - Before changing active boot/DHCP/Kickstart files, create timestamped backups with bounded retention and a manifest identifying the originating user, record IDs, and configuration revisions.
 - Reject stale concurrent edits with a visible conflict message and an opportunity to reload; do not use last-writer-wins for administrative changes.
 - Lock acquisition shall use a documented timeout; timeouts shall produce a clear retryable error, not indefinite CGI hangs.
+- Host catalog saves use `LOCK_DIR/hosts.yaml.lock` with a two-second timeout and a revision derived from the exact catalog bytes. The lock directory must already exist and be writable by the application account.
 - A read-only request shall not create or mutate application data merely by viewing it.
 
 # Pages, Forms, and Actions
@@ -335,8 +355,14 @@ All pages described below shall share the presentation, authorization, error, ca
 - State-changing requests use POST, require host-write permission, and validate dependencies/active jobs.
 - Disabling excludes the host from newly generated active provisioning outputs. Previously deployed configuration remains until an authorized apply reconciles it.
 - Retiring retains the record and audit trail but prevents future provisioning until explicitly restored.
+- Host Detail shall offer `host_retire` and `host_restore` confirmation forms. A confirmed retirement disables the host and is blocked while the host is provisioning. Restoration returns the host to Unconfigured and leaves it disabled until explicitly enabled.
 - Permanent deletion is admin-only, requires a confirmation naming the host, and is blocked if active work or required audit/reference retention would be violated.
 - Each successful change redirects to the relevant detail/list with a result message.
+
+## Retire and Restore Installers, Roles, and Templates
+
+- Host, Installer, Role, and Template lists shall show retired records in a separate collapsible table below the regular list. The retired table defaults to collapsed and has independent pagination.
+- Catalog Write users may retire or restore records with a CSRF-protected confirmation. Check dependencies under the catalog and host publication locks before retirement and name the blocking records. References from current hosts and templates, including disabled records, and recorded references from the latest still-published host outputs shall block retirement. Preserve retired records and source files. Restore records in a disabled state and audit both changes.
 
 ## Installer List — `action=installers`
 
@@ -351,12 +377,14 @@ All pages described below shall share the presentation, authorization, error, ca
 - Validate path allowlists, file existence/readability, supported architecture, and unique names.
 - Only authorized provisioning/admin roles may stage/publish an installer, and only after preview/validation.
 - Disabling an installer shall identify downstream readiness impact. Deleting a referenced installer shall be blocked until dependencies are resolved.
+- The installer edit form shall list referencing hosts and templates and block disabling while a Ready or Staged host uses the installer.
 
 ## Ansible Role List and Detail
 
 - `roles`, `role_view`, `role_create`, `role_create_submit`, `role_edit`, and `role_update` shall provide compact list/detail/form flows.
 - Show role name, path, description, enabled state, referencing hosts/templates, and validation status.
 - New/edited role paths must be validated against the configured allowed roots; the browser shall not offer arbitrary filesystem browsing.
+- The role edit form shall list referencing hosts and templates. Disabling a role shall be blocked while a Ready or Staged host uses it directly or through a selected template.
 - Template/host role ordering shall be visible and adjustable with accessible controls.
 - Role metadata deletion shall be dependency-checked; catalog changes do not execute playbooks.
 
@@ -366,15 +394,36 @@ All pages described below shall share the presentation, authorization, error, ca
 - The list shall show name, type, installer, roles, enabled, affected hosts, and updated time.
 - Template Detail shall display Markdown description, escaped source preview, variable documentation, dependencies, and last validation status.
 - The template editor shall use a monospace multiline source field and shall not interpret template content as application HTML.
+- Boot and Kickstart sources shall use absolute paths under `TEMPLATES_ROOT`, separate from the TFTP and Kickstart publishing roots. Ansible template sources shall continue to use `ANSIBLE_ROOT`.
+- Source edits shall use a separate, revision-checked form for an existing file inside the configured root. Validate the candidate against every catalog template sharing that source and block new dependent host errors. Back up and audit before atomic replacement.
 - Saving a template shall validate type, size, variables, path targets, and reference integrity without applying output.
 - `template_preview` shall render an explicit selected host/template pairing with variables and identify missing values/errors without writing target files.
+- The initial preview shall support only `{{ name }}` placeholders for allowlisted scalar values. Host values take precedence over template defaults. Escape rendered text for HTML, redact values for sensitive variable names, and enforce `MAX_TEMPLATE_BYTES` on both source and rendered text.
+- For the allowlisted name `hostname`, resolve an explicit host variable first, then the host's nonblank top-level hostname, then the template default. Readiness checks and preview shall use the same resolution order.
+- Resolve the reserved allowlisted name `short_hostname` from the host's top-level hostname before the first period, or from the entire hostname if it contains no period.
+- Allowlisting `interfaces` authorizes the supported dotted interface references for the selected host. This does not supply a value for an absent interface or field.
+- An interface may declare a `connection_name` as nonblank printable text. Expose it through the interface and network namespaces and as `provisioning_connection_name` for the selected NIC.
+- Expose the derived `ipv4_prefix` in the interface and network namespaces and as `provisioning_ipv4_prefix`. Render slash notation from a valid `ipv4_netmask`.
+- Hosts may declare `network_interfaces` as a mapping of logical network identifiers to NIC names defined in `interfaces`. Templates may allowlist `networks` or individual `networks.<alias>.<field>` references. Resolve `interface` to the NIC name and all supported interface fields from that NIC's record.
+- Add Host and Clone Host shall offer existing network names from the host catalog for each new interface and allow entering multiple existing or new names.
+- Resolve reserved, allowlisted `ipv4_address`, `mac_address`, `mac_addresses`, and `role_ids` from host metadata. Emit normalized MACs and directly assigned role IDs as comma-separated text in catalog order. No assigned roles resolves to empty text.
+- Accept literal allowlisted references of the form `interfaces.<name>.<field>` for `mac_address`, `ipv4_address`, `ipv4_netmask`, and `ipv4_gateway`. Interface names are 1–15 ASCII letters, digits, underscores, or hyphens, with no leading hyphen. Expose `provisioning_interface` and the same fields prefixed by `provisioning_` for the designated NIC. The selected NIC supplies the scalar IPV4 and MAC variables and the IPV4 address for Ansible inventory.
+- Resolve allowlisted `installer_kernel_path`, `installer_initrd_path`, and `installer_efi_path` from the host's selected installer. Preserve the stored TFTP-relative paths. These names are reserved for installer data, and an unavailable path counts as missing.
+- Installers may declare `kickstart_path` (a local path without parent traversal or a credential-free HTTP(S) URL without a fragment) and `stage2_path` (a rescue boot locator). Both values must be nonempty strings without whitespace or control characters. Expose them as reserved `installer_kickstart_path` and `installer_stage2_path` variables when allowlisted. Validate syntax without reading or fetching the targets.
+- A Kickstart retrieval locator may contain the `{{ short_hostname }}` placeholder. Resolve it per host before boot template substitution. The combined boot and Kickstart preview shall show both rendered outputs, the resolved retrieval locator, and the proposed local target `KICKSTART_ROOT/<short_hostname>.cfg`. Report filename collisions among enabled hosts assigned Kickstart templates.
+- Direct Kickstart publishing shall require Apply permission and a confirmed POST for an enabled Ready or Staged host. Validate the host, installer, template, and rendered output before writing. Reject stale output or target revisions, sensitive variable substitutions, and targets that overlap template sources or other managed paths. Publish atomically using the CGI account. Keep up to ten previous files per target under `BACKUP_DIR` with revision and actor metadata. Require archival before that limit is exceeded.
+- Direct UEFI boot publishing shall use the same review, authorization, validation, atomic write, and backup requirements. Publish to `TFTP_ROOT/grub.cfg-01-<mac>`, using the lowercase MAC address of the provisioning interface with hyphens in place of colons. Block overlapping targets and duplicate provisioning MAC addresses. New files shall use mode `0644`. Republishing shall add read permission for others to an existing file when needed, even if its content is unchanged.
 - Disabled or referenced templates shall follow the same dependency and edit-conflict rules as other catalogs.
 
 ## Operations Dashboard — `action=operations`
 
 - Provisioning Admin and Application Admin shall have a dashboard summarizing invalid/ready/staged hosts, stale generated outputs, last successful generation/apply, and recent job statuses.
 - A Provisioning User may view non-sensitive previews and readiness information but shall not see privileged execution controls.
+- The initial read-only dashboard shall count total hosts, enabled ready and staged hosts without blocking host findings, and distinct hosts with validation errors. If a catalog could not be loaded, report readiness as unavailable. Until operational records are implemented, show unavailable status for the stages an administrator may access.
 - Display operations as separate `Validate`, `Preview`, `Generate`, `Apply`, and `Execute` stages, never as one ambiguous button.
+- Successful Kickstart and UEFI boot publishes shall record the host, artifact type, target, actor, timestamp, and resolved output revision under `LOCK_DIR`. Update records atomically under the publication lock. Operations shall show whether each recorded file matches current output, differs from disk, is missing, or needs review. A user with Apply permission may confirm recording an existing file that already matches without rewriting it.
+- For users with Apply permission, Operations shall compare the managed DHCP include with the exact proposed Apply output and report whether the file is current, needs apply, or could not be checked. This check is read-only and does not query the running service.
+- For users with Apply permission, Operations shall compare the published Ansible inventory with the complete proposed inventory and report whether the file is current, needs publishing, or could not be checked. This check is read-only.
 - Each operation shall identify affected hosts, target artifacts, last-change time, requesting user, and result.
 
 ## Validate — `action=validate` / `action=validate_submit`
@@ -387,6 +436,8 @@ All pages described below shall share the presentation, authorization, error, ca
 ## Preview and Generate — `action=preview`, `action=generate_submit`
 
 - Preview shall display the exact proposed generated inventory/boot/Kickstart/DHCP-managed output, or a bounded diff against current deployed artifacts, with sensitive values redacted.
+- The initial DHCP preview shall show ISC DHCP IPV4 host reservations for enabled ready or staged hosts without blocking findings and with a MAC and IPV4 address on their selected provisioning NIC. Show exclusions and the configured target. The preview shall not inspect or modify the deployed DHCP configuration.
+- Exclude all DHCP reservation candidates that share a canonical hostname, provisioning MAC address, or provisioning IPV4 address, and report the conflicting fields.
 - Preview shall name target paths and list affected hosts, without applying any external change.
 - Generate shall require provisioning-admin/admin permission; it writes only into `GENERATED_OUTPUT_DIR` under a unique revision/manifest.
 - A generated manifest shall list source record revisions, filenames, hashes, target paths, validation results, requesting user, and timestamps.
@@ -394,26 +445,45 @@ All pages described below shall share the presentation, authorization, error, ca
 - Generation shall be blocked on readiness errors, unsafe paths, conflicting target paths, or stale edited input.
 - A generated revision remains staged until explicitly applied.
 
+- Host configuration checkpoints shall be named, immutable snapshots of the host settings and proposed boot, Kickstart, host-only DHCP reservation, and host-only Ansible inventory entry. Include an optional description, author, and creation time. Host preview permissions shall govern access to preview and history. Saving requires Generate permission, a CSRF-protected POST bound to the reviewed content, validation, and an audit record. Save privately under `GENERATED_OUTPUT_DIR` with atomic writes and leave the host catalog and live files untouched. Checkpoint preview and history shall be available from the host details page.
+- Users with Generate and host write permissions may rename a saved checkpoint. Rename shall change only the display name, preserve the stable ID and configuration, and leave reviewed restore confirmations valid.
+- Before saving an edited host whose current configuration lacks a matching checkpoint, save an audited checkpoint of the pre-edit settings and outputs with Generate permission, or require explicit opt-out. Recheck under the host catalog lock and prevent the edit when required checkpoint creation fails.
+
+- Checkpoint restore preview shall require Apply permission and remain read-only. Validate the saved host settings against the current catalogs, report conflicting values and their owning hosts, and show changed host fields, proposed destinations, and output status. Construct shared DHCP reservations and Ansible inventory from the saved host settings and current settings for all other hosts. Use the saved boot and Kickstart contents for the proposed restore.
+
+- Applying a checkpoint shall require Apply and host write permissions and a CSRF-protected POST bound to the saved checkpoint, current host catalog, proposed contents, and destination revisions. Recheck under the host catalog and publishing locks. Validate changed DHCP reservations and respect publishing enable flags. Back up changed destinations, including the host catalog, and record recovery information before writing. Roll back attempted writes on failure where possible. Audit the outcome, retain the original checkpoint, and allow it to be applied again after subsequent changes. Operations shall show recent successful restores, and interrupted restores with their recovery information. Start new deployments from the host checkpoint workflow.
+
+- Users with Generate and host write permissions shall be able to revise saved checkpoint settings in a separate draft, preview and validate new outputs, and save a new checkpoint referencing the source. Draft preview and saving shall be CSRF-protected. Recheck the preview on save and preserve the source checkpoint and live configuration.
+
 ## Inventory Generation
 
 - The generated Ansible inventory shall include only eligible enabled hosts and their intended groups/variables in stable order.
 - A preview shall show included/excluded hosts and the reason for each exclusion.
+- The initial read-only inventory preview shall list enabled ready or staged hosts with no blocking host findings under `all.hosts`. Use IPV4, then IPV6, for `ansible_host` when configured. Hosts may optionally declare `inventory_groups` as a list of unique case-sensitive identifiers matching `[A-Za-z_][A-Za-z0-9_]*`, excluding `all` and `ungrouped`. Display the resulting groups under `all.children` in name order.
+- Hosts may declare `inventory_variables` as a separate mapping of identifier keys to text, numeric, or boolean values. Reserve the `ansible_` prefix and disallow template expressions. Display the variables in key order, redacting values for names recognized as sensitive.
 - Sensitive data shall never be exposed to unauthorized viewers or included in browser previews.
 - The output shall be validated as YAML and written atomically; avoid unsafe string concatenation and quoting errors.
 - The inventory target shall be `INVENTORY_OUTPUT_FILE` when explicitly applied, not when merely previewed.
+- Direct inventory publishing shall require Apply permission and a confirmed POST. Review the complete inventory, independent of preview filters. Reject blocking findings on eligible hosts, sensitive inventory variables, unsafe target paths, and changes to the reviewed output or target revision. Atomically replace the target after backing up any previous version. Record the operation in the audit log.
 - Ansible roles shall not execute merely because an inventory was generated.
 
 ## Apply Generated Configuration — `action=apply` / `action=apply_submit`
 
+
+The direct DHCP apply contract extends the read-only initial milestone. It uses `ENABLE_DHCP_APPLY` and the CGI account's filesystem permissions to replace the existing, dedicated `DHCP_HOSTS_FILE`. Preview the exact replacement and confirm by POST. Recompute the reservations on submit and reject changes to the proposed output or current include since confirmation. Validate changed reservations with the configured ISC DHCP executable in configuration test mode against a temporary copy of the main configuration that references the proposed include. Require exactly one standalone include line for the managed file. A failed, unavailable, or timed-out check shall prevent backup and replacement. After a successful check, save a backup under `LOCK_DIR` before replacing the include atomically. This flow has no staged revision. Service reload is manual.
+
+The following requirements govern checkpoint Apply and direct DHCP Apply.
 - Apply shall require provisioning-admin/admin permission and `ENABLE_SERVICE_RELOAD=True` if it entails service reload/restart. File installation without service reload still requires the appropriate explicit capability and confirmation.
-- The confirmation page shall show staged revision, source revision, target paths, a diff/summary, validation results, backup plan, and expected service effects.
+- The confirmation page shall identify the selected checkpoint when applicable and show target paths, proposed changes, validation status, backup behavior, and expected service effects.
 - Before applying, recheck current input revisions and target hashes; reject stale previews/configurations with `409 Conflict`.
 - Back up affected files, validate the candidate with configured non-destructive validators, install atomically, and run only explicitly configured allowlisted reload commands.
 - A failed validation must prevent deployment. A failed deployment or reload shall attempt rollback and prominently report whether recovery was complete.
-- Never rewrite unrelated portions of a shared DHCP configuration; use a documented managed section or generated included file, and reject ambiguous unmanaged edits.
+- Keep generated DHCP host reservations in `DHCP_HOSTS_FILE`. An administrator adds the include at the end of `DHCP_CONFIG_FILE` once. ProvManager shall leave the main file untouched.
 - Apply must not be exposed as a GET link or executed by page refresh.
 
 ## Execute Provisioning / Ansible — `action=execute`, `action=execute_submit`
+
+Controlled Ansible execution, including job review, submission, worker integration, and job tracking, is deferred to a future release. For the initial complete release, administrators run Ansible manually with the published inventory. The execution actions shall remain unavailable regardless of the setting below until the future workflow is implemented.
 
 - Execution shall be unavailable unless `ENABLE_PROVISIONING_EXECUTION=True`, and shall require provisioning-admin/admin permission.
 - The request shall identify an explicit target scope and a configured, allowlisted operation; no arbitrary script, shell fragment, or playbook path shall be accepted from the client.
@@ -429,6 +499,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Application Admin alone may edit operational settings. Provisioning Admin and Auditor may view settings; viewer/user visibility is limited to harmless status when appropriate.
 - Settings shall show effective value, whether default or overridden, and a safe explanation; sensitive command internals and secrets shall be withheld from unauthorized readers.
 - Only explicitly editable keys shall be offered. Validation shall include path safety, value types, directory access, cross-setting consistency, and known feature gates.
+- The initial web settings editor shall allow only `LIST_PAGE_SIZE`, `MAX_DESCRIPTION_CHARS`, `MAX_TEMPLATE_BYTES`, and `PUBLISH_VERBOSE`. Use the revision of the active site configuration and a CSRF-protected POST. Preserve comments and unrelated entries.
 - Changes shall write the supported site configuration safely with locking, backup, and audit; preserve comments/unknown lines where possible rather than deleting unrelated configuration.
 - Settings updates that require a new request/process or service action shall say so explicitly and shall not silently reload services.
 
@@ -509,7 +580,9 @@ All pages described below shall share the presentation, authorization, error, ca
 
 # Acceptance Criteria for Initial Complete Release
 
-An initial complete release shall be accepted when an authorized user can log in, navigate uniform list/detail/form pages, create and edit valid hosts, link installer/role/template records, see accurate readiness validation, preview generated boot and inventory artifacts, and have an authorized administrator explicitly stage and apply an audited configuration without unintended writes. Read-only roles must be incapable of mutation even with crafted requests. All file writes must be concurrency-safe, all advertised security boundaries must be regression-tested, and the application must deploy in a disconnected internal environment using Python 3.9–3.12 and the documented dependencies.
+An initial complete release shall be accepted when an authorized user can log in, navigate uniform list/detail/form pages, create and edit valid hosts, link installer/role/template records, see accurate readiness validation, preview generated boot and inventory artifacts, and have an authorized administrator explicitly save and apply an audited host configuration checkpoint without unintended writes. Read-only roles must be incapable of mutation even with crafted requests. All file writes must be concurrency-safe, all advertised security boundaries must be regression-tested, and the application must deploy in a disconnected internal environment using Python 3.9–3.12 and the documented dependencies.
+
+The initial complete release includes Ansible inventory publication for manual use. Controlled Ansible execution is outside its acceptance criteria.
 
 # Default Filesystem Paths Summary
 

@@ -60,6 +60,8 @@ def test_build_stamps_copy_without_modifying_source(tmp_path: Path) -> None:
     assert (ROOT / "provmanager.py").read_bytes() == source_before
     assert (tmp_path / "output" / "provmanager-form-auth.conf.example").is_file()
     assert (tmp_path / "output" / "provmanager-tftp-read.te.example").is_file()
+    assert (tmp_path / "output" / "provmanager-tftp.te.example").is_file()
+    assert (tmp_path / "output" / "provmanager-dhcp-include.te.example").is_file()
     assert "Built ProvManager" in result.stdout
 
 
