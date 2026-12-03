@@ -631,7 +631,10 @@ and permission to replace files there if using the source editor.
 
 Choose the template type and an existing source file under that type's
 configured root. Enter optional and required variable names one per line. Declare each name once across both lists.
-Defaults use a JSON object. Check the Ansible roles to assign and use the
+Enter variable defaults as one `key=value` pair per line. For example, use
+`site_name=lab`, `mirror_count=2`, or `use_proxy=false`. Use double quotes
+to keep a value such as `"false"` as text. ProvManager saves the pairs as
+a mapping in the template catalog. Check the Ansible roles to assign and use the
 arrows to order them. Changes write to `TEMPLATES_FILE`. The CGI account
 needs permission to replace that file in its parent directory.
 

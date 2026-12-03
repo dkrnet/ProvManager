@@ -472,18 +472,21 @@ def test_template_editor_saves_declarations_and_ordered_roles(tmp_path: Path) ->
     }
     fields.update({
         "name": "Setup", "description": "", "template_type": "kickstart", "content_path": str(source),
-        "installer_id": "", "enabled": "true", "optional_variables": "count", "required_variables": "site",
-        "variable_defaults": '{"count": 0}', "role_ids": ["updates", "base"],
+        "installer_id": "", "enabled": "true", "optional_variables": "count\nflag\nlabel", "required_variables": "site",
+        "variable_defaults": 'count=0\nflag=false\nlabel=test=lab', "role_ids": ["updates", "base"],
     })
     rejected = request("template_create_submit", "POST", record_id, {**fields, "optional_variables": "site\ncount"})
     assert rejected.status.startswith("400") and b"Variables cannot be both optional and required: site." in rejected.body
     assert target.read_bytes() == original and not audit.read_bytes()
+    duplicate = request("template_create_submit", "POST", record_id, {**fields, "variable_defaults": "count=0\ncount=1"})
+    assert duplicate.status.startswith("400") and b"Duplicate variable default on line 2." in duplicate.body
     result = request("template_create_submit", "POST", record_id, fields)
     assert ("Location", f"?action=template_view&id={record_id}") in result.headers
     template, = load_catalog(str(target))
     assert template["role_ids"] == ["updates", "base"]
-    assert template["required_variables"] == ["site"] and template["variable_defaults"] == {"count": 0}
+    assert template["required_variables"] == ["site"] and template["variable_defaults"] == {"count": 0, "flag": False, "label": "test=lab"}
     edit = request("template_edit", record_id=record_id)
+    assert b"count=0\nflag=false\nlabel=&quot;test=lab&quot;" in edit.body
     assert edit.body.index(b'value="updates" checked') < edit.body.index(b'value="base" checked')
     assert source.read_text(encoding="utf-8") == "# {{ site }}\n"
     assert audit.read_bytes().count(b'"capability": "catalogs_write"') == 2
