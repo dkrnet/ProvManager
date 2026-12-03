@@ -9,6 +9,8 @@ AUDIT_LOG_FILE=/var/log/provmanager/audit.log
 # Leave empty to permit read-only inspection with a validation warning.
 INSTALLER_ROOTS=
 TFTP_ROOT=/var/lib/tftpboot/efi/
+# Optional relative directory for generated per-host GRUB files under TFTP_ROOT.
+BOOT_OUTPUT_SUBDIR=
 DHCP_CONFIG_FILE=/etc/dhcp/dhcpd.conf
 DHCP_HOSTS_FILE=/etc/dhcp/provmanager-hosts.conf
 # Required for direct DHCP Apply. Set the absolute path to ISC dhcpd.

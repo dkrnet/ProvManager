@@ -215,9 +215,24 @@ one.
 ### Publish a per-host UEFI GRUB configuration
 
 Set `ENABLE_BOOT_PUBLISH=true` and give the CGI account permission to create,
-link, and rename files in `TFTP_ROOT`. Use a private `BACKUP_DIR` outside the
+link, and rename files in the boot output directory. Use a private `BACKUP_DIR` outside the
 Kickstart and TFTP roots. On SELinux systems, install the
 [TFTP publishing policy](#selinux-access-to-tftp-boot-files).
+Set `BOOT_OUTPUT_SUBDIR` to publish host files in a subdirectory of
+`TFTP_ROOT`. For example, if the TFTP service serves `/var/lib/tftpboot` and
+EFI clients look for per-host GRUB files under `efi/`, use:
+
+```ini
+TFTP_ROOT=/var/lib/tftpboot/
+BOOT_OUTPUT_SUBDIR=efi
+```
+
+Create the output directory before publishing. Installer asset paths still
+resolve from `TFTP_ROOT`. For example, set `kernel_path: efi/rocky9/vmlinuz`
+when the kernel is stored at `/var/lib/tftpboot/efi/rocky9/vmlinuz`. ProvManager
+passes that relative path to the boot template. With `BOOT_OUTPUT_SUBDIR`
+blank, host files are published directly under `TFTP_ROOT`.
+
 New boot files use mode `0644`. Republishing an existing boot file adds
 read permission for others if needed, even when the rendered content is
 identical.
@@ -225,7 +240,7 @@ identical.
 With Apply permission, open Host Details for an enabled **Ready** or
 **Staged** host and select **Review UEFI boot publishing**. A host
 whose provisioning interface has MAC address `bc:24:11:60:b4:cc` publishes
-to `TFTP_ROOT/grub.cfg-01-bc-24-11-60-b4-cc`. Review the target and rendered
+as `grub.cfg-01-bc-24-11-60-b4-cc` in the configured boot output directory. Review the target and rendered
 content, then confirm. Existing files are backed up before replacement.
 
 ### Retire or restore catalog records

@@ -185,6 +185,7 @@ class Config:
     audit_log_file: str = "/var/log/provmanager/audit.log"
     installer_roots: Tuple[str, ...] = ()
     tftp_root: str = "/var/lib/tftpboot/efi/"
+    boot_output_subdir: str = ""
     dhcp_config_file: str = "/etc/dhcp/dhcpd.conf"
     dhcp_hosts_file: str = "/etc/dhcp/provmanager-hosts.conf"
     dhcp_validator_file: str = ""
@@ -637,10 +638,27 @@ def _kickstart_publish_target(host: dict, config: Config) -> Optional[str]:
     return os.path.join(config.kickstart_root, short + ".cfg")
 
 
+def _boot_output_root(config: Config) -> Optional[str]:
+    root = config.tftp_root
+    if not os.path.isabs(root):
+        return None
+    if not config.boot_output_subdir:
+        return root
+    subdir = config.boot_output_subdir.rstrip("/")
+    parts = subdir.split("/")
+    if any(part in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in parts):
+        return None
+    target = os.path.join(root, *parts)
+    if os.path.realpath(target) != os.path.join(os.path.realpath(root), *parts):
+        return None
+    return target
+
+
 def _boot_publish_target(host: dict, config: Config) -> Optional[str]:
     interface = _host_interface(host, host.get("provisioning_interface"))
     address = _interface_value(interface, "mac_address")
-    return os.path.join(config.tftp_root, f"grub.cfg-01-{address.replace(':', '-')}") if address else None
+    root = _boot_output_root(config)
+    return os.path.join(root, f"grub.cfg-01-{address.replace(':', '-')}") if root and address else None
 
 
 def _host_interface_label(host: dict, name: str) -> str:
@@ -2332,7 +2350,8 @@ def _settings_page(config: Config, identity: Identity, overridden: Optional[Froz
         "templates_file": "Template catalog.",
         "audit_log_file": "Append-only operational audit log.",
         "installer_roots": "Approved roots for installer trees and ISO images.",
-        "tftp_root": "UEFI boot assets and published GRUB configurations.",
+        "tftp_root": "TFTP root used to resolve installer boot asset paths.",
+        "boot_output_subdir": "Relative directory for published GRUB configurations under TFTP_ROOT. Blank uses TFTP_ROOT.",
         "dhcp_config_file": "Administrator-managed ISC DHCP configuration.",
         "dhcp_hosts_file": "Managed include for DHCP reservations.",
         "dhcp_validator_file": "ISC DHCP executable for checking candidate configurations.",
@@ -5015,7 +5034,11 @@ def _publication_dashboard(config, catalogs, findings, identity):
 def _host_file_candidate(config, kind, host_id, catalogs, findings):
     boot = kind == "boot"
     label = "UEFI boot configuration" if boot else "Kickstart"
-    root = config.tftp_root if boot else config.kickstart_root
+    root = _boot_output_root(config) if boot else config.kickstart_root
+    if boot and root is None:
+        raise CatalogError("BOOT_OUTPUT_SUBDIR must be a relative directory under an absolute TFTP_ROOT, without traversal or symlink redirection.")
+    if boot and config.boot_output_subdir and not os.path.isdir(root):
+        raise CatalogError("Create the configured boot output directory before publishing.")
     if any(not finding.catalog and finding.severity == "error" for finding in findings):
         raise CatalogError("A catalog could not be loaded. See Validation.")
     host = next((item for item in catalogs["hosts"] if item["id"] == host_id), None)
