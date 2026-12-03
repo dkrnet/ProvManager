@@ -122,7 +122,7 @@ def test_staged_host_reports_invalid_direct_and_template_roles(tmp_path: Path) -
 
 def test_ready_host_checks_required_template_values_with_host_precedence(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    _catalog(Path(config.templates_file), "  - {id: t, name: Setup, allowed_variables: [site, count, flag], required_variables: [site, count, flag], variable_defaults: {site: lab, flag: false}}\n")
+    _catalog(Path(config.templates_file), "  - {id: t, name: Setup, required_variables: [site, count, flag], variable_defaults: {site: lab, flag: false}}\n")
     hosts = Path(config.hosts_file)
     prefix = "  - {id: h, hostname: host.example, mac_addresses: ['02:00:00:00:00:01'], provisioning_state: ready, template_id: t, variables: "
     _catalog(hosts, prefix + "{count: 0}}\n")
@@ -137,7 +137,7 @@ def test_ready_host_requires_values_for_placeholders_used_in_source(tmp_path: Pa
     config = _config(tmp_path)
     source = Path(config.templates_root) / "setup.ks"
     source.write_text("# Site: {{ site }}", encoding="utf-8")
-    _catalog(Path(config.templates_file), f"  - {{id: t, name: Setup, template_type: kickstart, content_path: '{source}', allowed_variables: [site, unused]}}\n")
+    _catalog(Path(config.templates_file), f"  - {{id: t, name: Setup, template_type: kickstart, content_path: '{source}', optional_variables: [site, unused]}}\n")
     host = "  - {id: h, hostname: host.example, mac_addresses: ['02:00:00:00:00:01'], provisioning_state: ready, template_id: t"
     _catalog(Path(config.hosts_file), host + "}\n")
     assert any(item.message == "Missing required template variables: site." for item in validate_catalogs(config))
@@ -157,7 +157,7 @@ def test_template_reports_non_scalar_defaults_without_a_host(tmp_path: Path) -> 
         Path(config.templates_file),
         "  - id: setup\n    name: Setup\n    template_type: kickstart\n"
         f"    content_path: '{source}'\n"
-        "    allowed_variables: [site, count]\n"
+        "    optional_variables: [site, count]\n"
         "    variable_defaults: {site: [lab], count: 0}\n",
     )
     finding, = validate_catalogs(config)
@@ -169,16 +169,16 @@ def test_required_template_variables_must_be_unique_allowlisted_names(tmp_path: 
     config = _config(tmp_path)
     content = Path(config.templates_root) / "setup.ks"
     content.touch()
-    fields = f"template_type: kickstart, content_path: '{content}', allowed_variables: [site_name]"
+    fields = f"template_type: kickstart, content_path: '{content}', optional_variables: [site_name]"
     _catalog(
         Path(config.templates_file),
-        f"  - {{id: a, name: Valid, {fields}, required_variables: [site_name]}}\n"
-        f"  - {{id: b, name: Invalid, {fields}, required_variables: [other, other]}}\n"
+        f"  - {{id: a, name: Valid, {fields}, required_variables: [different]}}\n"
+        f"  - {{id: b, name: Invalid, {fields}, required_variables: [site_name, site_name]}}\n"
         f"  - {{id: c, name: Wrong shape, {fields}, required_variables: site_name}}\n",
     )
     duplicate, undeclared, shape = validate_catalogs(config)
     assert "duplicate names" in duplicate.message
-    assert "listed in allowed_variables" in undeclared.message
+    assert "cannot be both optional and required" in undeclared.message
     assert duplicate.location == undeclared.location
     assert undeclared.location.startswith("Templates, line 4, column ")
     assert "must be a list" in shape.message
@@ -191,9 +191,9 @@ def test_template_variable_declarations(tmp_path: Path) -> None:
     prefix = f"template_type: kickstart, content_path: '{content}'"
     _catalog(
         Path(config.templates_file),
-        f"  - {{id: a, name: Valid, {prefix}, allowed_variables: [site_name, disk2]}}\n"
-        f"  - {{id: b, name: Duplicate, {prefix}, allowed_variables: [site_name, site_name]}}\n"
-        f"  - {{id: c, name: Invalid, {prefix}, allowed_variables: [site.name, 42]}}\n"
+        f"  - {{id: a, name: Valid, {prefix}, optional_variables: [site_name, disk2]}}\n"
+        f"  - {{id: b, name: Duplicate, {prefix}, optional_variables: [site_name, site_name]}}\n"
+        f"  - {{id: c, name: Invalid, {prefix}, optional_variables: [site.name, 42]}}\n"
         f"  - {{id: d, name: Omitted, {prefix}}}\n",
     )
     duplicate, invalid = validate_catalogs(config)
@@ -220,7 +220,7 @@ def test_template_variable_defaults_require_an_allowlisted_mapping(tmp_path: Pat
     config = _config(tmp_path)
     content = Path(config.templates_root) / "setup.ks"
     content.touch()
-    common = f"template_type: kickstart, content_path: '{content}', allowed_variables: [site_name]"
+    common = f"template_type: kickstart, content_path: '{content}', optional_variables: [site_name]"
     _catalog(
         Path(config.templates_file),
         f"  - {{id: a, name: Valid, {common}, variable_defaults: {{site_name: lab}}}}\n"
@@ -229,7 +229,7 @@ def test_template_variable_defaults_require_an_allowlisted_mapping(tmp_path: Pat
     )
     shape, undeclared = validate_catalogs(config)
     assert shape.resource == "Wrong shape" and "mapping" in shape.message
-    assert undeclared.resource == "Undeclared" and "allowed_variables" in undeclared.message
+    assert undeclared.resource == "Undeclared" and "optional_variables" in undeclared.message
     assert undeclared.location.startswith("Templates, line 5, column ")
 
 

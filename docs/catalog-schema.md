@@ -36,7 +36,7 @@ interfaces:
     ipv4_netmask: 255.255.255.0
 ```
 
-Add `interfaces` to a template's `allowed_variables` to allow all supported
+Add `interfaces` to a template's `optional_variables` to allow all supported
 dotted interface references for the selected host. To limit access, allowlist
 individual references such as `interfaces.eno2.ipv4_address` instead. Both
 forms allow `{{ interfaces.eno2.ipv4_address }}`. A missing NIC or field still
@@ -76,7 +76,7 @@ digits, and underscores, starting with a letter or underscore. The names
 `all` and `ungrouped` are reserved.
 
 To use `{{ hostname }}` in a template, add `hostname` to its
-`allowed_variables`. The host's top-level `hostname` supplies the value
+`optional_variables`. The host's top-level `hostname` supplies the value
 unless the host explicitly defines `variables.hostname`. The template
 default applies when neither host value is available.
 Allowlist `short_hostname` to use `{{ short_hostname }}`. This reserved
@@ -200,14 +200,12 @@ use `ANSIBLE_ROOT`.
 Template content files may be at most `MAX_TEMPLATE_BYTES` bytes (1 MiB by
 default). Oversized files are reported at the `content_path` field.
 
-Use `allowed_variables: [site_name, disk_device]` to declare user-defined
-names for a template. Names are case-sensitive and must be unique. Use ASCII
-letters, digits, and underscores, starting with a letter or underscore.
-An omitted list allows no variables. A template can declare fallback values
-for its allowed names with `variable_defaults: {site_name: lab}`.
-Use `required_variables: [site_name]` to declare names that must have values
-when rendering. Each name must appear in the allowlist and may appear only
-once in the required list.
+Declare names in `optional_variables` or `required_variables`. The lists
+together define which variables the template can use. Names are case-sensitive
+and must be unique across both lists. For example, use
+`optional_variables: [site_name]` and `required_variables: [disk_device]`.
+A template can provide fallback values for names in either list with
+`variable_defaults: {site_name: lab}`.
 For ready and staged hosts, validation checks required names against the host's
 `variables` first and then the selected template's `variable_defaults` when the
 host omits a name. An explicit YAML null counts as missing. False and zero count

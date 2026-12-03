@@ -749,7 +749,7 @@ def _template_value(name: str, host: dict, values: dict, defaults: dict, install
 
 def _render_template_preview(source: str, host: dict, template: dict, limit: int, installer: Optional[dict] = None,
                              *, for_publish: bool = False) -> str:
-    allowed = template.get("allowed_variables", [])
+    allowed = template.get("optional_variables", [])
     required = template.get("required_variables", [])
     defaults = template.get("variable_defaults", {})
     values = host.get("variables", {})
@@ -757,9 +757,9 @@ def _render_template_preview(source: str, host: dict, template: dict, limit: int
         raise ValueError("Check the variable declarations on the host and template.")
     if any(not isinstance(name, str) or not TEMPLATE_NAME_PATTERN.fullmatch(name) for name in allowed + required):
         raise ValueError("Check the variable names declared on the template.")
-    allowed_names = set(allowed)
-    if len(allowed_names) != len(allowed) or len(set(required)) != len(required) or any(
-        not _template_name_allowed(name, allowed_names) for name in set(required) | defaults.keys()
+    allowed_names = set(allowed) | set(required)
+    if len(allowed_names) != len(allowed) + len(required) or any(
+        not _template_name_allowed(name, allowed_names) for name in defaults
     ):
         raise ValueError("Check the template allowlist for duplicate or undeclared names.")
     missing = sorted(name for name in required if _template_value(name, host, values, defaults, installer) is None)
@@ -814,7 +814,7 @@ def _template_preview_selector(template_id: str, hosts: List[Dict[str, Any]]) ->
 
 def _template_variable_reference(template: Dict[str, Any]) -> str:
     heading = "<h2>Template variables</h2>"
-    allowed = template.get("allowed_variables", [])
+    allowed = template.get("optional_variables", [])
     required = template.get("required_variables", [])
     defaults = template.get("variable_defaults", {})
     if not isinstance(allowed, list) or not isinstance(required, list) or not isinstance(defaults, dict):
@@ -822,15 +822,15 @@ def _template_variable_reference(template: Dict[str, Any]) -> str:
     names = allowed + required
     if any(not isinstance(name, str) or not TEMPLATE_NAME_PATTERN.fullmatch(name) for name in names):
         return heading + "<p>Variable declarations are invalid. See validation findings.</p>"
-    allowed_names = set(allowed)
-    if len(allowed_names) != len(allowed) or len(set(required)) != len(required) or any(
-        not _template_name_allowed(name, allowed_names) for name in set(required) | defaults.keys()
+    allowed_names = set(allowed) | set(required)
+    if len(allowed_names) != len(allowed) + len(required) or any(
+        not _template_name_allowed(name, allowed_names) for name in defaults
     ):
         return heading + "<p>Variable declarations are invalid. See validation findings.</p>"
-    if not allowed:
+    if not allowed_names:
         return heading + "<p>No variables are declared.</p>"
     required_names = set(required)
-    documented_names = allowed + [name for name in required if name not in allowed_names]
+    documented_names = required + allowed
     rows = "".join(
         "<tr><th scope=\"row\"><code>{}</code></th><td>{}</td><td>{}</td></tr>".format(
             html.escape(name), "Yes" if name in required_names else "No",
@@ -1363,35 +1363,31 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
     template_placeholders = {}
     for template in catalogs["templates"]:
         resource = str(template.get("name") or template["id"])
-        allowed_variables = template.get("allowed_variables", [])
-        valid_allowlist = isinstance(allowed_variables, list) and all(
-            isinstance(name, str) and TEMPLATE_NAME_PATTERN.fullmatch(name)
-            for name in allowed_variables
-        )
-        if not valid_allowlist:
-            message = "allowed_variables must be a list of identifiers or supported dotted interface or network references."
-            report("templates", template, Finding("error", resource, message), "allowed_variables")
-        elif len(allowed_variables) != len(set(allowed_variables)):
-            report("templates", template, Finding("error", resource, "allowed_variables contains duplicate names."), "allowed_variables")
-        required_variables = template.get("required_variables", [])
-        if not isinstance(required_variables, list) or any(
-            not isinstance(name, str) or not TEMPLATE_NAME_PATTERN.fullmatch(name)
-            for name in required_variables
-        ):
-            message = "required_variables must be a list of valid variable names."
-            report("templates", template, Finding("error", resource, message), "required_variables")
-        else:
-            required_names = set(required_variables)
-            if len(required_names) != len(required_variables):
-                report("templates", template, Finding("error", resource, "required_variables contains duplicate names."), "required_variables")
-            if valid_allowlist and any(not _template_name_allowed(name, allowed_variables) for name in required_names):
-                message = "Every required_variables name must be listed in allowed_variables."
+        declarations = {}
+        for field in ("optional_variables", "required_variables"):
+            variables = template.get(field, [])
+            if not isinstance(variables, list) or any(
+                not isinstance(name, str) or not TEMPLATE_NAME_PATTERN.fullmatch(name) for name in variables
+            ):
+                message = f"{field} must be a list of identifiers or supported dotted interface or network references."
+                report("templates", template, Finding("error", resource, message), field)
+                continue
+            declarations[field] = set(variables)
+            if len(declarations[field]) != len(variables):
+                report("templates", template, Finding("error", resource, f"{field} contains duplicate names."), field)
+        valid_allowlist = len(declarations) == 2
+        allowed_names = set().union(*declarations.values())
+        if valid_allowlist:
+            overlap = declarations["optional_variables"] & declarations["required_variables"]
+            if overlap:
+                message = "Variables cannot be both optional and required: " + ", ".join(sorted(overlap)) + "."
                 report("templates", template, Finding("error", resource, message), "required_variables")
         defaults = template.get("variable_defaults", {})
         if not isinstance(defaults, dict):
             report("templates", template, Finding("error", resource, "variable_defaults must be a mapping of names to values."), "variable_defaults")
-        elif valid_allowlist and any(not _template_name_allowed(name, allowed_variables) for name in defaults):
-            report("templates", template, Finding("error", resource, "Every variable_defaults key must be listed in allowed_variables."), "variable_defaults")
+        elif valid_allowlist and any(not _template_name_allowed(name, allowed_names) for name in defaults):
+            message = "Every variable_defaults key must be listed in optional_variables or required_variables."
+            report("templates", template, Finding("error", resource, message), "variable_defaults")
         template_type = template.get("template_type")
         path = template.get("content_path")
         root = _template_content_root(template_type, config)
@@ -1421,7 +1417,7 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                     report("templates", template, Finding("error", resource, "Template source could not be read as UTF-8 within the size limit."), "content_path")
                 else:
                     issues = []
-                    chunks = _checked_template_chunks(source, set(allowed_variables), issues)
+                    chunks = _checked_template_chunks(source, allowed_names, issues)
                     if issues:
                         for message in issues:
                             report("templates", template, Finding("error", resource, message), "content_path")
@@ -1471,13 +1467,13 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
             if template:
                 template_roles.append((template_field, template.get("role_ids"), "The selected template references a role with validation errors."))
                 required = template.get("required_variables", [])
-                allowed = template.get("allowed_variables", [])
+                allowed = template.get("optional_variables", [])
                 defaults = template.get("variable_defaults", {})
                 if isinstance(required, list) and isinstance(allowed, list) and isinstance(variables, dict) and isinstance(defaults, dict):
                     missing = sorted({
                         name for name in (*required, *template_placeholders.get(template_id, ()))
                         if isinstance(name, str) and TEMPLATE_NAME_PATTERN.fullmatch(name)
-                        and _template_name_allowed(name, allowed) and _template_value(name, host, variables, defaults, installer) is None
+                        and _template_name_allowed(name, (*allowed, *required)) and _template_value(name, host, variables, defaults, installer) is None
                     })
                     if missing:
                         message = "Missing required template variables: " + ", ".join(missing) + "."
@@ -2051,6 +2047,14 @@ def _template_variable_from_form_fields(name: str) -> bool:
     } or name.split(".", 1)[0] in {"interfaces", "networks"}
 
 
+def _declared_template_names(template):
+    return {
+        name for field in ("optional_variables", "required_variables")
+        if isinstance(names := template.get(field), list)
+        for name in names if isinstance(name, str)
+    }
+
+
 def _required_template_names(template: dict, allowed_names: set, config: Config) -> set:
     required = template.get("required_variables", [])
     names = {name for name in required if isinstance(name, str)} if isinstance(required, list) else set()
@@ -2073,11 +2077,10 @@ def _missing_editable_template_variables(host: dict, catalogs: dict, config: Con
     for template in catalogs["templates"]:
         if template["id"] not in selected:
             continue
-        allowed = template.get("allowed_variables", [])
         defaults = template.get("variable_defaults", {})
-        if not isinstance(allowed, list) or not isinstance(defaults, dict):
+        if not isinstance(defaults, dict):
             continue
-        allowed_names = {name for name in allowed if isinstance(name, str)}
+        allowed_names = _declared_template_names(template)
         for name in _required_template_names(template, allowed_names, config) & allowed_names:
             if (
                 _editable_template_variable(name, values.get(name))
@@ -3216,11 +3219,11 @@ CATALOG_DETAIL_FIELDS = {
         "kernel_path", "initrd_path", "efi_path", "kickstart_path", "stage2_path", "retired",
     ),
     "roles": (
-        "role_path", "version", "metadata", "allowed_variables", "required_variables", "variable_defaults",
+        "role_path", "version", "metadata", "optional_variables", "required_variables", "variable_defaults",
         "retired",
     ),
     "templates": (
-        "content_path", "installer_id", "role_ids", "allowed_variables", "required_variables",
+        "content_path", "installer_id", "role_ids", "optional_variables", "required_variables",
         "variable_defaults", "retired",
     ),
 }
@@ -5409,7 +5412,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
     elif template:
         labels.update({
             "template_type": "Template type", "content_path": "Template source path", "installer_id": "Installer",
-            "allowed_variables": "Allowed variables (one per line)", "required_variables": "Required variables (one per line)",
+            "optional_variables": "Optional variables (one per line)", "required_variables": "Required variables (one per line)",
             "variable_defaults": "Variable defaults (JSON object)",
         })
     else:
@@ -5461,7 +5464,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
         fields = []
         for name, label in labels.items():
             raw = values.get(name)
-            if name in ("allowed_variables", "required_variables") and isinstance(raw, list):
+            if name in ("optional_variables", "required_variables") and isinstance(raw, list):
                 raw = "\n".join(str(value) for value in raw)
             elif name == "variable_defaults":
                 defaults = raw if isinstance(raw, dict) else {}
@@ -5470,7 +5473,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
                 }, indent=2, ensure_ascii=True)
             value = html.escape(raw, quote=True) if isinstance(raw, str) else ""
             fields.append(f'<label for="{name}">{label}</label>')
-            if name in {"description", "allowed_variables", "required_variables", "variable_defaults"}:
+            if name in {"description", "optional_variables", "required_variables", "variable_defaults"}:
                 fields.append(f'<textarea id="{name}" name="{name}">{value}</textarea>')
             elif name == "enabled":
                 enabled = raw is not False and raw != "false"
@@ -5617,7 +5620,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
                 for name, value in values.items():
                     if name == "enabled":
                         record[name] = value == "true"
-                    elif name in ("allowed_variables", "required_variables"):
+                    elif name in ("optional_variables", "required_variables"):
                         record[name] = [line.strip() for line in value.splitlines() if line.strip()]
                     elif name == "variable_defaults":
                         existing = record.get(name, {})
@@ -6001,8 +6004,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         for template in catalogs["templates"]:
             if template["id"] not in selected_template_ids:
                 continue
-            allowed = template.get("allowed_variables", [])
-            allowed_names = {name for name in allowed if isinstance(name, str)} if isinstance(allowed, list) else set()
+            allowed_names = _declared_template_names(template)
             required_names = _required_template_names(template, allowed_names, config)
             editable_names = {name for name in allowed_names if not _template_variable_from_form_fields(name)}
             defaults = template.get("variable_defaults", {})
@@ -6839,8 +6841,7 @@ def dispatch(
             return _html_response(title, "<p>The host or template was not found.</p>", "404 Not Found", public=False, identity=identity, config=active)
         installer = None
         installer_id = host.get("installer_id")
-        allowed = template.get("allowed_variables", [])
-        if isinstance(installer_id, str) and installer_id and isinstance(allowed, list) and any(name in allowed for name in INSTALLER_TEMPLATE_PATHS):
+        if isinstance(installer_id, str) and installer_id and _declared_template_names(template).intersection(INSTALLER_TEMPLATE_PATHS):
             try:
                 installer = next((record for record in load_catalog(active.installers_file) if record["id"] == installer_id), None)
             except CatalogError as error:

@@ -272,10 +272,10 @@ Each template record shall support `id`, `name`, `description`, `template_type`,
 - `template_type` shall distinguish `kickstart`, `boot`, `ansible`, and other explicitly supported renderer types.
 - Template bodies are source content, not Markdown descriptions; they must be displayed/edited as escaped plaintext with monospace formatting.
 - Rendering shall substitute only an allowlisted set of variables and shall never execute arbitrary Python, shell, Jinja expressions with unsafe functions, or filesystem access.
-- Template records may declare `allowed_variables` as a case-sensitive list of unique identifiers matching `[A-Za-z_][A-Za-z0-9_]*` or supported dotted interface references. Omission means an empty allowlist. The allowlist applies to that template and does not define where values come from or which scope takes precedence.
-- Templates may declare `variable_defaults` as a mapping of template-scoped fallback values. Every key must appear in that template's `allowed_variables`.
+- Template records may declare `optional_variables` as a case-sensitive list of unique identifiers matching `[A-Za-z_][A-Za-z0-9_]*` or supported dotted interface references. The union of optional and required names defines the template's allowlist. Variable scopes and precedence govern how values are resolved.
+- Templates may declare `variable_defaults` as a mapping of template-scoped fallback values. Every key must be declared by that template in `optional_variables` or `required_variables`.
 - The host editor shall group editable variables for each selected template into those declared in `required_variables` or referenced in the template source without a non-null default, those with a non-null template default, and the remaining optional variables. The editor shall insert placeholders for missing required values. Values supplied by other form fields shall be excluded from these groups.
-- Templates may declare `required_variables` as a list of unique names from their `allowed_variables`. Omission means no explicitly required variables.
+- Templates may declare required names in `required_variables`. Both lists must contain unique names, and a name shall not appear in both.
 - For ready and staged hosts, validation shall report required template variables without values. A host variable takes precedence over the selected template's default for the same name. An explicit null counts as missing.
 - Missing required variables, invalid references, duplicate generated target paths, and malformed rendered output shall block staging/apply.
 - Editing a template shall not automatically overwrite previously deployed files. A preview and explicit apply are required.

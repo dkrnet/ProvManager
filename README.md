@@ -542,7 +542,7 @@ use `ANSIBLE_ROOT`. Give the CGI account read access to the source directories
 and permission to replace files there if using the source editor.
 
 Choose the template type and an existing source file under that type's
-configured root. Enter allowed and required variable names one per line.
+configured root. Enter optional and required variable names one per line. Declare each name once across both lists.
 Defaults use a JSON object. Check the Ansible roles to assign and use the
 arrows to order them. Changes write to `TEMPLATES_FILE`. The CGI account
 needs permission to replace that file in its parent directory.

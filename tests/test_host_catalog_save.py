@@ -123,7 +123,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     (tmp_path / "templates_file").write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
-        "allowed_variables: [site_name, mirror_count, hostname, notes, networks, interfaces.eno1.ipv4_address, "
+        "optional_variables: [notes, networks, interfaces.eno1.ipv4_address, "
         "installer_kernel_path, role_ids, extra], required_variables: [site_name, mirror_count, hostname], "
         "variable_defaults: {mirror_count: 0}}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{boot_source}'}}\n",

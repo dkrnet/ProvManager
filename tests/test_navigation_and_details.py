@@ -472,11 +472,11 @@ def test_template_editor_saves_declarations_and_ordered_roles(tmp_path: Path) ->
     }
     fields.update({
         "name": "Setup", "description": "", "template_type": "kickstart", "content_path": str(source),
-        "installer_id": "", "enabled": "true", "allowed_variables": "site\ncount", "required_variables": "site",
+        "installer_id": "", "enabled": "true", "optional_variables": "count", "required_variables": "site",
         "variable_defaults": '{"count": 0}', "role_ids": ["updates", "base"],
     })
-    rejected = request("template_create_submit", "POST", record_id, {**fields, "allowed_variables": "count"})
-    assert rejected.status.startswith("400") and b"Every required_variables name" in rejected.body
+    rejected = request("template_create_submit", "POST", record_id, {**fields, "optional_variables": "site\ncount"})
+    assert rejected.status.startswith("400") and b"Variables cannot be both optional and required: site." in rejected.body
     assert target.read_bytes() == original and not audit.read_bytes()
     result = request("template_create_submit", "POST", record_id, fields)
     assert ("Location", f"?action=template_view&id={record_id}") in result.headers
@@ -735,7 +735,7 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
                      audit_log_file=str(audit), lock_dir=str(tmp_path), enable_kickstart_publish=True)
     host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready",
             "installer_id": "i", "kickstart_template_id": "ks"}
-    template = {"id": "ks", "template_type": "kickstart", "content_path": str(source), "allowed_variables": ["hostname"]}
+    template = {"id": "ks", "template_type": "kickstart", "content_path": str(source), "optional_variables": ["hostname"]}
     installer = {"id": "i", "kickstart_path": "https://example.test/ks/{{ short_hostname }}.cfg"}
     catalogs = {"hosts": [host], "templates": [template], "installers": [installer]}
     monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: (catalogs, []))
@@ -842,7 +842,7 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
                 "eno1": {"mac_address": "02:00:00:00:00:01"},
                 "eno2": {"mac_address": "BC:24:11:60:B4:CC"},
             }}
-    template = {"id": "boot", "template_type": "boot", "content_path": str(source), "allowed_variables": ["hostname"]}
+    template = {"id": "boot", "template_type": "boot", "content_path": str(source), "optional_variables": ["hostname"]}
     installer = {"id": "i"}
     catalogs = {"hosts": [host], "templates": [template], "installers": [installer]}
     monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: (catalogs, []))
@@ -918,7 +918,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
         "hosts": [host], "roles": [],
         "installers": [{"id": "i", "kickstart_path": "https://example.test/ks/{{ short_hostname }}.cfg"}],
         "templates": [
-            {"id": "boot", "template_type": "boot", "content_path": str(boot), "allowed_variables": ["hostname"]},
+            {"id": "boot", "template_type": "boot", "content_path": str(boot), "optional_variables": ["hostname"]},
             {"id": "ks", "template_type": "kickstart", "content_path": str(kickstart)},
         ],
     }
@@ -1398,7 +1398,7 @@ def test_template_detail_lists_variable_requirements_and_default_availability(tm
     config = _config(tmp_path)
     Path(config.templates_file).write_text(
         "schema_version: 1\nrecords:\n"
-        "  - {id: setup, name: Setup, allowed_variables: [site, flag], "
+        "  - {id: setup, name: Setup, optional_variables: [flag], "
         "required_variables: [site], variable_defaults: {flag: false}}\n",
         encoding="utf-8",
     )
@@ -1415,7 +1415,7 @@ def test_rendered_template_preview_is_allowlisted_escaped_and_authorized(tmp_pat
     source.write_text("{{ site }} {{ count }} {{ api_token }}", encoding="utf-8")
     Path(config.hosts_file).write_text("schema_version: 1\nrecords: [{id: host, template_id: setup, variables: {site: '<lab>', api_token: private-value}}]\n", encoding="utf-8")
     Path(config.templates_file).write_text(
-        f"schema_version: 1\nrecords: [{{id: setup, name: Setup, template_type: kickstart, content_path: '{source}', allowed_variables: [site, count, api_token], variable_defaults: {{site: default, count: 0}}}}]\n",
+        f"schema_version: 1\nrecords: [{{id: setup, name: Setup, template_type: kickstart, content_path: '{source}', optional_variables: [site, count, api_token], variable_defaults: {{site: default, count: 0}}}}]\n",
         encoding="utf-8",
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
@@ -1472,9 +1472,9 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
     Path(config.templates_file).write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Kickstart, template_type: kickstart, content_path: '{ks}', "
-        "allowed_variables: [ipv4_address, mac_address, mac_addresses, role_ids]}\n"
+        "optional_variables: [ipv4_address, mac_address, mac_addresses, role_ids]}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{boot}', "
-        "allowed_variables: [hostname, short_hostname, installer_kernel_path, installer_initrd_path, installer_efi_path, installer_kickstart_path, installer_stage2_path], "
+        "optional_variables: [installer_initrd_path, installer_efi_path, installer_kickstart_path, installer_stage2_path], "
         "required_variables: [hostname, short_hostname, installer_kernel_path], variable_defaults: {hostname: fallback.example}}\n",
         encoding="utf-8",
     )
@@ -1544,7 +1544,7 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
     ).body
 
 
-@pytest.mark.parametrize("interface_allowlist", ["interfaces", "interfaces.eno2.ipv4_address, interfaces.eno2.ipv4_netmask"])
+@pytest.mark.parametrize("interface_allowlist", ["interfaces", "interfaces.eno2.ipv4_netmask"])
 def test_template_preview_resolves_individual_and_provisioning_interface_fields(tmp_path: Path, interface_allowlist: str) -> None:
     config = _config(tmp_path)
     source = Path(config.templates_root) / "setup.ks"
@@ -1558,7 +1558,7 @@ def test_template_preview_resolves_individual_and_provisioning_interface_fields(
     )
     Path(config.templates_file).write_text(
         f"schema_version: 1\nrecords: [{{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
-        f"allowed_variables: [provisioning_interface, ipv4_address, {interface_allowlist}], "
+        f"optional_variables: [provisioning_interface, ipv4_address, {interface_allowlist}], "
         "required_variables: [interfaces.eno2.ipv4_address]}]\n",
         encoding="utf-8",
     )
@@ -1592,9 +1592,9 @@ def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
     source.write_text("{{ networks.storage.interface }} {{ networks.storage.ipv4_address }}{{ networks.storage.ipv4_prefix }} {{ networks.storage.connection_name }}", encoding="utf-8")
     Path(config.templates_file).write_text(
         "schema_version: 1\nrecords:\n"
-        f"  - {{id: ks, name: Kickstart, template_type: kickstart, content_path: '{source}', allowed_variables: [networks]}}\n"
+        f"  - {{id: ks, name: Kickstart, template_type: kickstart, content_path: '{source}', optional_variables: [networks]}}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}', "
-        "allowed_variables: [networks.storage.interface, networks.storage.ipv4_address, networks.storage.ipv4_prefix, networks.storage.connection_name]}\n",
+        "optional_variables: [networks.storage.interface, networks.storage.ipv4_address, networks.storage.ipv4_prefix, networks.storage.connection_name]}\n",
         encoding="utf-8",
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
@@ -1742,9 +1742,9 @@ def test_list_name_links_to_stable_record_id(tmp_path: Path) -> None:
     ("installers", "installer", "name", ["ID", "Name", "Description", "Enabled", "Source Type"],
      ["Kernel Path", "Initrd Path", "EFI Path"]),
     ("roles", "role", "name", ["ID", "Name", "Description", "Enabled", "Type"],
-     ["Allowed Variables", "Required Variables", "Variable Defaults"]),
+     ["Optional Variables", "Required Variables", "Variable Defaults"]),
     ("templates", "template", "name", ["ID", "Name", "Description", "Enabled", "Template Type"],
-     ["Allowed Variables", "Required Variables", "Variable Defaults"]),
+     ["Optional Variables", "Required Variables", "Variable Defaults"]),
 ])
 def test_detail_fields_follow_catalog_order(tmp_path, catalog, kind, name, first_fields, grouped_fields):
     config = _config(tmp_path)
