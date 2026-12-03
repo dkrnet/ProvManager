@@ -98,6 +98,8 @@ To use a custom banner, set `BANNER_FILE` to the image's browser URL, such as
 Set `BANNER_DIMENSIONS=750x50` for a 750 × 50 image. The custom image replaces
 the default gradient and title in the banner area.
 
+### Configure DHCP publishing
+
 DHCP preview shows the reservations and the one-time include line for the
 administrator to add at the end of the main ISC DHCP configuration. With the
 default paths, the line is `include "/etc/dhcp/provmanager-hosts.conf";`.
@@ -146,6 +148,14 @@ If the contents already match, there is nothing to apply or back up.
 Paths and supported settings are governed by the application requirements and optional `KEY=value` site configuration. Writable directories and privileged integration paths must be provisioned by an administrator; browser requests must not silently create arbitrary privileged directories.
 
 ### SELinux access to the managed DHCP include
+
+On an SELinux-enforcing host, set up this policy before enabling
+`ENABLE_DHCP_APPLY`. The CGI needs access to replace the managed include
+and to read the DHCP configuration used by the validator. ISC DHCP needs
+read access to the managed include. The example policy grants the named CGI
+domain access to DHCP configuration labeled `dhcp_etc_t` and gives both
+domains the appropriate access to the dedicated include type. Confirm
+separately that the CGI can execute the configured `DHCP_VALIDATOR_FILE`.
 
 Use a dedicated type for the managed include directory. ProvManager creates a
 temporary file in that directory and renames it over the old include. Label
@@ -474,8 +484,10 @@ python3 -m venv .venv
 6. **Verify the installation.** Sign in, open **Validation**, and fix any
    catalog or file-access errors. On SELinux systems, use the
    [TFTP access instructions](#selinux-access-to-tftp-boot-files) if the CGI
-   cannot read boot assets. For publishing, follow the setup for
-   [DHCP](#default-filesystem-layout),
+   cannot read boot assets. If enabling DHCP Apply on an SELinux system,
+   follow [SELinux access to the managed DHCP include](#selinux-access-to-the-managed-dhcp-include)
+   before the first Apply. For publishing, follow the setup for
+   [DHCP](#configure-dhcp-publishing),
    [Kickstart](#publish-a-per-host-kickstart-file),
    [UEFI boot](#publish-a-per-host-uefi-grub-configuration), and
    [Ansible inventory](#publish-the-ansible-inventory) before enabling those
