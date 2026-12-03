@@ -2039,6 +2039,29 @@ def _parse_template_variables(text: str, *, allow_dotted: bool = False) -> dict:
     return variables
 
 
+def _parse_template_defaults(text: str) -> dict:
+    defaults = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        name, separator, raw = line.partition("=")
+        name, raw = name.strip(), raw.strip()
+        if not separator:
+            raise CatalogError(f"Enter one key=value pair per line. Line {number} is missing an equals sign.")
+        if name in defaults:
+            raise CatalogError(f"Duplicate variable default on line {number}.")
+        try:
+            value = json.loads(raw)
+        except (ValueError, RecursionError):
+            if raw.startswith('"'):
+                raise CatalogError(f"Invalid quoted text on line {number}.") from None
+            value = raw
+        if not _editable_template_variable(name, value, allow_dotted=True):
+            raise CatalogError(f"Use a valid, non-sensitive name and a scalar value on line {number}.")
+        defaults[name] = value
+    return defaults
+
+
 def _template_variable_from_form_fields(name: str) -> bool:
     return name in {
         "hostname", "short_hostname", "ipv4_address", "mac_address", "mac_addresses", "role_ids",
@@ -5413,7 +5436,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
         labels.update({
             "template_type": "Template type", "content_path": "Template source path", "installer_id": "Installer",
             "optional_variables": "Optional variables (one per line)", "required_variables": "Required variables (one per line)",
-            "variable_defaults": "Variable defaults (JSON object)",
+            "variable_defaults": "Variable defaults (one key=value per line)",
         })
     else:
         labels["role_path"] = "Role path"
@@ -5468,9 +5491,11 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
                 raw = "\n".join(str(value) for value in raw)
             elif name == "variable_defaults":
                 defaults = raw if isinstance(raw, dict) else {}
-                raw = json.dumps({
-                    key: value for key, value in defaults.items() if _editable_template_variable(key, value, allow_dotted=True)
-                }, indent=2, ensure_ascii=True)
+                raw = "\n".join(
+                    f"{key}={json.dumps(value, ensure_ascii=True)}"
+                    for key, value in defaults.items()
+                    if _editable_template_variable(key, value, allow_dotted=True)
+                )
             value = html.escape(raw, quote=True) if isinstance(raw, str) else ""
             fields.append(f'<label for="{name}">{label}</label>')
             if name in {"description", "optional_variables", "required_variables", "variable_defaults"}:
@@ -5585,7 +5610,7 @@ def _catalog_editor(action, environ, body, record_id, config, identity):
     defaults = {}
     if template:
         try:
-            defaults = _parse_template_variables(values["variable_defaults"], allow_dotted=True)
+            defaults = _parse_template_defaults(values["variable_defaults"])
         except CatalogError as error:
             return page(form(values, revision, str(error), role_ids=role_ids), "400 Bad Request")
     event_id = str(uuid.uuid4())

@@ -435,6 +435,13 @@ python3 -m venv .venv
    directory. Make `provmanager.cgi` executable. Its default shebang uses
    `python3` from the CGI environment's search path. If using a virtual
    environment, point the installed CGI's shebang to that interpreter.
+
+   On RHEL 9, RPMs can provide some of the Python dependencies. The EPEL 9
+   packages used in a RHEL 9 installation were `python3-bleach`,
+   `python3-html5lib`, `python3-html5lib+chardet`, and
+   `python3-webencodings`. Ensure PyYAML and Python-Markdown are also
+   available to the CGI interpreter. Use `requirements.txt` for any
+   dependencies your RPM repositories do not provide.
 2. **Configure paths and groups.** Copy `provmanager.conf.example` to
    `/etc/provmanager.conf` and set your site paths. If you use a different
    configuration file, set `PROVMANAGER_CONFIG` in the CGI environment.
@@ -456,13 +463,24 @@ python3 -m venv .venv
 4. **Configure authentication.** Adapt
    [the Apache form authentication example](provmanager-form-auth.conf.example)
    for your HTTPS site. It assumes Apache CGI support, PAM authentication,
-   and the application groups. Apache passes `REMOTE_USER` to ProvManager.
+   and the application groups. On RHEL 9, Apache form authentication is
+   likely to need the `mod_session` and `mod_authnz_pam` RPMs. Both were
+   installed from RHEL 9 installation media. Verify that Apache loads the
+   form, session, session-cookie, and PAM modules listed in the example.
+   Apache passes `REMOTE_USER` to ProvManager.
    For editing, checkpoint creation, or publishing, generate a site secret
    with `openssl rand -hex 32`. Set it in the administrator-only Apache
    configuration, inside the `<Location>` for the CGI.
 
    ```apache
    SetEnv PROVMANAGER_CSRF_SECRET "paste-generated-value-here"
+   ```
+
+   On an SELinux-enforcing RHEL 9 host using Apache PAM authentication,
+   enable the SELinux boolean that permits Apache to use PAM:
+
+   ```sh
+   sudo setsebool -P httpd_mod_auth_pam on
    ```
 
    Keep the secret outside Git and the web root. Run
@@ -477,6 +495,21 @@ python3 -m venv .venv
    `LOCK_DIR` and a separate audit file at `AUDIT_LOG_FILE`. For example,
    an audit file owned by `root:apache` with mode `0660` permits CGI reads
    and appends. Keep lock files in place across saves.
+
+   On SELinux-enforcing RHEL 9, label the ProvManager audit file
+   `httpd_sys_ra_content_t` so the CGI can append events and read them on
+   the **Audit Log** page. For the default `AUDIT_LOG_FILE`, run:
+
+   ```sh
+   sudo semanage fcontext -a -t httpd_sys_ra_content_t '/var/log/provmanager/audit\.log'
+   sudo restorecon -v /var/log/provmanager/audit.log
+   ```
+
+   If you configure a different audit file, use its path in both commands.
+   Use `-m` in place of `-a` if a local file-context rule already exists
+   for that exact path. Verify access by saving an edit and opening
+   **Audit Log** as an Application Admin.
+
    For checkpoints, create a private writable `GENERATED_OUTPUT_DIR`
    separate from source and publishing directories. Provision private
    `BACKUP_DIR` for publishing and restores, and private
@@ -598,7 +631,10 @@ and permission to replace files there if using the source editor.
 
 Choose the template type and an existing source file under that type's
 configured root. Enter optional and required variable names one per line. Declare each name once across both lists.
-Defaults use a JSON object. Check the Ansible roles to assign and use the
+Enter variable defaults as one `key=value` pair per line. For example, use
+`site_name=lab`, `mirror_count=2`, or `use_proxy=false`. Use double quotes
+to keep a value such as `"false"` as text. ProvManager saves the pairs as
+a mapping in the template catalog. Check the Ansible roles to assign and use the
 arrows to order them. Changes write to `TEMPLATES_FILE`. The CGI account
 needs permission to replace that file in its parent directory.
 
