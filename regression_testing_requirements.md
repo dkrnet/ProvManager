@@ -136,7 +136,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 ## 5.3 Sample provisioning records
 
 - Use at least two independent hosts, one disabled host, an incomplete host, and a ready host with valid installer/template/role links.
-- Include different IPv4/IPv6 values, normalized and non-normalized MAC input, ordered roles, tags, variables, and a Markdown description.
+- Include different IPV4/IPV6 values, normalized and non-normalized MAC input, ordered roles, tags, variables, and a Markdown description.
 - Include referenced and unreferenced installers, roles, and templates; one deliberately invalid path and one missing required variable for negative testing.
 - Include a versioned YAML document, immutable IDs, creator/editor metadata, UTC timestamps, and an otherwise harmless unknown field to test lossless editing.
 - Include a simulated generated manifest, staged files, preexisting deployed targets, and a controlled DHCP managed section.
@@ -231,7 +231,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - Verify every catalog's required schema version, structure, stable IDs, unique canonical names, UTC timestamps, creator, and last-editor metadata.
 - Reject invalid YAML, unsupported/ambiguous versions, duplicate IDs/names, missing required fields, invalid references, and unsafe object constructors before any write.
 - Ensure record edits preserve immutable IDs and creator metadata, harmless unknown existing fields, supported role order, and unrelated records.
-- Verify hostnames are normalized for case-insensitive uniqueness and validated as DNS names; validate MAC normalization/uniqueness, IPv4/IPv6 parsing, and managed-network active-address uniqueness.
+- Verify hostnames are normalized for case-insensitive uniqueness and validated as DNS names; validate MAC normalization/uniqueness, IPV4/IPV6 parsing, and managed-network active-address uniqueness.
 - Verify host state values and enabled status obey the documented readiness/dependency rules; a record may be incomplete without incorrectly being marked `ready`.
 - Verify installer `source_type` enumeration (`iso`, `tree`, `network`), the initial `x86_64` architecture and `uefi` boot-mode profile, required source paths and boot files, enabled flag, and allowlist controls.
 - Verify required relative `kernel_path`, `initrd_path`, and `efi_path` values resolve to readable regular files beneath the isolated `TFTP_ROOT`; reject missing files, absolute paths, traversal, control characters, and symlink escapes without modifying the TFTP tree.

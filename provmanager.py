@@ -1304,12 +1304,12 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                     mask = _interface_value(interface, "ipv4_netmask")
                     gateway = _interface_value(interface, "ipv4_gateway")
                     if bool(address) != bool(mask) or gateway and not (address and mask):
-                        report("hosts", host, Finding("error", resource, f"Interface {name} needs both an IPv4 address and netmask for static configuration."), "interfaces")
+                        report("hosts", host, Finding("error", resource, f"Interface {name} needs both an IPV4 address and netmask for static configuration."), "interfaces")
                     elif gateway and ipaddress.IPv4Address(gateway) not in ipaddress.IPv4Network(f"{address}/{mask}", strict=False):
-                        report("hosts", host, Finding("error", resource, f"Interface {name} has an IPv4 gateway outside its subnet."), "interfaces")
+                        report("hosts", host, Finding("error", resource, f"Interface {name} has an IPV4 gateway outside its subnet."), "interfaces")
                     for value, local, shared, label in (
                         (_interface_value(interface, "mac_address"), interface_macs, used_macs, "MAC address"),
-                        (address, interface_ips, used_ips, "IPv4 address"),
+                        (address, interface_ips, used_ips, "IPV4 address"),
                     ):
                         if value is None:
                             continue
@@ -1789,7 +1789,7 @@ def _dhcp_reservations(hosts, findings):
         elif not _valid_hostname(hostname):
             reason = "Has validation errors"
         elif not address or not mac:
-            reason = "Has validation errors" if host["id"] in invalid else "The provisioning interface needs an IPv4 address and a MAC address"
+            reason = "Has validation errors" if host["id"] in invalid else "The provisioning interface needs an IPV4 address and a MAC address"
         else:
             candidates.append((host, hostname.rstrip(".").lower(), mac, address))
             continue
@@ -1800,7 +1800,7 @@ def _dhcp_reservations(hosts, findings):
     for host, name, mac, address in candidates:
         conflicts = [
             label for label, count in (
-                ("hostname", names[name]), ("MAC address", macs[mac]), ("IPv4 address", addresses[address])
+                ("hostname", names[name]), ("MAC address", macs[mac]), ("IPV4 address", addresses[address])
             ) if count > 1
         ]
         if conflicts:
@@ -1834,7 +1834,7 @@ def _dhcp_preview(config: Config, hosts: List[Dict[str, Any]], findings: List[Fi
     included_summary = "<ul>{}</ul>".format("".join(included)) if included else "<p>No hosts included.</p>"
     excluded = "<ul>{}</ul>".format("".join(exclusions)) if exclusions else "<p>No hosts excluded.</p>"
     return (
-        f"<p>Read-only ISC DHCP IPv4 reservation preview. Reservations file <code>{target}</code>.</p>"
+        f"<p>Read-only ISC DHCP IPV4 reservation preview. Reservations file <code>{target}</code>.</p>"
         f"<p>One-time setup by an administrator. Add this line at the end of <code>{main_file}</code>.</p>"
         f"<pre>{include}</pre>"
         f"<p>{len(reservations)} included, {len(exclusions)} excluded.</p>"
@@ -2086,6 +2086,21 @@ def _missing_editable_template_variables(host: dict, catalogs: dict, config: Con
             ):
                 missing.add(name)
     return sorted(missing)
+
+
+FIELD_ACRONYMS = {
+    token.lower(): token
+    for token in ("CPU", "DHCP", "DNS", "EFI", "HTTP", "HTTPS", "ID", "IDs", "IP", "IPV4", "IPV6",
+                  "ISO", "MAC", "NIC", "NICs", "OS", "PXE", "TFTP", "UEFI", "URL", "URLs", "UTC", "YAML")
+}
+
+
+def _field_label(key, *, sentence_case=False):
+    words = str(key).replace("_", " ").split()
+    return " ".join(
+        FIELD_ACRONYMS.get(word.lower(), word if sentence_case and index else word.capitalize())
+        for index, word in enumerate(words)
+    )
 
 
 def _display_value(value: Any, key: str = "") -> str:
@@ -3044,7 +3059,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
                 heading_query["retired_page"] = 1
             heading_cells.append('<th scope="col"><a href="?{}">{}</a></th>'.format(
                 html.escape(urlencode(heading_query), quote=True),
-                html.escape(column_labels.get(column, column.replace("_", " ").title()))
+                html.escape(column_labels.get(column, _field_label(column)))
             ))
         headings = "".join(heading_cells)
         if not page_records:
@@ -3162,7 +3177,7 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
         return html.escape(_display_value(interfaces, "interfaces")) + unused_note
     columns = sorted({field for fields in interfaces.values() for field in fields}, key=str)
     headers = "".join(
-        f'<th scope="col">{html.escape(str(field).replace("_", " ").title())}</th>'
+        f'<th scope="col">{html.escape(_field_label(field))}</th>'
         for field in columns
     )
     rows = []
@@ -3244,7 +3259,7 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
             rendered_value = render_markdown(str(value)) if key == "description" and value else html.escape(_display_value(value, str(key)))
         rows.append(
             "<tr><th scope=\"row\">{}</th><td>{}</td></tr>".format(
-                html.escape("ID" if key == "id" else str(key).replace("_", " ").title()), rendered_value
+                html.escape(_field_label(key)), rendered_value
             )
         )
     return "<table><tbody>{}</tbody></table>{}".format("".join(rows), _dependency_section(catalog_action, record, catalogs))
@@ -3982,7 +3997,7 @@ def _checkpoint_restore_conflicts(config, selected, hosts):
         interfaces = other.get("interfaces")
         if not isinstance(interfaces, dict):
             continue
-        for field, label in (("ipv4_address", "Provisioning IPv4 address"), ("mac_address", "Provisioning MAC address")):
+        for field, label in (("ipv4_address", "Provisioning IPV4 address"), ("mac_address", "Provisioning MAC address")):
             value = _interface_value(nic, field)
             if value and any(_interface_value(_host_interface(other, name), field) == value for name in interfaces):
                 conflicts.append(f"{label} {value} is used by {owner}.")
@@ -6046,7 +6061,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 ) if isinstance(aliases, dict) else ""
                 for field in (*INTERFACE_FIELDS, "network_names"):
                     key = f"nic.{name}.{field}"
-                    label = field.replace("_", " ").capitalize()
+                    label = _field_label(field, sentence_case=True)
                     if field == "network_names":
                         label = "Network names <small>(comma-separated)</small>"
                         value = edits.get(field, network_names)
@@ -6092,7 +6107,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 key = prefix + field
                 label = {"name": "Interface name <small>(required)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
                     field, "Network names <small>(comma-separated)</small>" if field == "network_names"
-                    else field.replace("_", " ").capitalize()
+                    else _field_label(field, sentence_case=True)
                 )
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and index == 0 and field in ("name", "mac_address") else ""

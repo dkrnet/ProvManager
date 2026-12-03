@@ -218,9 +218,9 @@ Each host record shall support:
 | `hostname` | Unique canonical DNS hostname; required |
 | `description` | Markdown text |
 | `mac_addresses` | One or more normalized hardware MAC addresses |
-| `interfaces`, `provisioning_interface` | Optional interface mapping and selected NIC. Each NIC requires a MAC. Static IPv4 requires an address and netmask, and any gateway must be on its subnet. |
-| `ipv4_address` | Optional valid IPv4 address |
-| `ipv6_address` | Optional valid IPv6 address |
+| `interfaces`, `provisioning_interface` | Optional interface mapping and selected NIC. Each NIC requires a MAC. Static IPV4 requires an address and netmask, and any gateway must be on its subnet. |
+| `ipv4_address` | Optional valid IPV4 address |
+| `ipv6_address` | Optional valid IPV6 address |
 | `network` | Optional network/subnet identifier or network metadata |
 | `installer_id` | Optional reference to an installer |
 | `kickstart_template_id`, `boot_template_id` | Optional independent references to templates of type `kickstart` and `boot`, respectively |
@@ -407,7 +407,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Hosts may declare `network_interfaces` as a mapping of logical network identifiers to NIC names defined in `interfaces`. Templates may allowlist `networks` or individual `networks.<alias>.<field>` references. Resolve `interface` to the NIC name and all supported interface fields from that NIC's record.
 - Add Host and Clone Host shall offer existing network names from the host catalog for each new interface and allow entering multiple existing or new names.
 - Resolve reserved, allowlisted `ipv4_address`, `mac_address`, `mac_addresses`, and `role_ids` from host metadata. Emit normalized MACs and directly assigned role IDs as comma-separated text in catalog order. No assigned roles resolves to empty text.
-- Accept literal allowlisted references of the form `interfaces.<name>.<field>` for `mac_address`, `ipv4_address`, `ipv4_netmask`, and `ipv4_gateway`. Interface names are 1–15 ASCII letters, digits, underscores, or hyphens, with no leading hyphen. Expose `provisioning_interface` and the same fields prefixed by `provisioning_` for the designated NIC. The selected NIC supplies the scalar IPv4 and MAC variables and the IPv4 address for Ansible inventory.
+- Accept literal allowlisted references of the form `interfaces.<name>.<field>` for `mac_address`, `ipv4_address`, `ipv4_netmask`, and `ipv4_gateway`. Interface names are 1–15 ASCII letters, digits, underscores, or hyphens, with no leading hyphen. Expose `provisioning_interface` and the same fields prefixed by `provisioning_` for the designated NIC. The selected NIC supplies the scalar IPV4 and MAC variables and the IPV4 address for Ansible inventory.
 - Resolve allowlisted `installer_kernel_path`, `installer_initrd_path`, and `installer_efi_path` from the host's selected installer. Preserve the stored TFTP-relative paths. These names are reserved for installer data, and an unavailable path counts as missing.
 - Installers may declare `kickstart_path` (a local path without parent traversal or a credential-free HTTP(S) URL without a fragment) and `stage2_path` (a rescue boot locator). Both values must be nonempty strings without whitespace or control characters. Expose them as reserved `installer_kickstart_path` and `installer_stage2_path` variables when allowlisted. Validate syntax without reading or fetching the targets.
 - A Kickstart retrieval locator may contain the `{{ short_hostname }}` placeholder. Resolve it per host before boot template substitution. The combined boot and Kickstart preview shall show both rendered outputs, the resolved retrieval locator, and the proposed local target `KICKSTART_ROOT/<short_hostname>.cfg`. Report filename collisions among enabled hosts assigned Kickstart templates.
@@ -436,8 +436,8 @@ All pages described below shall share the presentation, authorization, error, ca
 ## Preview and Generate — `action=preview`, `action=generate_submit`
 
 - Preview shall display the exact proposed generated inventory/boot/Kickstart/DHCP-managed output, or a bounded diff against current deployed artifacts, with sensitive values redacted.
-- The initial DHCP preview shall show ISC DHCP IPv4 host reservations for enabled ready or staged hosts without blocking findings and with a MAC and IPv4 address on their selected provisioning NIC. Show exclusions and the configured target. The preview shall not inspect or modify the deployed DHCP configuration.
-- Exclude all DHCP reservation candidates that share a canonical hostname, provisioning MAC address, or provisioning IPv4 address, and report the conflicting fields.
+- The initial DHCP preview shall show ISC DHCP IPV4 host reservations for enabled ready or staged hosts without blocking findings and with a MAC and IPV4 address on their selected provisioning NIC. Show exclusions and the configured target. The preview shall not inspect or modify the deployed DHCP configuration.
+- Exclude all DHCP reservation candidates that share a canonical hostname, provisioning MAC address, or provisioning IPV4 address, and report the conflicting fields.
 - Preview shall name target paths and list affected hosts, without applying any external change.
 - Generate shall require provisioning-admin/admin permission; it writes only into `GENERATED_OUTPUT_DIR` under a unique revision/manifest.
 - A generated manifest shall list source record revisions, filenames, hashes, target paths, validation results, requesting user, and timestamps.
@@ -459,7 +459,7 @@ All pages described below shall share the presentation, authorization, error, ca
 
 - The generated Ansible inventory shall include only eligible enabled hosts and their intended groups/variables in stable order.
 - A preview shall show included/excluded hosts and the reason for each exclusion.
-- The initial read-only inventory preview shall list enabled ready or staged hosts with no blocking host findings under `all.hosts`. Use IPv4, then IPv6, for `ansible_host` when configured. Hosts may optionally declare `inventory_groups` as a list of unique case-sensitive identifiers matching `[A-Za-z_][A-Za-z0-9_]*`, excluding `all` and `ungrouped`. Display the resulting groups under `all.children` in name order.
+- The initial read-only inventory preview shall list enabled ready or staged hosts with no blocking host findings under `all.hosts`. Use IPV4, then IPV6, for `ansible_host` when configured. Hosts may optionally declare `inventory_groups` as a list of unique case-sensitive identifiers matching `[A-Za-z_][A-Za-z0-9_]*`, excluding `all` and `ungrouped`. Display the resulting groups under `all.children` in name order.
 - Hosts may declare `inventory_variables` as a separate mapping of identifier keys to text, numeric, or boolean values. Reserve the `ansible_` prefix and disallow template expressions. Display the variables in key order, redacting values for names recognized as sensitive.
 - Sensitive data shall never be exposed to unauthorized viewers or included in browser previews.
 - The output shall be validated as YAML and written atomically; avoid unsafe string concatenation and quoting errors.

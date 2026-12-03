@@ -45,7 +45,7 @@ Boot templates can use `{{ provisioning_ipv4_address }}` and
 `{{ provisioning_mac_address }}` after adding them to their allowlist.
 The selected NIC supplies the `ipv4_address` and `mac_address` template
 variables. Define NIC addresses in the `interfaces` mapping.
-Each NIC requires a MAC. Static IPv4 settings require an address and netmask.
+Each NIC requires a MAC. Static IPV4 settings require an address and netmask.
 
 Set an optional `connection_name: "Storage connection"` on a NIC to name its
 connection profile. It must be nonblank printable text. Templates can use
@@ -61,7 +61,7 @@ To reuse a template when NIC names vary, map logical network names to NICs in
 each host record. For example, `network_interfaces: {provisioning: eno1, storage: eno2}`
 maps storage to `eno2`. With `networks` in the template's allowlist,
 `{{ networks.storage.interface }}` renders `eno2` and
-`{{ networks.storage.ipv4_address }}` reads that NIC's IPv4 address.
+`{{ networks.storage.ipv4_address }}` reads that NIC's IPV4 address.
 The same template works on another host whose `storage` alias points to
 `enp5s0`. Individual dotted references can also be allowlisted.
 

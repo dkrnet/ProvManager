@@ -575,7 +575,7 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
     assert b'href="?action=host_view&amp;id=host">host.example</a>' in inclusion
     assert b"eno2, 02:00:00:00:00:02, 192.0.2.10" in inclusion
     assert b"legacy.example" not in inclusion
-    assert b"The provisioning interface needs an IPv4 address and a MAC address" in response.body
+    assert b"The provisioning interface needs an IPV4 address and a MAC address" in response.body
     assert target.read_text(encoding="utf-8") == "# deployed\n"
     assert not reservations.exists()
     assert f'include &quot;{reservations}&quot;;'.encode() in response.body
@@ -588,7 +588,7 @@ def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path
     conflicting = _dispatch("action=dhcp_preview", viewer, config).body
     assert b"0 included, 3 excluded" in conflicting
     assert b"No hosts included." in conflicting
-    assert conflicting.count(b"Conflicting reservation values: hostname, MAC address, IPv4 address") == 2
+    assert conflicting.count(b"Conflicting reservation values: hostname, MAC address, IPV4 address") == 2
     assert b'href="?action=validate&amp;host_id=other&amp;severity=error">View validation errors</a>' in conflicting
     assert conflicting.count(b">View validation errors</a>") == 1
     assert b"fixed-address 192.0.2.10" not in conflicting
@@ -1037,7 +1037,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     protected[Path(config.hosts_file)] = Path(config.hosts_file).read_bytes()
     conflict = request(restore_query).body
     assert b"Restore is blocked." in conflict
-    assert b"Provisioning IPv4 address 192.0.2.10 is used by other.example (other)." in conflict
+    assert b"Provisioning IPV4 address 192.0.2.10 is used by other.example (other)." in conflict
     assert b"Provisioning MAC address 02:00:00:00:00:01 is used by other.example (other)." in conflict
     assert b"Proposed DHCP reservations" not in conflict
     assert checkpoint.read_bytes() == checkpoint_before
@@ -1143,7 +1143,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     denied = request(revise_submit, "POST", urlencode(fields).encode(), identity=viewer)
     assert denied.status == "403 Forbidden"
     conflicting = request(revise_submit, "POST", urlencode(fields).encode()).body
-    assert b"Provisioning IPv4 address 192.0.2.11 is used by other.example" in conflicting
+    assert b"Provisioning IPV4 address 192.0.2.11 is used by other.example" in conflicting
     assert b">Save as new checkpoint</button>" not in conflicting
     settings["interfaces"]["eno1"]["ipv4_address"] = "192.0.2.12"
     fields["settings"] = provmanager.yaml.safe_dump(settings)
@@ -1569,7 +1569,7 @@ def test_template_preview_resolves_individual_and_provisioning_interface_fields(
     hosts = Path(config.hosts_file)
     original = hosts.read_text(encoding="utf-8")
     hosts.write_text(original.replace("192.0.2.10, ipv4_netmask: 255.255.255.0", "192.0.2.10, ipv4_netmask: 255.255.255.0, ipv4_gateway: 198.51.100.1"), encoding="utf-8")
-    assert b"Interface eno1 has an IPv4 gateway outside its subnet." in _dispatch(
+    assert b"Interface eno1 has an IPV4 gateway outside its subnet." in _dispatch(
         "action=validate&host_id=host", viewer, config,
     ).body
     hosts.write_text(original.replace("198.51.100.10", "invalid"), encoding="utf-8")
@@ -1738,9 +1738,9 @@ def test_list_name_links_to_stable_record_id(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("catalog, kind, name, first_fields, grouped_fields", [
     ("hosts", "host", "hostname", ["ID", "Hostname", "Description", "Enabled"],
-     ["Role Ids", "Inventory Groups", "Inventory Variables"]),
+     ["Role IDs", "Inventory Groups", "Inventory Variables"]),
     ("installers", "installer", "name", ["ID", "Name", "Description", "Enabled", "Source Type"],
-     ["Kernel Path", "Initrd Path", "Efi Path"]),
+     ["Kernel Path", "Initrd Path", "EFI Path"]),
     ("roles", "role", "name", ["ID", "Name", "Description", "Enabled", "Type"],
      ["Allowed Variables", "Required Variables", "Variable Defaults"]),
     ("templates", "template", "name", ["ID", "Name", "Description", "Enabled", "Template Type"],

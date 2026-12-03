@@ -164,7 +164,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in detail
     assert (
         b'<thead><tr><th scope="col">Interface</th><th scope="col">Network names</th>'
-        b'<th scope="col">Mac Address</th></tr></thead><tbody>'
+        b'<th scope="col">MAC Address</th></tr></thead><tbody>'
         b'<tr><th scope="row">eno1</th><td>provisioning</td><td>02:00:00:00:00:01</td></tr>'
         b'<tr><th scope="row">eno2</th><td>\xe2\x80\x94</td><td>02:00:00:00:00:02</td></tr></tbody>'
     ) in detail

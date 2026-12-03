@@ -606,7 +606,7 @@ with the missing value marked.
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
 the NIC used by host views and provisioning previews. Edit network aliases
 separately, one `network=NIC` mapping per line. Each NIC must be defined on the host.
-The editor also accepts changes to the MAC, IPv4 address, netmask, gateway,
+The editor also accepts changes to the MAC, IPV4 address, netmask, gateway,
 and connection name of existing NICs.
 Open **Add interface** to add a NIC by name and MAC address. To replace the
 provisioning NIC in the same save, select **Use as provisioning interface**
