@@ -435,6 +435,13 @@ python3 -m venv .venv
    directory. Make `provmanager.cgi` executable. Its default shebang uses
    `python3` from the CGI environment's search path. If using a virtual
    environment, point the installed CGI's shebang to that interpreter.
+
+   On RHEL 9, RPMs can provide some of the Python dependencies. The EPEL 9
+   packages used in a RHEL 9 installation were `python3-bleach`,
+   `python3-html5lib`, `python3-html5lib+chardet`, and
+   `python3-webencodings`. Ensure PyYAML and Python-Markdown are also
+   available to the CGI interpreter. Use `requirements.txt` for any
+   dependencies your RPM repositories do not provide.
 2. **Configure paths and groups.** Copy `provmanager.conf.example` to
    `/etc/provmanager.conf` and set your site paths. If you use a different
    configuration file, set `PROVMANAGER_CONFIG` in the CGI environment.
@@ -456,7 +463,11 @@ python3 -m venv .venv
 4. **Configure authentication.** Adapt
    [the Apache form authentication example](provmanager-form-auth.conf.example)
    for your HTTPS site. It assumes Apache CGI support, PAM authentication,
-   and the application groups. Apache passes `REMOTE_USER` to ProvManager.
+   and the application groups. On RHEL 9, Apache form authentication is
+   likely to need the `mod_session` and `mod_authnz_pam` RPMs. Both were
+   installed from RHEL 9 installation media. Verify that Apache loads the
+   form, session, session-cookie, and PAM modules listed in the example.
+   Apache passes `REMOTE_USER` to ProvManager.
    For editing, checkpoint creation, or publishing, generate a site secret
    with `openssl rand -hex 32`. Set it in the administrator-only Apache
    configuration, inside the `<Location>` for the CGI.
