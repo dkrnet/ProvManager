@@ -1738,7 +1738,7 @@ def test_list_name_links_to_stable_record_id(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("catalog, kind, name, first_fields, grouped_fields", [
     ("hosts", "host", "hostname", ["ID", "Hostname", "Description", "Enabled"],
-     ["Role IDs", "Inventory Groups", "Inventory Variables"]),
+     ["Ansible Roles", "Inventory Groups", "Inventory Variables"]),
     ("installers", "installer", "name", ["ID", "Name", "Description", "Enabled", "Source Type"],
      ["Kernel Path", "Initrd Path", "EFI Path"]),
     ("roles", "role", "name", ["ID", "Name", "Description", "Enabled", "Type"],
@@ -1749,7 +1749,8 @@ def test_list_name_links_to_stable_record_id(tmp_path: Path) -> None:
 def test_detail_fields_follow_catalog_order(tmp_path, catalog, kind, name, first_fields, grouped_fields):
     config = _config(tmp_path)
     fields = {"id": "record", name: "demo", "created_by": "admin", "custom_field": "preserved"}
-    fields.update({label.lower().replace(" ", "_"): "value" for label in [*first_fields[4:], *grouped_fields]})
+    fields.update({("role_ids" if label == "Ansible Roles" else label.lower().replace(" ", "_")): "value"
+                   for label in [*first_fields[4:], *grouped_fields]})
     Path(getattr(config, f"{catalog}_file")).write_text(
         provmanager.yaml.safe_dump({"schema_version": 1, "records": [fields]}), encoding="utf-8"
     )
@@ -1824,7 +1825,7 @@ def test_host_detail_links_named_catalog_references_in_role_order(tmp_path: Path
         "schema_version: 1\nrecords:\n  - {id: role-1, name: Base}\n  - {id: role-2, name: Monitoring}\n", encoding="utf-8",
     )
     Path(config.hosts_file).write_text(
-        "schema_version: 1\nrecords:\n  - id: host-1\n    hostname: host.example\n    installer_id: installer-1\n    template_id: template-1\n    role_ids: [role-2, role-1]\n",
+        "schema_version: 1\nrecords:\n  - id: host-1\n    hostname: host.example\n    installer_id: installer-1\n    template_id: template-1\n    role_ids: [role-2, role-1, missing-role-9]\n",
         encoding="utf-8",
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read"}))
@@ -1833,6 +1834,10 @@ def test_host_detail_links_named_catalog_references_in_role_order(tmp_path: Path
     assert b">Example Linux</a>" in response.body
     assert b"?action=template_view&amp;id=template-1" in response.body
     assert response.body.index(b">Monitoring</a>") < response.body.index(b">Base</a>")
+    assert b"Installer</th>" in response.body and b"Ansible Roles</th>" in response.body
+    assert b"<strong>Missing Ansible role</strong>" in response.body
+    assert b"missing-role-9" not in response.body
+
 
 
 def test_catalog_detail_lists_inbound_dependencies(tmp_path: Path) -> None:

@@ -3109,8 +3109,8 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
     return content
 
 
-def _record_link(action: str, record: Dict[str, Any]) -> str:
-    label = record.get("hostname") or record.get("name") or record["id"]
+def _record_link(action: str, record: Dict[str, Any], *, unnamed=None) -> str:
+    label = record.get("hostname") or record.get("name") or unnamed or record["id"]
     detail_action = {"hosts": "host_view", "installers": "installer_view", "roles": "role_view", "templates": "template_view"}[action]
     query = urlencode({"action": detail_action, "id": record["id"]})
     return '<a href="?{}">{}</a>'.format(html.escape(query, quote=True), html.escape(str(label)))
@@ -3118,17 +3118,25 @@ def _record_link(action: str, record: Dict[str, Any]) -> str:
 
 def _reference_value(key: str, value: Any, catalogs: Mapping[str, List[Dict[str, Any]]]) -> Optional[str]:
     reference_types = {"installer_id": "installers", **dict.fromkeys(HOST_TEMPLATE_TYPES, "templates")}
-    if key in reference_types and isinstance(value, str):
+    if key in reference_types:
+        if not value:
+            return "—"
         action = reference_types[key]
+        kind = "installer" if action == "installers" else "template"
         target = next((record for record in catalogs[action] if record["id"] == value), None)
-        return _record_link(action, target) if target is not None else '{} <strong>(missing)</strong>'.format(html.escape(value))
-    if key == "role_ids" and isinstance(value, list):
+        return _record_link(action, target, unnamed=f"Unnamed {kind}") if target is not None else f"<strong>Missing {kind}</strong>"
+    if key == "role_ids":
+        if not value:
+            return "—"
+        if not isinstance(value, list):
+            return "<strong>Invalid Ansible role references</strong>"
         roles = {record["id"]: record for record in catalogs["roles"]}
         links = []
         for role_id in value:
-            target = roles.get(role_id)
-            links.append(_record_link("roles", target) if target is not None else '{} <strong>(missing)</strong>'.format(html.escape(str(role_id))))
-        return ", ".join(links) if links else "—"
+            target = roles.get(role_id) if isinstance(role_id, str) else None
+            links.append(_record_link("roles", target, unnamed="Unnamed Ansible role")
+                         if target is not None else "<strong>Missing Ansible role</strong>")
+        return ", ".join(links)
     return None
 
 
@@ -3154,7 +3162,7 @@ def _dependency_section(catalog_action, record, catalogs):
         return ""
     if not dependencies:
         return "<h2>Referenced by</h2><p>No records reference this item.</p>"
-    items = "".join("<li>{}: {}</li>".format(html.escape(action.rstrip("s").title()), _record_link(action, item)) for action, item in dependencies)
+    items = "".join("<li>{}: {}</li>".format(html.escape(action.rstrip("s").title()), _record_link(action, item, unnamed=f"Unnamed {action.rstrip('s')}")) for action, item in dependencies)
     return "<h2>Referenced by</h2><ul>{}</ul>".format(items)
 
 
@@ -3218,6 +3226,15 @@ CATALOG_DETAIL_FIELDS = {
 }
 
 
+CATALOG_REFERENCE_LABELS = {
+    "installer_id": "Installer",
+    "template_id": "Template",
+    "boot_template_id": "Boot Template",
+    "kickstart_template_id": "Kickstart Template",
+    "role_ids": "Ansible Roles",
+}
+
+
 def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mapping[str, List[Dict[str, Any]]]) -> str:
     rows = []
     aliases = record.get("network_interfaces") if catalog_action == "hosts" else None
@@ -3259,7 +3276,7 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
             rendered_value = render_markdown(str(value)) if key == "description" and value else html.escape(_display_value(value, str(key)))
         rows.append(
             "<tr><th scope=\"row\">{}</th><td>{}</td></tr>".format(
-                html.escape(_field_label(key)), rendered_value
+                html.escape(CATALOG_REFERENCE_LABELS.get(key, _field_label(key))), rendered_value
             )
         )
     return "<table><tbody>{}</tbody></table>{}".format("".join(rows), _dependency_section(catalog_action, record, catalogs))
@@ -5260,7 +5277,7 @@ def _published_catalog_references(config, catalog, record_id, hosts):
             except FileNotFoundError:
                 continue
             if revision["sha256"] == record.get("sha256"):
-                name = host.get("hostname") or host["id"]
+                name = host.get("hostname") or "Unnamed host"
                 if references is None:
                     references_found.append(f"The published {label} configuration for {name} has unverified references. Review its publication first.")
                 else:
