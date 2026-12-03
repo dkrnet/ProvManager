@@ -3179,25 +3179,57 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
     )
 
 
+CATALOG_DETAIL_FIELDS = {
+    "hosts": (
+        "enabled", "provisioning_state", "installer_id", "boot_template_id", "kickstart_template_id",
+        "provisioning_interface", "interfaces", "network_interfaces", "network", "mac_addresses",
+        "ipv4_address", "ipv6_address", "role_ids", "inventory_groups", "inventory_variables",
+        "variables", "tags",
+    ),
+    "installers": (
+        "os_family", "os_version", "architecture", "boot_modes", "source_path", "iso_path",
+        "kernel_path", "initrd_path", "efi_path", "kickstart_path", "stage2_path", "enabled", "retired",
+    ),
+    "roles": (
+        "role_path", "version", "metadata", "allowed_variables", "required_variables", "variable_defaults",
+        "enabled", "retired",
+    ),
+    "templates": (
+        "content_path", "installer_id", "role_ids", "allowed_variables", "required_variables",
+        "variable_defaults", "enabled", "retired",
+    ),
+}
+
+
 def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mapping[str, List[Dict[str, Any]]]) -> str:
     rows = []
     aliases = record.get("network_interfaces") if catalog_action == "hosts" else None
     if isinstance(aliases, dict):
         record = {"interfaces": None, **record}
-    for key in sorted(record):
+    name_field = "hostname" if catalog_action == "hosts" else "name"
+    type_field = {"installers": "source_type", "templates": "template_type"}.get(catalog_action, "type")
+    first = ("id", name_field, "description", type_field)
+    last = ("created_at", "created_by", "updated_at", "updated_by")
+    grouped = CATALOG_DETAIL_FIELDS[catalog_action]
+    extra = sorted(set(record).difference(first, grouped, last), key=str)
+    always_shown = {"id", name_field, "description", "updated_at", "updated_by"}
+    for key in (*first, *grouped, *extra, *last):
+        if key not in record and key not in always_shown:
+            continue
+        value = record.get(key)
         if key == "network_interfaces" and isinstance(aliases, dict):
             continue
-        reference = _reference_value(key, record[key], catalogs)
-        if catalog_action == "hosts" and key == "provisioning_interface" and isinstance(record[key], str) and record[key]:
-            rendered_value = html.escape(_host_interface_label(record, record[key]))
+        reference = _reference_value(key, value, catalogs)
+        if catalog_action == "hosts" and key == "provisioning_interface" and isinstance(value, str) and value:
+            rendered_value = html.escape(_host_interface_label(record, value))
         elif catalog_action == "hosts" and key == "interfaces":
-            rendered_value = _host_interfaces_detail(record[key], aliases if isinstance(aliases, dict) else {})
-        elif catalog_action == "hosts" and key == "variables" and isinstance(record[key], dict) and record[key]:
+            rendered_value = _host_interfaces_detail(value, aliases if isinstance(aliases, dict) else {})
+        elif catalog_action == "hosts" and key == "variables" and isinstance(value, dict) and value:
             variable_rows = "".join(
                 '<tr><th scope="row">{}</th><td>{}</td></tr>'.format(
                     html.escape(str(name)), html.escape(_display_value(value, str(name)))
                 )
-                for name, value in sorted(record[key].items(), key=lambda item: str(item[0]))
+                for name, value in sorted(value.items(), key=lambda item: str(item[0]))
             )
             rendered_value = (
                 '<table aria-label="Variables" style="overflow-wrap:anywhere">'
@@ -3207,10 +3239,10 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
         elif reference is not None:
             rendered_value = reference
         else:
-            rendered_value = render_markdown(str(record[key])) if key == "description" else html.escape(_display_value(record[key], key))
+            rendered_value = render_markdown(str(value)) if key == "description" and value else html.escape(_display_value(value, str(key)))
         rows.append(
             "<tr><th scope=\"row\">{}</th><td>{}</td></tr>".format(
-                html.escape(key.replace("_", " ").title()), rendered_value
+                html.escape("ID" if key == "id" else str(key).replace("_", " ").title()), rendered_value
             )
         )
     return "<table><tbody>{}</tbody></table>{}".format("".join(rows), _dependency_section(catalog_action, record, catalogs))

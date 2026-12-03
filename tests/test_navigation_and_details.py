@@ -1736,6 +1736,33 @@ def test_list_name_links_to_stable_record_id(tmp_path: Path) -> None:
     assert b"?action=host_view&amp;id=host-001" in response.body
 
 
+@pytest.mark.parametrize("catalog, kind, name, first_fields, grouped_fields", [
+    ("hosts", "host", "hostname", ["ID", "Hostname", "Description"],
+     ["Role Ids", "Inventory Groups", "Inventory Variables"]),
+    ("installers", "installer", "name", ["ID", "Name", "Description", "Source Type"],
+     ["Kernel Path", "Initrd Path", "Efi Path"]),
+    ("roles", "role", "name", ["ID", "Name", "Description", "Type"],
+     ["Allowed Variables", "Required Variables", "Variable Defaults"]),
+    ("templates", "template", "name", ["ID", "Name", "Description", "Template Type"],
+     ["Allowed Variables", "Required Variables", "Variable Defaults"]),
+])
+def test_detail_fields_follow_catalog_order(tmp_path, catalog, kind, name, first_fields, grouped_fields):
+    config = _config(tmp_path)
+    fields = {"id": "record", name: "demo", "created_by": "admin", "custom_field": "preserved"}
+    fields.update({label.lower().replace(" ", "_"): "value" for label in [*first_fields[3:], *grouped_fields]})
+    Path(getattr(config, f"{catalog}_file")).write_text(
+        provmanager.yaml.safe_dump({"schema_version": 1, "records": [fields]}), encoding="utf-8"
+    )
+    reader = Identity("reader", "Reader", frozenset(), frozenset({"hosts_read", "catalogs_read"}))
+    response = _dispatch(f"action={kind}_view&id=record", reader, config)
+    labels = [label.decode() for label in re.findall(rb'<th scope="row">([^<]+)</th>', response.body)]
+    assert labels[:len(first_fields)] == first_fields
+    start = labels.index(grouped_fields[0])
+    assert labels[start:start + len(grouped_fields)] == grouped_fields
+    assert "Custom Field" in labels
+    assert labels[-2:] == ["Updated At", "Updated By"]
+
+
 def test_detail_page_escapes_all_values_and_is_read_only(tmp_path: Path) -> None:
     config = _config(tmp_path)
     path = Path(config.hosts_file)
