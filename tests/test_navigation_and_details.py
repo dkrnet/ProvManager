@@ -479,7 +479,7 @@ def test_template_editor_saves_declarations_and_ordered_roles(tmp_path: Path) ->
     assert rejected.status.startswith("400") and b"Variables cannot be both optional and required: site." in rejected.body
     assert target.read_bytes() == original and not audit.read_bytes()
     duplicate = request("template_create_submit", "POST", record_id, {**fields, "variable_defaults": "count=0\ncount=1"})
-    assert duplicate.status.startswith("400") and b"Duplicate variable default on line 2." in duplicate.body
+    assert duplicate.status.startswith("400") and b"Duplicate variable on line 2." in duplicate.body
     result = request("template_create_submit", "POST", record_id, fields)
     assert ("Location", f"?action=template_view&id={record_id}") in result.headers
     template, = load_catalog(str(target))
@@ -1183,7 +1183,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
         key: re.search(fr'name="{key}" value="([0-9a-f]+)"'.encode(), edit)[1].decode()
         for key in ("revision", "csrf", "checkpoint_before")
     }
-    edit_fields.update(hostname="build.example", description="After the edit", tags="", variables="{}",
+    edit_fields.update(hostname="build.example", description="After the edit", tags="", variables="",
                        enabled="true", provisioning_state="ready", provisioning_interface="eno1",
                        installer_id="i", kickstart_template_id="ks", boot_template_id="boot")
     host_path = Path(config.hosts_file)

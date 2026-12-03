@@ -684,9 +684,17 @@ Use **Provisioning state** to move an existing host between **Unconfigured**
 and **Ready**. Saving as Ready runs the readiness checks. Other lifecycle
 states are not editable through this control.
 
-Supply host-scoped template values in **Template variables**, for example
-`{"site_name": "lab", "mirror_count": 2}`. Values are shared by the selected
-host's templates. Readiness validation checks required values before saving
+Supply host-scoped values in **Template variables**, one `key=value` pair
+per line. For example:
+
+```text
+site_name=lab
+mirror_count=2
+use_proxy=false
+```
+
+Use double quotes to keep a value such as `"false"` as text. Values are
+shared by the selected host's templates. Readiness validation checks required values before saving
 as Ready. The form preserves structured values and values whose names are
 recognized as sensitive. Manage those in `hosts.yaml`.
 The editor fills missing required values it can edit with
