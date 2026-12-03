@@ -827,30 +827,34 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     assert b"overlaps a configured input" in request("kickstart_publish").body
 
 
-def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("output_subdir", ["", "efi"])
+def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, monkeypatch, output_subdir) -> None:
     root = tmp_path / "efi"
     root.mkdir()
+    output = root / output_subdir
+    output.mkdir(exist_ok=True)
     backups = tmp_path / "backups"
     backups.mkdir()
     source = tmp_path / "template-sources" / "uefi.template"
     source.parent.mkdir()
-    source.write_text("# boot {{ hostname }}\n", encoding="utf-8")
+    source.write_text("# boot {{ hostname }}\nlinux /{{ installer_kernel_path }}\n", encoding="utf-8")
     audit = tmp_path / "audit.log"
     audit.touch()
     config = replace(_config(tmp_path), tftp_root=str(root), lock_dir=str(tmp_path), backup_dir=str(backups),
                      dhcp_hosts_file=str(tmp_path / "dhcp-hosts.conf"), inventory_output_file=str(tmp_path / "inventory.yml"),
-                     audit_log_file=str(audit), enable_boot_publish=True)
+                     audit_log_file=str(audit), enable_boot_publish=True, boot_output_subdir=output_subdir,
+                     boot_retrieval_subdir="client/efi" if output_subdir else "")
     host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready", "installer_id": "i",
             "boot_template_id": "boot", "provisioning_interface": "eno2", "interfaces": {
                 "eno1": {"mac_address": "02:00:00:00:00:01"},
                 "eno2": {"mac_address": "BC:24:11:60:B4:CC"},
             }}
-    template = {"id": "boot", "template_type": "boot", "content_path": str(source), "optional_variables": ["hostname"]}
-    installer = {"id": "i"}
+    template = {"id": "boot", "template_type": "boot", "content_path": str(source), "optional_variables": ["hostname", "installer_kernel_path"]}
+    installer = {"id": "i", "kernel_path": "efi/rocky9/vmlinuz"}
     catalogs = {"hosts": [host], "templates": [template], "installers": [installer]}
     monkeypatch.setattr("provmanager._validated_catalog_snapshot", lambda active: (catalogs, []))
     admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
-    target = root / "grub.cfg-01-bc-24-11-60-b4-cc"
+    target = output / "grub.cfg-01-bc-24-11-60-b4-cc"
 
     def request(action, method="GET", body=b""):
         return dispatch(
@@ -863,7 +867,7 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     combined = request("boot_kickstart_preview")
     assert str(target).encode() in combined.body and b"action=boot_publish&amp;host_id=h" in combined.body
     assert not target.exists() and not audit.read_bytes()
-    installer["efi_path"] = target.name
+    installer["efi_path"] = target.relative_to(root).as_posix()
     assert b"overlaps a configured input" in request("boot_publish").body
     del installer["efi_path"]
     catalogs["hosts"].append({**host, "id": "other"})
@@ -871,6 +875,9 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     catalogs["hosts"].pop()
     review = request("boot_publish")
     assert review.status == "200 OK" and str(target).encode() in review.body
+    client_path = f"client/efi/{target.name}" if output_subdir else target.name
+    assert f"TFTP client retrieval path <code>{client_path}</code>".encode() in review.body
+    assert f"<dd><code>{client_path}</code></dd>".encode() in combined.body
     assert not target.exists()
     def confirm(review):
         form = urlencode({
@@ -881,16 +888,33 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
 
     result = confirm(review)
     assert ("Location", "?action=host_view&id=h&result=boot_published") in result.headers
-    assert target.read_bytes() == b"# boot build.example\n"
+    assert target.read_bytes() == b"# boot build.example\nlinux /efi/rocky9/vmlinuz\n"
     assert target.stat().st_mode & 0o777 == 0o644
     assert audit.read_bytes().count(b'"action": "boot_publish_submit"') == 2
     target.chmod(0o640)
     result = confirm(request("boot_publish"))
     assert result.status == "303 See Other"
-    assert target.read_bytes() == b"# boot build.example\n"
+    assert target.read_bytes() == b"# boot build.example\nlinux /efi/rocky9/vmlinuz\n"
     assert target.stat().st_mode & 0o777 == 0o644
     assert audit.read_bytes().count(b'"action": "boot_publish_submit"') == 4
     assert b"already matches" in request("boot_publish").body
+    if output_subdir:
+        assert not (root / target.name).exists()
+    for invalid in ("../elsewhere", str(tmp_path), "missing"):
+        original = config
+        config = replace(original, boot_output_subdir=invalid)
+        assert request("boot_publish").status.startswith("400")
+        config = original
+    original = config
+    config = replace(original, boot_retrieval_subdir="../other")
+    assert b"BOOT_RETRIEVAL_SUBDIR must be a TFTP-relative directory" in request("boot_publish").body
+    config = replace(original, boot_retrieval_subdir=".")
+    assert f"TFTP client retrieval path <code>{target.name}</code>".encode() in request("boot_publish").body
+    config = original
+    escape = root / "escape"
+    escape.symlink_to(tmp_path, target_is_directory=True)
+    config = replace(config, boot_output_subdir="escape")
+    assert b"without traversal or symlink redirection" in request("boot_publish").body
 
 
 def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeypatch) -> None:
