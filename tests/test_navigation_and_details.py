@@ -842,7 +842,8 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     audit.touch()
     config = replace(_config(tmp_path), tftp_root=str(root), lock_dir=str(tmp_path), backup_dir=str(backups),
                      dhcp_hosts_file=str(tmp_path / "dhcp-hosts.conf"), inventory_output_file=str(tmp_path / "inventory.yml"),
-                     audit_log_file=str(audit), enable_boot_publish=True, boot_output_subdir=output_subdir)
+                     audit_log_file=str(audit), enable_boot_publish=True, boot_output_subdir=output_subdir,
+                     boot_retrieval_subdir="client/efi" if output_subdir else "")
     host = {"id": "h", "hostname": "build.example", "provisioning_state": "ready", "installer_id": "i",
             "boot_template_id": "boot", "provisioning_interface": "eno2", "interfaces": {
                 "eno1": {"mac_address": "02:00:00:00:00:01"},
@@ -874,6 +875,9 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     catalogs["hosts"].pop()
     review = request("boot_publish")
     assert review.status == "200 OK" and str(target).encode() in review.body
+    client_path = f"client/efi/{target.name}" if output_subdir else target.name
+    assert f"TFTP client retrieval path <code>{client_path}</code>".encode() in review.body
+    assert f"<dd><code>{client_path}</code></dd>".encode() in combined.body
     assert not target.exists()
     def confirm(review):
         form = urlencode({
@@ -901,6 +905,12 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
         config = replace(original, boot_output_subdir=invalid)
         assert request("boot_publish").status.startswith("400")
         config = original
+    original = config
+    config = replace(original, boot_retrieval_subdir="../other")
+    assert b"BOOT_RETRIEVAL_SUBDIR must be a TFTP-relative directory" in request("boot_publish").body
+    config = replace(original, boot_retrieval_subdir=".")
+    assert f"TFTP client retrieval path <code>{target.name}</code>".encode() in request("boot_publish").body
+    config = original
     escape = root / "escape"
     escape.symlink_to(tmp_path, target_is_directory=True)
     config = replace(config, boot_output_subdir="escape")

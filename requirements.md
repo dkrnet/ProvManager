@@ -55,6 +55,7 @@ The following names define the application's configuration and defaults. Constan
 | `INSTALLER_ROOTS` | empty | Comma-separated approved roots for file-backed installer sources |
 | `TFTP_ROOT` | `/var/lib/tftpboot/efi/` | EFI/TFTP boot root |
 | `BOOT_OUTPUT_SUBDIR` | Empty | Optional relative directory beneath `TFTP_ROOT` for per-host GRUB files |
+| `BOOT_RETRIEVAL_SUBDIR` | Empty | Client-facing TFTP directory. Blank follows the output subdirectory. A dot uses the client root. |
 | `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Main DHCP configuration, with an administrator-managed include |
 | `DHCP_HOSTS_FILE` | `/etc/dhcp/provmanager-hosts.conf` | Separate target for generated host reservations |
 | `DHCP_VALIDATOR_FILE` | empty | Absolute path to the ISC DHCP executable used for configuration testing |

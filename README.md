@@ -225,13 +225,20 @@ EFI clients look for per-host GRUB files under `efi/`, use:
 ```ini
 TFTP_ROOT=/var/lib/tftpboot/
 BOOT_OUTPUT_SUBDIR=efi
+BOOT_RETRIEVAL_SUBDIR=efi
 ```
 
 Create the output directory before publishing. Installer asset paths still
 resolve from `TFTP_ROOT`. For example, set `kernel_path: efi/rocky9/vmlinuz`
 when the kernel is stored at `/var/lib/tftpboot/efi/rocky9/vmlinuz`. ProvManager
 passes that relative path to the boot template. With `BOOT_OUTPUT_SUBDIR`
-blank, host files are published directly under `TFTP_ROOT`.
+blank, host files are published directly under `TFTP_ROOT`. Set
+`BOOT_RETRIEVAL_SUBDIR` separately if the path requested by clients differs
+from the local subdirectory. A blank value follows `BOOT_OUTPUT_SUBDIR`,
+and a dot means the client requests the filename directly from the served
+root. Configure the TFTP service and boot loader so the reported client
+path resolves to the local file. ProvManager shows both paths in the
+publishing review.
 
 New boot files use mode `0644`. Republishing an existing boot file adds
 read permission for others if needed, even when the rendered content is

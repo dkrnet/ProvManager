@@ -11,6 +11,9 @@ INSTALLER_ROOTS=
 TFTP_ROOT=/var/lib/tftpboot/efi/
 # Optional relative directory for generated per-host GRUB files under TFTP_ROOT.
 BOOT_OUTPUT_SUBDIR=
+# Optional client-facing TFTP directory. Blank follows BOOT_OUTPUT_SUBDIR.
+# Set to a dot to request host GRUB files directly from the served TFTP root.
+BOOT_RETRIEVAL_SUBDIR=
 DHCP_CONFIG_FILE=/etc/dhcp/dhcpd.conf
 DHCP_HOSTS_FILE=/etc/dhcp/provmanager-hosts.conf
 # Required for direct DHCP Apply. Set the absolute path to ISC dhcpd.
