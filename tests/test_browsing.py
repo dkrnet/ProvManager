@@ -62,6 +62,27 @@ def test_retired_catalog_records_have_a_separate_collapsed_list(tmp_path: Path) 
         assert b"regular.example</a>" in second
 
 
+def test_template_list_displays_and_sorts_by_reference_names(tmp_path: Path) -> None:
+    config = _config(tmp_path, " []\n")
+    Path(config.installers_file).write_text(
+        "schema_version: 1\nrecords: [{id: a, name: Zulu}, {id: z, name: Alpha}]\n", encoding="utf-8"
+    )
+    Path(config.roles_file).write_text(
+        "schema_version: 1\nrecords: [{id: role-1, name: 'Base <Role>'}, {id: role-2, name: Updates}]\n",
+        encoding="utf-8",
+    )
+    Path(config.templates_file).write_text(
+        "schema_version: 1\nrecords: [{id: first, name: First, installer_id: a, role_ids: [role-2, role-1]}, "
+        "{id: second, name: Second, installer_id: z, role_ids: [missing-role]}]\n", encoding="utf-8"
+    )
+    page = dispatch({"QUERY_STRING": "action=templates&sort=installer_id&direction=asc", "REMOTE_USER": "reader"},
+                    config=config, identity_resolver=lambda *_: READER).body
+    assert b">Installer</a>" in page and b">Ansible Roles</a></th>" in page
+    assert page.index(b">Second</a>") < page.index(b">First</a>")
+    assert b"<td>Zulu</td><td>Updates, Base &lt;Role&gt;</td>" in page
+    assert b"<td>Alpha</td><td>missing-role</td>" in page
+
+
 def test_hosts_list_links_to_scoped_validation_for_authorized_reader(tmp_path: Path) -> None:
     config = _config(tmp_path, "  - {id: a, hostname: alpha.example, mac_addresses: []}\n")
     viewer = replace(READER, capabilities=READER.capabilities | {"preview"})

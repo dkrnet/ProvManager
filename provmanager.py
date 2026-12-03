@@ -2983,6 +2983,24 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
     filter_catalogs = filter_catalogs or {}
     if action == "hosts":
         records = [_host_list_record(record) for record in _filter_hosts(records, filters, filter_catalogs.get("templates", []))]
+    reference_names = {}
+    column_labels = {}
+    if action == "templates":
+        column_labels = {"installer_id": "Installer", "role_ids": "Ansible Roles"}
+        reference_names = {
+            field: {item["id"]: item.get("name") or item["id"] for item in filter_catalogs.get(catalog, [])}
+            for field, catalog in (("installer_id", "installers"), ("role_ids", "roles"))
+        }
+
+    def column_value(record, column):
+        value = record.get(column)
+        names = reference_names.get(column, {})
+        if isinstance(value, str):
+            return names.get(value, value)
+        if isinstance(value, list) and names:
+            return [names.get(item, item) if isinstance(item, str) else item for item in value]
+        return value
+
     query = _query_value(params, "q")
     enabled_filter = _query_value(params, "enabled").casefold()
     selected_sort = _query_value(params, "sort")
@@ -3000,7 +3018,8 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
     def sort_key(record):
         if selected_sort == "validation" and finding_counts is not None:
             return finding_counts.get(record["id"], 0), record["id"]
-        return str(record.get(selected_sort, "")).casefold(), record["id"]
+        value = column_value(record, selected_sort) if selected_sort in reference_names else record.get(selected_sort, "")
+        return str(value).casefold(), record["id"]
 
     regular, retired = [], []
     for record in sorted(filtered, key=sort_key, reverse=direction == "desc"):
@@ -3022,7 +3041,8 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
             if retired_table:
                 heading_query["retired_page"] = 1
             heading_cells.append('<th scope="col"><a href="?{}">{}</a></th>'.format(
-                html.escape(urlencode(heading_query), quote=True), html.escape(column.replace("_", " ").title())
+                html.escape(urlencode(heading_query), quote=True),
+                html.escape(column_labels.get(column, column.replace("_", " ").title()))
             ))
         headings = "".join(heading_cells)
         if not page_records:
@@ -3033,7 +3053,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
             for record in page_records:
                 cells = []
                 for index, column in enumerate(columns):
-                    value = html.escape(_display_value(record.get(column), column))
+                    value = html.escape(_display_value(column_value(record, column), column))
                     if column == "enabled" and action != "hosts" and record.get("retired") is True:
                         value = "Retired"
                     if index == 0:
@@ -6492,11 +6512,12 @@ def dispatch(
             and len(environ.get("PROVMANAGER_CSRF_SECRET", "")) >= 32
         )
         filter_catalogs = {}
-        if action == "hosts" and "catalogs_read" in identity.capabilities:
+        if action in ("hosts", "templates") and "catalogs_read" in identity.capabilities:
             if can_validate:
                 filter_catalogs = catalogs
             else:
-                for name in ("installers", "templates", "roles"):
+                names = ("installers", "templates", "roles") if action == "hosts" else ("installers", "roles")
+                for name in names:
                     try:
                         filter_catalogs[name] = load_catalog(getattr(active, CATALOG_ACTIONS[name][1]))
                     except CatalogError:
