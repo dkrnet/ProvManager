@@ -495,6 +495,21 @@ python3 -m venv .venv
    `LOCK_DIR` and a separate audit file at `AUDIT_LOG_FILE`. For example,
    an audit file owned by `root:apache` with mode `0660` permits CGI reads
    and appends. Keep lock files in place across saves.
+
+   On SELinux-enforcing RHEL 9, label the ProvManager audit file
+   `httpd_sys_ra_content_t` so the CGI can append events and read them on
+   the **Audit Log** page. For the default `AUDIT_LOG_FILE`, run:
+
+   ```sh
+   sudo semanage fcontext -a -t httpd_sys_ra_content_t '/var/log/provmanager/audit\.log'
+   sudo restorecon -v /var/log/provmanager/audit.log
+   ```
+
+   If you configure a different audit file, use its path in both commands.
+   Use `-m` in place of `-a` if a local file-context rule already exists
+   for that exact path. Verify access by saving an edit and opening
+   **Audit Log** as an Application Admin.
+
    For checkpoints, create a private writable `GENERATED_OUTPUT_DIR`
    separate from source and publishing directories. Provision private
    `BACKUP_DIR` for publishing and restores, and private
