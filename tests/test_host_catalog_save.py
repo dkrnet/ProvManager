@@ -277,6 +277,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert hosts.read_bytes() == before_nic_edit
     nic_fields["nic.eno2.network_names"] = ""
     nic_fields["new_nic.network_names"] = "storage"
+    nic_fields.update({"new_nic.connection_name": "Storage connection", "new_nic.ipv4_address": "192.0.2.30",
+                       "new_nic.ipv4_netmask": "255.255.255.0", "new_nic.ipv4_gateway": "192.0.2.1"})
     assert request("host_update", "POST", urlencode(nic_fields, doseq=True).encode()).status.startswith("303")
     saved = _parse_catalog_document(hosts.read_bytes())["records"][0]
     assert set(saved["interfaces"]) == {"eno1", "eno3"}
@@ -322,6 +324,16 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<option value="monitoring">monitoring</option>' in picker
     assert b'action=host_clone_submit&amp;id=h' in clone_form.body
     assert b'name="hostname" value=""' in clone_form.body
+    assert b'name="new_nic.name" value="eno1"' in clone_form.body
+    assert b'name="new_nic.1.name" value="eno3"' in clone_form.body
+    assert b'name="new_nic.1.mac_address" value=""' in clone_form.body
+    assert b'name="new_nic.1.ipv4_address" value=""' in clone_form.body
+    assert b'name="new_nic.1.ipv4_netmask" value="255.255.255.0"' in clone_form.body
+    assert b'name="new_nic.1.ipv4_gateway" value="192.0.2.1"' in clone_form.body
+    assert b'name="new_nic.1.connection_name" value="Storage connection"' in clone_form.body
+    assert b'name="new_nic.1.network_names" value="storage"' in clone_form.body
+    assert b'name="new_nic.1.provisioning" value="yes" checked' in clone_form.body
+    assert b"192.0.2.30" not in clone_form.body
     assert b'02:00:00:00:00:01' not in clone_form.body and b"private-value" not in clone_form.body
     assert b'<option value="ks" selected>Setup</option>' in clone_form.body
     assert b'site_name=&quot;lab&quot;' in clone_form.body
@@ -337,6 +349,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "variables": 'site_name=lab\nnotes=test',
         "new_nic.mac_address": "02:00:00:00:00:01",
         "new_nic.1.mac_address": "02:00:00:00:00:07",
+        "new_nic.network_names": "provisioning, management",
+        "new_nic.1.name": "eno3", "new_nic.1.network_names": "storage",
+        "new_nic.1.connection_name": "Storage connection", "new_nic.1.ipv4_address": "192.0.2.31",
+        "new_nic.1.ipv4_netmask": "255.255.255.0", "new_nic.1.ipv4_gateway": "192.0.2.1",
     }
     rejected = request("host_clone_submit", "POST", urlencode(clone_fields).encode())
     assert b"MAC addresses different from the source host" in rejected.body
@@ -349,6 +365,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert clone["id"] not in {"h", new_id}
     assert ("Location", f"?action=host_view&id={clone['id']}") in result.headers
     assert clone["hostname"] == "clone.example" and clone["provisioning_state"] == "unconfigured"
+    assert set(clone["interfaces"]) == {"eno1", "eno3"} and clone["provisioning_interface"] == "eno3"
+    assert clone["interfaces"]["eno3"]["ipv4_address"] == "192.0.2.31"
+    assert clone["network_interfaces"]["storage"] == "eno3"
     assert clone["created_by"] == "editor" and clone["variables"] == {"site_name": "lab", "notes": "test"}
     clone_events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()][-2:]
     assert [(event["action"], event["outcome"], event["target_ids"]) for event in clone_events] == [
