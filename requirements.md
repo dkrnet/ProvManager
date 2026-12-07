@@ -349,6 +349,7 @@ All pages described below shall share the presentation, authorization, error, ca
 ## Clone Host — `action=host_clone` / `action=host_clone_submit`
 
 - Clone starts from an existing readable host, copies reusable selections and variables, and requires a new unique hostname and hardware identifiers.
+- The clone form shall prefill interface names, network aliases, connection names, netmasks, gateways, and the provisioning-interface selection. Leave MAC and host IPV4 addresses blank.
 - The new record shall have a new ID, new creator/timestamps, no inherited execution history, and default `unconfigured` state until validated.
 - The clone must not alter the original.
 

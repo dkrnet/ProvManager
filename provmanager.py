@@ -5999,6 +5999,29 @@ def _host_lifecycle(action: str, environ: Mapping[str, str], body: bytes, record
     return Response("303 See Other", (("Location", location), ("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")), b"Host saved.\n")
 
 
+def _clone_interface_rows(host):
+    interfaces = host.get("interfaces")
+    if not isinstance(interfaces, dict):
+        return {}
+    aliases = host.get("network_interfaces")
+    aliases = aliases if isinstance(aliases, dict) else {}
+    rows = {}
+    for name, interface in interfaces.items():
+        if not isinstance(name, str) or not INTERFACE_NAME_PATTERN.fullmatch(name) or not isinstance(interface, dict):
+            continue
+        row = {"name": name}
+        for field in ("connection_name", "ipv4_netmask", "ipv4_gateway"):
+            if isinstance(value := interface.get(field), str):
+                row[field] = value
+        row["network_names"] = ", ".join(
+            network for network, nic in aliases.items() if isinstance(network, str) and nic == name
+        )
+        if host.get("provisioning_interface") == name:
+            row["provisioning"] = "yes"
+        rows[len(rows)] = row
+    return rows
+
+
 def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id: str, config: Config, identity: Identity) -> Response:
     cloning = action in ("host_clone", "host_clone_submit")
     creating = cloning or action in ("host_create", "host_create_submit")
@@ -6184,7 +6207,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     else _field_label(field, sentence_case=True)
                 )
                 value = html.escape(nic.get(field, ""), quote=True)
-                required = " required" if creating and index == 0 and field in ("name", "mac_address") else ""
+                required = " required" if creating and (index == 0 or nic.get("name")) and field in ("name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
                 if field == "network_names":
                     new_fields.append(network_options)
@@ -6312,7 +6335,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             references = {field: host[field] for field in HOST_EDIT_REFERENCES if field in host}
             references["variables"] = host.get("variables", {})
             return page(form("", str(host.get("description") or ""), tag_text, selected_roles,
-                             references, _host_catalog_revision(payload)))
+                             references, _host_catalog_revision(payload), new_nics=_clone_interface_rows(host)))
         return page(form(str(host.get("hostname") or ""), str(host.get("description") or ""), tag_text,
                          selected_roles, host, _host_catalog_revision(payload)))
 

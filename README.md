@@ -699,6 +699,11 @@ first interface name, and MAC address. Use **Add another interface** to
 enter more NICs before saving. New hosts start as `unconfigured` and
 use the first NIC for provisioning unless you select another.
 
+**Clone host** prefills the source host's interfaces, network names, and
+provisioning-interface selection. Enter a new MAC for each interface and a
+new IPV4 address for any interface that keeps its static network settings.
+
+
 **Enabled for provisioning** controls whether the host can appear in future
 DHCP and Ansible inventory outputs. Saving this setting leaves deployed
 configuration untouched.
