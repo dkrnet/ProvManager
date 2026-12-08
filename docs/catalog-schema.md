@@ -47,10 +47,12 @@ The selected NIC supplies the `ipv4_address` and `mac_address` template
 variables. Define NIC addresses in the `interfaces` mapping.
 Each NIC requires a MAC. Static IPV4 settings require an address and netmask.
 
-Set an optional `device_name: install0` on a host interface to supply a
-device name in templates. For example, use `{{ interfaces.eno2.device_name }}`,
+Enter a device name such as `install0` when adding a host interface.
+If you leave **Interface name** blank, the device name becomes its key
+in the `interfaces` mapping. The key stays fixed when you edit the device
+name. For example, use `{{ interfaces.eno2.device_name }}`,
 `{{ networks.storage.device_name }}`, or `{{ provisioning_device_name }}`.
-A blank device name resolves to the host interface name.
+Existing records without a `device_name` use their interface key as the device name.
 
 Set `vlan_id: 120` to tag a host interface. Valid VLAN IDs are 1 through
 4094. Leave the field blank for an untagged interface. Templates can use

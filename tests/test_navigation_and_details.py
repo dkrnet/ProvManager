@@ -1299,7 +1299,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert confirm(query, preview(query, fields), fields).status == "303 See Other"
         return fields["new_id"]
 
-    network_id = add("Storage Fabric", "storage", "Storage {{ interface }}", "192.168.20.0", "/24", "192.168.20.1")
+    network_id = add("Storage Fabric", "storage", "Storage {{ interface }} {{ device }}", "192.168.20.0", "/24", "192.168.20.1")
     other_network_id = add("Other Fabric", "other", address="192.168.20.0", mask="255.255.255.128")
     created = load_catalog(config.networks_file)[0]
     assert created["ipv4_netmask"] == "255.255.255.0"
@@ -1338,12 +1338,13 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host_form = {**hidden(form, "csrf", "revision"), "hostname": "build.example", "description": "", "tags": "",
                  "variables": "", "enabled": "true", "provisioning_state": "", "provisioning_interface": "",
                  "installer_id": "", "kickstart_template_id": "ks", "boot_template_id": "",
-                 "new_nic.name": "eno2", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
+                 "new_nic.name": "eno2", "new_nic.device_name": "install0", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
     submit = f"action=host_create_submit&id={host_id}"
     assert b"Network other is not allowed" in request(submit, host_form).body
     host_form["new_nic.network_keys"] = ["", "storage"]
+    assert b"Enter a valid device name" in request(submit, {**host_form, "new_nic.device_name": ""}).body
     host_form["new_nic.device_name"] = "bad device"
-    assert b"Interface eno2 has an invalid device_name" in request(submit, host_form).body
+    assert b"Enter a valid device name" in request(submit, host_form).body
     host_form["new_nic.device_name"] = "install0"
     for invalid_vlan in ("0", "4095", "1.5"):
         host_form["new_nic.vlan_id"] = invalid_vlan
@@ -1362,7 +1363,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host_form["new_nic.ipv4_netmask"] = ""
     assert request(submit, host_form).status == "303 See Other"
     host, = load_catalog(config.hosts_file)
-    assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2"
+    assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2 install0"
     assert host["interfaces"]["eno2"]["device_name"] == "install0"
     assert host["interfaces"]["eno2"]["vlan_id"] == "120"
     vlan_template = {"optional_variables": ["interfaces", "networks", "provisioning_vlan_id"]}
@@ -1382,7 +1383,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
     assert host["interfaces"]["eno2"]["ipv4_gateway"] == "192.168.20.1"
     assert form.body.count("Leave blank to use the selected network’s default".encode()) == 3
-    for connection, expected in (("Custom connection", "Custom connection"), ("", "Storage eno2")):
+    for connection, expected in (("Custom {{ device }}", "Custom install1"), ("", "Storage eno2 install1")):
         editor_form = request(f"action=host_edit&id={host_id}")
         edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
         edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
@@ -1391,10 +1392,12 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         vlan_id = "120" if connection else ""
         if connection:
             edit_fields["nic.eno2.use_network_vlan"] = "yes"
-        edit_fields.update({"nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
+        edit_fields.update({"nic.eno2.device_name": "install1", "nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
                             "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway, "nic.eno2.vlan_id": ""})
         assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
         interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]
+        assert interface["device_name"] == "install1"
+        assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"storage": "eno2"}
         assert interface["connection_name"] == expected
         assert interface["ipv4_netmask"] == "255.255.255.0"
         assert interface["ipv4_gateway"] == (gateway or "192.168.20.1")
@@ -1413,7 +1416,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     overlap_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', overlap_page.body)[1].decode()
     overlap_form = {**host_form, **hidden(overlap_page, "csrf", "revision"), "hostname": "overlap.example",
                     "new_nic.mac_address": "02:00:00:00:00:03", "new_nic.ipv4_address": "192.168.20.3",
-                    "new_nic.1.name": "eno3", "new_nic.1.mac_address": "02:00:00:00:00:04",
+                    "new_nic.1.device_name": "eno3", "new_nic.1.mac_address": "02:00:00:00:00:04",
                     "new_nic.1.network_keys": ["", "other"]}
     rejected = request(f"action=host_create_submit&id={overlap_id}", overlap_form)
     assert b"have overlapping IPv4 subnets on this host" in rejected.body
@@ -1425,7 +1428,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert b"A host still uses this network" in preview(rename, delete).body
     editor = replace(admin, username="editor")
     fields = hidden(request(rename, identity=editor), "csrf", "new_id", "delete")
-    fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }}",
+    fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }} {{ device }}",
                   ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="", vlan_id="120")
     before = Path(config.networks_file).read_bytes()
     assert b"is not usable on network storage" in preview(rename, fields, editor).body
