@@ -407,6 +407,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Resolve the reserved allowlisted name `short_hostname` from the host's top-level hostname before the first period, or from the entire hostname if it contains no period.
 - Allowlisting `interfaces` authorizes the supported dotted interface references for the selected host. This does not supply a value for an absent interface or field.
 - A host interface may declare a `device_name` using the interface-name syntax. Expose it through the interface and network namespaces and as `provisioning_device_name`. Fall back to the host interface name when blank.
+- A host interface may declare an optional `vlan_id` from 1 through 4094. Expose it through the interface and network namespaces and as `provisioning_vlan_id`. Render an untagged interface as empty text.
 - An interface may declare a `connection_name` as nonblank printable text. Expose it through the interface and network namespaces and as `provisioning_connection_name` for the selected NIC.
 - Expose the derived `ipv4_prefix` in the interface and network namespaces and as `provisioning_ipv4_prefix`. Render slash notation from a valid `ipv4_netmask`.
 - Hosts may declare `network_interfaces` as a mapping of logical network identifiers to NIC names defined in `interfaces`. Templates may allowlist `networks` or individual `networks.<alias>.<field>` references. Resolve `interface` to the NIC name and all supported interface fields from that NIC's record.

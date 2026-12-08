@@ -56,7 +56,7 @@ NETWORK_FORM_FIELDS = {
     "ipv4_netmask": "IPv4 netmask (dotted decimal or prefix, such as /24)",
     "ipv4_gateway": "IPv4 gateway (optional)",
 }
-INTERFACE_FIELDS = ("device_name", "mac_address", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
+INTERFACE_FIELDS = ("device_name", "mac_address", "vlan_id", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
 INTERFACE_TEMPLATE_FIELDS = (*INTERFACE_FIELDS, "ipv4_prefix")
 TEMPLATE_NAME_SYNTAX = (
     r"[A-Za-z_][A-Za-z0-9_]*|interfaces\." + INTERFACE_NAME_SYNTAX
@@ -715,6 +715,12 @@ def _host_interface(host: dict, name: Any) -> dict:
 
 def _interface_value(interface: dict, field: str, interface_name: Optional[str] = None) -> Optional[str]:
     value = interface.get("ipv4_netmask" if field == "ipv4_prefix" else field)
+    if field == "vlan_id":
+        if value in (None, ""):
+            return ""
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}", value):
+            value = int(value)
+        return str(value) if type(value) is int and 1 <= value <= 4094 else None
     if field == "device_name":
         device = interface_name if value in (None, "") else value
         return device if isinstance(device, str) and INTERFACE_NAME_PATTERN.fullmatch(device) else None
@@ -1453,6 +1459,10 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                         if field != "mac_address" and field not in interface:
                             continue
                         if _interface_value(interface, field, name) is None:
+                            if field == "vlan_id":
+                                report("hosts", host, Finding("error", resource,
+                                       f"Interface {name} must have a VLAN ID from 1 to 4094 or be untagged."), "interfaces")
+                                continue
                             report("hosts", host, Finding("error", resource, f"Interface {name} has an invalid {field}."), "interfaces")
                     address = _interface_value(interface, "ipv4_address")
                     mask = _interface_value(interface, "ipv4_netmask")
@@ -2310,7 +2320,7 @@ def _missing_editable_template_variables(host: dict, catalogs: dict, config: Con
 FIELD_ACRONYMS = {
     token.lower(): token
     for token in ("CPU", "DHCP", "DNS", "EFI", "HTTP", "HTTPS", "ID", "IDs", "IP", "IPV4", "IPV6",
-                  "ISO", "MAC", "NIC", "NICs", "OS", "PXE", "TFTP", "UEFI", "URL", "URLs", "UTC", "YAML")
+                  "ISO", "MAC", "NIC", "NICs", "OS", "PXE", "TFTP", "UEFI", "URL", "URLs", "UTC", "VLAN", "YAML")
 }
 
 
@@ -6598,6 +6608,8 @@ def _clone_interface_rows(host):
         if not isinstance(name, str) or not INTERFACE_NAME_PATTERN.fullmatch(name) or not isinstance(interface, dict):
             continue
         row = {"name": name}
+        if vlan_id := _interface_value(interface, "vlan_id"):
+            row["vlan_id"] = vlan_id
         for field in ("device_name", "connection_name", "ipv4_netmask", "ipv4_gateway"):
             if isinstance(value := interface.get(field), str):
                 row[field] = value
@@ -6694,6 +6706,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         variable_help = "<p>Variables by selected template</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
         managed = os.path.lexists(config.networks_file)
         device_hint = " <small>(Leave blank to use the interface name)</small>"
+        vlan_hint = " <small>(1–4094, leave blank for untagged)</small>"
         network_default_hint = ' <small>(Leave blank to use the selected network’s default)</small>' if managed else ""
         network_options = {}
         kickstart_id = references.get("kickstart_template_id")
@@ -6821,6 +6834,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         label += network_default_hint
                     elif field == "device_name":
                         label += device_hint
+                    elif field == "vlan_id":
+                        label += vlan_hint
                     value = edits.get(field, interfaces[name].get(field, ""))
                     escaped_value = html.escape(str(value) if value is not None else "", quote=True)
                     inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}">')
@@ -6852,6 +6867,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     label += network_default_hint
                 elif field == "device_name":
                     label += device_hint
+                elif field == "vlan_id":
+                    label += vlan_hint
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and (index == 0 or nic.get("name")) and field in ("name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')

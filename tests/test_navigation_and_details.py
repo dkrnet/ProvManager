@@ -1345,6 +1345,10 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host_form["new_nic.device_name"] = "bad device"
     assert b"Interface eno2 has an invalid device_name" in request(submit, host_form).body
     host_form["new_nic.device_name"] = "install0"
+    for invalid_vlan in ("0", "4095", "1.5"):
+        host_form["new_nic.vlan_id"] = invalid_vlan
+        assert b"VLAN ID from 1 to 4094" in request(submit, host_form).body
+    host_form["new_nic.vlan_id"] = "120"
     host_form["new_nic.ipv4_netmask"] = "255.255.255.0"
     for invalid_address in ("192.168.21.2", "192.168.20.0", "192.168.20.255"):
         host_form["new_nic.ipv4_address"] = invalid_address
@@ -1357,13 +1361,21 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host, = load_catalog(config.hosts_file)
     assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2"
     assert host["interfaces"]["eno2"]["device_name"] == "install0"
+    assert host["interfaces"]["eno2"]["vlan_id"] == "120"
+    vlan_template = {"optional_variables": ["interfaces", "networks", "provisioning_vlan_id"]}
+    vlan_source = "{{ interfaces.eno2.vlan_id }}:{{ networks.storage.vlan_id }}:{{ provisioning_vlan_id }}"
+    assert provmanager._render_template_preview(vlan_source, host, vlan_template, 1024) == "120:120:120"
+    untagged = {**host, "interfaces": {"eno2": {"device_name": "install0"}}}
+    assert provmanager._render_template_preview(vlan_source, untagged, vlan_template, 1024) == "::"
     device_template = {"optional_variables": ["networks", "interfaces", "provisioning_device_name"]}
     device_source = "{{ networks.storage.device_name }} {{ interfaces.eno2.device_name }} {{ provisioning_device_name }}"
     assert provmanager._render_template_preview(device_source, host, device_template, 1024) == "install0 install0 install0"
     assert provmanager._render_template_preview(
         device_source, {**host, "interfaces": {"eno2": {"connection_name": "Storage eno2"}}}, device_template, 1024
     ) == "eno2 eno2 eno2"
-    assert b'name="new_nic.device_name" value="install0"' in request(f"action=host_clone&id={host_id}").body
+    clone = request(f"action=host_clone&id={host_id}")
+    assert b'name="new_nic.device_name" value="install0"' in clone.body
+    assert b'name="new_nic.vlan_id" value="120"' in clone.body
     assert host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
     assert host["interfaces"]["eno2"]["ipv4_gateway"] == "192.168.20.1"
     assert form.body.count("Leave blank to use the selected network’s default".encode()) == 3
@@ -1373,13 +1385,15 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
                            provisioning_interface="eno2")
         gateway = "192.168.20.254" if connection else ""
+        vlan_id = "4094" if connection else ""
         edit_fields.update({"nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
-                            "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway})
+                            "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway, "nic.eno2.vlan_id": vlan_id})
         assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
         interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]
         assert interface["connection_name"] == expected
         assert interface["ipv4_netmask"] == "255.255.255.0"
         assert interface["ipv4_gateway"] == (gateway or "192.168.20.1")
+        assert interface.get("vlan_id", "") == vlan_id
     assert host["network_interfaces"] == {"storage": "eno2"}
 
     edit_form = request(f"action=host_edit&id={host_id}")

@@ -52,6 +52,12 @@ device name in templates. For example, use `{{ interfaces.eno2.device_name }}`,
 `{{ networks.storage.device_name }}`, or `{{ provisioning_device_name }}`.
 A blank device name resolves to the host interface name.
 
+Set `vlan_id: 120` to tag a host interface. Valid VLAN IDs are 1 through
+4094. Leave the field blank for an untagged interface. Templates can use
+`{{ interfaces.eno2.vlan_id }}`, `{{ networks.storage.vlan_id }}`, or
+`{{ provisioning_vlan_id }}`. These render empty text for an untagged
+interface.
+
 Set an optional `connection_name: "Storage connection"` on a NIC to name its
 connection profile. It must be nonblank printable text. Templates can use
 `{{ interfaces.eno2.connection_name }}`, `{{ networks.storage.connection_name }}`,
