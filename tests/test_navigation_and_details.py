@@ -1265,6 +1265,107 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
 
 
 
+
+def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, monkeypatch):
+    config = replace(_config(tmp_path), networks_file=str(tmp_path / "networks.yaml"),
+                     lock_dir=str(tmp_path / "locks"), backup_dir=str(tmp_path / "backups"),
+                     audit_log_file=str(tmp_path / "audit.log"))
+    Path(config.lock_dir).mkdir()
+    Path(config.backup_dir).mkdir()
+    Path(config.audit_log_file).touch()
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+
+    def request(query, data=None, identity=admin):
+        return dispatch({"QUERY_STRING": query, "REMOTE_USER": identity.username,
+                         "REQUEST_METHOD": "POST" if data is not None else "GET",
+                         "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                         "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+                        urlencode(data or {}).encode(), config, lambda *_: identity)
+
+    def hidden(response, *keys):
+        assert response.status == "200 OK", response.body
+        return {key: re.search(fr'name="{key}" value="([^"]*)"'.encode(), response.body)[1].decode() for key in keys}
+
+    def preview(query, fields):
+        return request(query, {**fields, "intent": "preview"})
+
+    def confirm(query, response, fields):
+        return request(query, {**fields, **hidden(response, "csrf"), "intent": "save"})
+
+    def add(name, key, connection=""):
+        query = "action=network_change"
+        fields = hidden(request(query), "csrf", "new_id", "delete")
+        fields.update(name=name, key=key, connection_name=connection)
+        assert confirm(query, preview(query, fields), fields).status == "303 See Other"
+        return fields["new_id"]
+
+    network_id = add("Storage Fabric", "storage", "Storage {{ interface }}")
+    other_network_id = add("Other Fabric", "other")
+    listing = request("action=networks")
+    assert b">Storage Fabric</a>" in listing.body
+    assert request(f"action=network_view&id={network_id}").status == "200 OK"
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+    assert request("action=network_change", identity=viewer).status == "403 Forbidden"
+
+    source = Path(config.templates_root) / "installer.ks"
+    source.write_text("# {{ networks.storage.interface }}\n", encoding="utf-8")
+    template = {"id": "ks", "name": "Setup", "template_type": "kickstart", "content_path": str(source),
+                "optional_variables": ["networks.storage.interface"], "network_ids": [network_id]}
+    Path(config.templates_file).write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": [template]}))
+    assert b'network_ids" value="' + network_id.encode() + b'" checked' in request("action=template_edit&id=ks").body
+    form = request("action=host_create")
+    assert b'value="storage" data-templates="[&quot;ks&quot;]">Storage Fabric</option>' in form.body
+    assert b"Other Fabric" not in form.body
+    host_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', form.body)[1].decode()
+    host_form = {**hidden(form, "csrf", "revision"), "hostname": "build.example", "description": "", "tags": "",
+                 "variables": "", "enabled": "true", "provisioning_state": "", "provisioning_interface": "",
+                 "installer_id": "", "kickstart_template_id": "ks", "boot_template_id": "",
+                 "new_nic.name": "eno2", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_names": "other"}
+    submit = f"action=host_create_submit&id={host_id}"
+    assert b"Network other is not allowed" in request(submit, host_form).body
+    host_form["new_nic.network_names"] = "storage"
+    assert request(submit, host_form).status == "303 See Other"
+    host, = load_catalog(config.hosts_file)
+    assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2"
+    assert host["network_interfaces"] == {"storage": "eno2"}
+
+    rename = f"action=network_change&id={network_id}"
+    delete = hidden(request(rename + "&delete=1"), "csrf", "new_id", "delete", "name", "key", "connection_name")
+    assert b"A host still uses this network" in preview(rename, delete).body
+    fields = hidden(request(rename), "csrf", "new_id", "delete")
+    fields.update(name="Storage Network", key="new_storage", connection_name="Storage {{ interface }}")
+    reviewed = preview(rename, fields)
+    assert b"Review network change" in reviewed.body and str(source).encode() in reviewed.body
+    assert b"networks.storage.interface" in source.read_bytes()
+    protected = {path: path.read_bytes() for path in (Path(config.networks_file), Path(config.hosts_file),
+                                                       Path(config.templates_file), source)}
+    install = provmanager._install_managed_file
+    with monkeypatch.context() as patch:
+        def fail_source(path, label, original, content, mode):
+            if path == str(source.resolve()):
+                raise PermissionError(EACCES, "Permission denied", path)
+            return install(path, label, original, content, mode)
+        patch.setattr(provmanager, "_install_managed_file", fail_source)
+        assert confirm(rename, reviewed, fields).status == "500 Internal Server Error"
+    assert all(path.read_bytes() == old for path, old in protected.items())
+    assert confirm(rename, reviewed, fields).status == "303 See Other"
+    assert b"networks.new_storage.interface" in source.read_bytes()
+    assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface"]
+    assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"new_storage": "eno2"}
+    assert load_catalog(config.networks_file)[0]["id"] == network_id
+    settings = provmanager._checkpoint_settings(host)
+    checkpoint = {"settings": settings, "network_keys": {"storage": network_id}}
+    remapped = provmanager.yaml.safe_load(provmanager._checkpoint_settings_with_current_networks(config, checkpoint))
+    assert remapped["network_interfaces"] == {"new_storage": "eno2"}
+    assert checkpoint["settings"] == settings
+    assert b"Storage Network" in request(f"action=network_view&id={network_id}").body
+    unused = f"action=network_change&id={other_network_id}"
+    delete = hidden(request(unused + "&delete=1"), "csrf", "new_id", "delete", "name", "key", "connection_name")
+    assert confirm(unused, preview(unused, delete), delete).status == "303 See Other"
+    assert [record["id"] for record in load_catalog(config.networks_file)] == [network_id]
+
+
+
 def test_roles_list_offers_inventory_preview_to_authorized_users(tmp_path: Path) -> None:
     config = _config(tmp_path)
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))

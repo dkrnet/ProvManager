@@ -57,6 +57,12 @@ notation. For example, `{{ networks.storage.ipv4_prefix }}` renders
 `/24` from a mask of `255.255.255.0`. The prefix is derived and requires
 no additional YAML field.
 
+Managed network entries in `NETWORKS_FILE` use a stable `id`, display
+`name`, template `key`, and optional `connection_name`. Declare the allowed
+networks on a Kickstart template in `network_ids`, using network IDs.
+A connection name may use `{{ interface }}` to insert the host's NIC name
+when a new interface has no explicit connection name.
+
 To reuse a template when NIC names vary, map logical network names to NICs in
 each host record. For example, `network_interfaces: {provisioning: eno1, storage: eno2}`
 maps storage to `eno2`. With `networks` in the template's allowlist,

@@ -284,9 +284,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert set(saved["interfaces"]) == {"eno1", "eno3"}
     assert saved["provisioning_interface"] == saved["network_interfaces"]["storage"] == "eno3"
     create_form = request("host_create")
-    picker = create_form.body.split(b'class="network-name-picker">', 1)[1].split(b"</select>", 1)[0]
-    assert picker.count(b'<option value="provisioning">provisioning</option>') == 1
-    assert b'<option value="storage">storage</option>' in picker
+    assert b'<select class="network-name-picker">' not in create_form.body
     assert create_form.status == "200 OK"
     hosts_list = request("hosts").body
     assert b'</table><div class="list-summary"><a href="?action=host_create">Add host</a><form class="pagination"' in hosts_list
@@ -319,9 +317,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     before_clone = _parse_catalog_document(hosts.read_bytes())["records"]
     clone_form = request("host_clone")
     assert clone_form.status == "200 OK"
-    picker = clone_form.body.split(b'class="network-name-picker">', 1)[1].split(b"</select>", 1)[0]
-    assert picker.count(b'<option value="provisioning">provisioning</option>') == 1
-    assert b'<option value="monitoring">monitoring</option>' in picker
+    assert b'<select class="network-name-picker">' not in clone_form.body
     assert b'action=host_clone_submit&amp;id=h' in clone_form.body
     assert b'name="hostname" value=""' in clone_form.body
     assert b'name="new_nic.name" value="eno1"' in clone_form.body
