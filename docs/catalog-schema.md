@@ -47,7 +47,7 @@ The selected NIC supplies the `ipv4_address` and `mac_address` template
 variables. Define NIC addresses in the `interfaces` mapping.
 Each NIC requires a MAC. Static IPV4 settings require an address and netmask.
 
-Enter a device name such as `install0` when adding a host interface.
+Enter a device name such as `install0` or the VLAN device `eno2np0.30` when adding a host interface.
 If you leave **Interface key** blank, the device name becomes its key
 in the `interfaces` mapping. The key stays fixed when you edit the device
 name. The optional **Interface name** is an editable label and defaults to

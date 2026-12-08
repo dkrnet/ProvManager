@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover - safe plaintext fallback is tested dire
 
 PROVMANAGER_VERSION = "1.0.0"
 VARIABLE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-INTERFACE_NAME_SYNTAX = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,14}"
+INTERFACE_NAME_SYNTAX = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}"
 INTERFACE_NAME_PATTERN = re.compile(INTERFACE_NAME_SYNTAX)
 PRIVATE_IPV4_SUBNETS = tuple(ipaddress.IPv4Network(value) for value in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
@@ -820,7 +820,7 @@ def _template_value(name: str, host: dict, values: dict, defaults: dict, install
             return None
         return selected if field == "interface_key" else _interface_value(interface, field, selected)
     if name.startswith("interfaces."):
-        _, interface, field = name.split(".")
+        interface, field = name[len("interfaces."):].rsplit(".", 1)
         nic = _host_interface(host, interface)
         return _interface_value(nic, field, interface) if nic else None
     if name == "provisioning_interface_key":
@@ -7142,11 +7142,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             new_nics.setdefault(index, {})[field] = items[0].strip()
         interface_edits = {}
         for key in [name for name in fields if name.startswith("nic.")]:
-            parts = key.split(".")
+            # VLAN interface keys may contain a dot, so split off the field at the end.
+            name, separator, field = key[len("nic."):].rpartition(".")
             items = fields.pop(key)
-            if len(parts) != 3 or not INTERFACE_NAME_PATTERN.fullmatch(parts[1]):
+            if not separator or not INTERFACE_NAME_PATTERN.fullmatch(name):
                 raise ValueError
-            _, name, field = parts
             if field == "network_keys":
                 interface_edits.setdefault(name, {})[field] = read_network_keys(items)
             elif field == "use_network_vlan" and items == ["yes"]:

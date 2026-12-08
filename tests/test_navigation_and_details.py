@@ -1341,14 +1341,14 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host_form = {**hidden(form, "csrf", "revision"), "hostname": "build.example", "description": "", "tags": "",
                  "variables": "", "enabled": "true", "provisioning_state": "", "provisioning_interface": "",
                  "installer_id": "", "kickstart_template_id": "ks", "boot_template_id": "",
-                 "new_nic.interface_key": "eno2", "new_nic.device_name": "install0", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
+                 "new_nic.interface_key": "", "new_nic.device_name": "eno2np0.30", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
     submit = f"action=host_create_submit&id={host_id}"
     assert b"Network other is not allowed" in request(submit, host_form).body
     host_form["new_nic.network_keys"] = ["", "storage"]
     assert b"Enter a valid device name" in request(submit, {**host_form, "new_nic.device_name": ""}).body
     host_form["new_nic.device_name"] = "bad device"
     assert b"Enter a valid device name" in request(submit, host_form).body
-    host_form["new_nic.device_name"] = "install0"
+    host_form["new_nic.device_name"] = "eno2np0.30"
     for invalid_vlan in ("0", "4095", "1.5"):
         host_form["new_nic.vlan_id"] = invalid_vlan
         assert b"VLAN ID from 1 to 4094" in request(submit, host_form).body
@@ -1366,63 +1366,63 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host_form["new_nic.ipv4_netmask"] = ""
     assert request(submit, host_form).status == "303 See Other"
     host, = load_catalog(config.hosts_file)
-    assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2 install0"
-    assert host["interfaces"]["eno2"]["device_name"] == "install0"
-    assert host["interfaces"]["eno2"]["vlan_id"] == "120"
-    assert host["interfaces"]["eno2"]["firewall_zone"] == "internal"
+    assert host["interfaces"]["eno2np0.30"]["connection_name"] == "Storage eno2np0.30 eno2np0.30"
+    assert host["interfaces"]["eno2np0.30"]["device_name"] == "eno2np0.30"
+    assert host["interfaces"]["eno2np0.30"]["vlan_id"] == "120"
+    assert host["interfaces"]["eno2np0.30"]["firewall_zone"] == "internal"
     zone_template = {"optional_variables": ["interfaces", "networks", "provisioning_firewall_zone"]}
-    zone_source = "{{ interfaces.eno2.firewall_zone }}:{{ networks.storage.firewall_zone }}:{{ provisioning_firewall_zone }}"
+    zone_source = "{{ interfaces.eno2np0.30.firewall_zone }}:{{ networks.storage.firewall_zone }}:{{ provisioning_firewall_zone }}"
     assert provmanager._render_template_preview(zone_source, host, zone_template, 1024) == "internal:internal:internal"
-    no_zone = {**host, "interfaces": {"eno2": {"device_name": "install0"}}}
+    no_zone = {**host, "interfaces": {"eno2np0.30": {"device_name": "eno2np0.30"}}}
     assert provmanager._render_template_preview(zone_source, no_zone, zone_template, 1024) == "::"
     vlan_template = {"optional_variables": ["interfaces", "networks", "provisioning_vlan_id"]}
-    vlan_source = "{{ interfaces.eno2.vlan_id }}:{{ networks.storage.vlan_id }}:{{ provisioning_vlan_id }}"
+    vlan_source = "{{ interfaces.eno2np0.30.vlan_id }}:{{ networks.storage.vlan_id }}:{{ provisioning_vlan_id }}"
     assert provmanager._render_template_preview(vlan_source, host, vlan_template, 1024) == "120:120:120"
-    untagged = {**host, "interfaces": {"eno2": {"device_name": "install0"}}}
+    untagged = {**host, "interfaces": {"eno2np0.30": {"device_name": "eno2np0.30"}}}
     assert provmanager._render_template_preview(vlan_source, untagged, vlan_template, 1024) == "::"
     device_template = {"optional_variables": ["networks", "interfaces", "provisioning_device_name"]}
-    device_source = "{{ networks.storage.device_name }} {{ interfaces.eno2.device_name }} {{ provisioning_device_name }}"
-    assert provmanager._render_template_preview(device_source, host, device_template, 1024) == "install0 install0 install0"
+    device_source = "{{ networks.storage.device_name }} {{ interfaces.eno2np0.30.device_name }} {{ provisioning_device_name }}"
+    assert provmanager._render_template_preview(device_source, host, device_template, 1024) == "eno2np0.30 eno2np0.30 eno2np0.30"
     assert provmanager._render_template_preview(
-        device_source, {**host, "interfaces": {"eno2": {"connection_name": "Storage eno2"}}}, device_template, 1024
-    ) == "eno2 eno2 eno2"
+        device_source, {**host, "interfaces": {"eno2np0.30": {"connection_name": "Storage eno2np0.30"}}}, device_template, 1024
+    ) == "eno2np0.30 eno2np0.30 eno2np0.30"
     clone = request(f"action=host_clone&id={host_id}")
-    assert b'name="new_nic.device_name" value="install0"' in clone.body
+    assert b'name="new_nic.device_name" value="eno2np0.30"' in clone.body
     assert b'name="new_nic.vlan_id" value="120"' in clone.body
-    assert host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
-    assert host["interfaces"]["eno2"]["ipv4_gateway"] == "192.168.20.1"
+    assert host["interfaces"]["eno2np0.30"]["ipv4_netmask"] == "255.255.255.0"
+    assert host["interfaces"]["eno2np0.30"]["ipv4_gateway"] == "192.168.20.1"
     assert form.body.count("Leave blank to use the selected network’s default".encode()) == 4
-    for connection, expected in (("{{ interface_name }} on {{ device_name }}", "Storage uplink on install1"), ("", "Storage eno2 install1")):
+    for connection, expected in (("{{ interface_name }} on {{ device_name }}", "Storage uplink on install1"), ("", "Storage eno2np0.30 install1")):
         editor_form = request(f"action=host_edit&id={host_id}")
         edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
         edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
-                           provisioning_interface="eno2")
+                           provisioning_interface="eno2np0.30")
         gateway = "192.168.20.254" if connection else ""
         vlan_id = "120" if connection else ""
         zone = "trusted" if connection else ""
         if connection:
-            edit_fields["nic.eno2.use_network_vlan"] = "yes"
-        edit_fields.update({"nic.eno2.device_name": "install1", "nic.eno2.interface_name": "Storage uplink", "nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
-                            "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway, "nic.eno2.vlan_id": "", "nic.eno2.firewall_zone": zone})
+            edit_fields["nic.eno2np0.30.use_network_vlan"] = "yes"
+        edit_fields.update({"nic.eno2np0.30.device_name": "install1", "nic.eno2np0.30.interface_name": "Storage uplink", "nic.eno2np0.30.network_keys": ["", "storage"], "nic.eno2np0.30.connection_name": connection,
+                            "nic.eno2np0.30.ipv4_netmask": "", "nic.eno2np0.30.ipv4_gateway": gateway, "nic.eno2np0.30.vlan_id": "", "nic.eno2np0.30.firewall_zone": zone})
         assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
-        interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]
+        interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2np0.30"]
         assert interface["device_name"] == "install1"
         assert interface["interface_name"] == "Storage uplink"
-        label_source = "{{ networks.storage.interface_key }}:{{ networks.storage.interface_name }}:{{ interfaces.eno2.interface_name }}"
+        label_source = "{{ networks.storage.interface_key }}:{{ networks.storage.interface_name }}:{{ interfaces.eno2np0.30.interface_name }}"
         assert provmanager._render_template_preview(
             label_source, load_catalog(config.hosts_file)[0], device_template, 1024
-        ) == "eno2:Storage uplink:Storage uplink"
-        assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"storage": "eno2"}
+        ) == "eno2np0.30:Storage uplink:Storage uplink"
+        assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"storage": "eno2np0.30"}
         assert interface["connection_name"] == expected
         assert interface["ipv4_netmask"] == "255.255.255.0"
         assert interface["ipv4_gateway"] == (gateway or "192.168.20.1")
         assert interface.get("vlan_id", "") == vlan_id
         assert interface["firewall_zone"] == (zone or "internal")
-    assert host["network_interfaces"] == {"storage": "eno2"}
+    assert host["network_interfaces"] == {"storage": "eno2np0.30"}
 
     edit_form = request(f"action=host_edit&id={host_id}")
     clone_form = request(f"action=host_clone&id={host_id}")
-    for response, field in ((edit_form, b"nic.eno2.network_keys"), (clone_form, b"new_nic.network_keys")):
+    for response, field in ((edit_form, b"nic.eno2np0.30.network_keys"), (clone_form, b"new_nic.network_keys")):
         assert re.search(rb'name="' + re.escape(field) + rb'" value="storage"[^>]* checked>', response.body)
     templates_path = Path(config.templates_file)
     original_template = templates_path.read_bytes()
@@ -1467,7 +1467,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert confirm(rename, reviewed, fields, editor).status == "303 See Other"
     assert b"networks.new_storage.interface_key" in source.read_bytes()
     assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface_key"]
-    assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"new_storage": "eno2"}
+    assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"new_storage": "eno2np0.30"}
     edited = load_catalog(config.networks_file)[0]
     assert edited["id"] == network_id
     assert edited["updated_by"] == "editor"
@@ -1477,7 +1477,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     settings = provmanager._checkpoint_settings(host)
     checkpoint = {"settings": settings, "network_keys": {"storage": network_id}}
     remapped = provmanager.yaml.safe_load(provmanager._checkpoint_settings_with_current_networks(config, checkpoint))
-    assert remapped["network_interfaces"] == {"new_storage": "eno2"}
+    assert remapped["network_interfaces"] == {"new_storage": "eno2np0.30"}
     assert checkpoint["settings"] == settings
     assert b"Storage Network" in request(f"action=network_view&id={network_id}").body
     unused = f"action=network_change&id={other_network_id}"
