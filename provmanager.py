@@ -5935,6 +5935,16 @@ def _network_editor(config, identity, environ, params, body):
                 raise HostCatalogConflict("The network or a dependent file changed. Preview the change again.")
             event = str(uuid.uuid4())
             target_id = network_id or fields["new_id"]
+            if fields["delete"] != "1":
+                # Stamp the confirmed save after token verification so preview
+                # and confirmation can hash the same proposed catalog.
+                index = next(i for i, item in enumerate(plan) if item[0] == config.networks_file)
+                path, metadata, old, new = plan[index]
+                document = _parse_catalog_document(new)
+                record = next(item for item in document["records"] if item["id"] == target_id)
+                record.update(updated_at=datetime.now(timezone.utc).isoformat(), updated_by=identity.username)
+                stamped = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
+                plan[index] = (path, metadata, old, stamped)
             attempted = []
             pending = os.path.join(config.lock_dir, "network-change-pending.json")
             if os.path.lexists(pending):

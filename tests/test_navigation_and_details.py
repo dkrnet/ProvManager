@@ -1286,11 +1286,11 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert response.status == "200 OK", response.body
         return {key: re.search(fr'name="{key}" value="([^"]*)"'.encode(), response.body)[1].decode() for key in keys}
 
-    def preview(query, fields):
-        return request(query, {**fields, "intent": "preview"})
+    def preview(query, fields, identity=admin):
+        return request(query, {**fields, "intent": "preview"}, identity)
 
-    def confirm(query, response, fields):
-        return request(query, {**fields, **hidden(response, "csrf"), "intent": "save"})
+    def confirm(query, response, fields, identity=admin):
+        return request(query, {**fields, **hidden(response, "csrf"), "intent": "save"}, identity)
 
     def add(name, key, connection="", address="", mask=""):
         query = "action=network_change"
@@ -1301,7 +1301,10 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
 
     network_id = add("Storage Fabric", "storage", "Storage {{ interface }}", "192.168.20.0", "/24")
     other_network_id = add("Other Fabric", "other", address="192.168.20.0", mask="255.255.255.128")
-    assert load_catalog(config.networks_file)[0]["ipv4_netmask"] == "255.255.255.0"
+    created = load_catalog(config.networks_file)[0]
+    assert created["ipv4_netmask"] == "255.255.255.0"
+    assert created["updated_by"] == "admin"
+    assert provmanager._is_utc_timestamp(created["updated_at"])
     add("Public Fabric", "public_net", address="192.0.2.0", mask="24")
     network_query = "action=network_change"
     overlap = hidden(request(network_query), "csrf", "new_id", "delete")
@@ -1370,14 +1373,15 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     rename = f"action=network_change&id={network_id}"
     delete = hidden(request(rename + "&delete=1"), "csrf", "new_id", "delete", *provmanager.NETWORK_FORM_FIELDS)
     assert b"A host still uses this network" in preview(rename, delete).body
-    fields = hidden(request(rename), "csrf", "new_id", "delete")
+    editor = replace(admin, username="editor")
+    fields = hidden(request(rename, identity=editor), "csrf", "new_id", "delete")
     fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }}",
                   ipv4_network="192.168.21.0", ipv4_netmask="/24")
     before = Path(config.networks_file).read_bytes()
-    assert b"is not usable on network storage" in preview(rename, fields).body
+    assert b"is not usable on network storage" in preview(rename, fields, editor).body
     assert Path(config.networks_file).read_bytes() == before
     fields.update(key="new_storage", ipv4_network="192.168.20.0")
-    reviewed = preview(rename, fields)
+    reviewed = preview(rename, fields, editor)
     assert b"Review network change" in reviewed.body and str(source).encode() in reviewed.body
     assert b"networks.storage.interface" in source.read_bytes()
     protected = {path: path.read_bytes() for path in (Path(config.networks_file), Path(config.hosts_file),
@@ -1389,13 +1393,18 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
                 raise PermissionError(EACCES, "Permission denied", path)
             return install(path, label, original, content, mode)
         patch.setattr(provmanager, "_install_managed_file", fail_source)
-        assert confirm(rename, reviewed, fields).status == "500 Internal Server Error"
+        assert confirm(rename, reviewed, fields, editor).status == "500 Internal Server Error"
     assert all(path.read_bytes() == old for path, old in protected.items())
-    assert confirm(rename, reviewed, fields).status == "303 See Other"
+    assert confirm(rename, reviewed, fields, editor).status == "303 See Other"
     assert b"networks.new_storage.interface" in source.read_bytes()
     assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface"]
     assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"new_storage": "eno2"}
-    assert load_catalog(config.networks_file)[0]["id"] == network_id
+    edited = load_catalog(config.networks_file)[0]
+    assert edited["id"] == network_id
+    assert edited["updated_by"] == "editor"
+    assert provmanager._is_utc_timestamp(edited["updated_at"])
+    assert edited["updated_at"] > created["updated_at"]
+    assert load_catalog(config.networks_file)[1]["updated_by"] == "admin"
     settings = provmanager._checkpoint_settings(host)
     checkpoint = {"settings": settings, "network_keys": {"storage": network_id}}
     remapped = provmanager.yaml.safe_load(provmanager._checkpoint_settings_with_current_networks(config, checkpoint))
