@@ -234,7 +234,7 @@ Each host record shall support:
 | `created_at`, `updated_at`, `created_by`, `updated_by` | Metadata |
 
 - Hostnames shall be validated as DNS names, normalized case-insensitively for uniqueness, and kept distinct from display descriptions.
-- MAC addresses shall use a normalized colon-delimited form; duplicate MAC addresses across active hosts shall be rejected unless an explicit documented shared-identifier model exists.
+- MAC addresses shall use a normalized colon-delimited form; duplicate MAC addresses across active hosts shall be rejected unless an explicit documented shared-identifier model exists. Within one host, allow MAC reuse only when all sharing interfaces are VLAN-tagged and resolve to the same parent device. Resolve a device ending in a matching `.<vlan_id>` to the device before that suffix.
 - IP addresses shall be validated by `ipaddress`. IPv4 assignments on different managed networks with defined RFC 1918 subnets may reuse the same address across enabled hosts. Within one network, or when either assignment lacks a private managed subnet, reject duplicate addresses across enabled hosts. The shared DHCP reservation output still rejects duplicate provisioning addresses.
 - A host may be recorded without having all boot requirements configured; it shall not be considered `ready` unless its selected installer/template and required network settings pass readiness checks.
 - A change that makes a ready/staged host unprovisionable shall recalculate or invalidate its readiness and alert the user.

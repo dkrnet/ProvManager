@@ -64,6 +64,10 @@ tagged interface, check **Use the selected network’s VLAN ID on save** to
 copy that default into the host interface. Leave the checkbox unchecked
 and the VLAN ID blank for an untagged interface.
 
+Tagged interfaces on the same host can share a MAC when they use the
+same parent device. For example, `eno2np0.30` with VLAN ID `30` and
+`eno2np0.40` with VLAN ID `40` both use parent `eno2np0`.
+
 A managed network can define a default `firewall_zone`, such as `internal`.
 On a host interface, leave **Firewall zone** blank to use that default,
 or enter a zone to override it. Templates can use

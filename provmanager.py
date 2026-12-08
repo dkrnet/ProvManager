@@ -755,6 +755,17 @@ def _interface_value(interface: dict, field: str, interface_key: Optional[str] =
         return None
 
 
+def _vlan_parent_device(interface: dict, interface_key: str) -> Optional[str]:
+    vlan_id = _interface_value(interface, "vlan_id")
+    device = _interface_value(interface, "device_name", interface_key)
+    if not vlan_id or not device:
+        return None
+    parent, dot, suffix = device.rpartition(".")
+    if dot and suffix.isdecimal():
+        return parent if int(suffix) == int(vlan_id) else None
+    return device
+
+
 def _managed_ipv4_subnet(record):
     address = record.get("ipv4_network", "")
     mask = record.get("ipv4_netmask", "")
@@ -1468,7 +1479,7 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
             else:
                 if not isinstance(selected, str) or selected not in interfaces:
                     report("hosts", host, Finding("error", resource, "Select a provisioning_interface defined in interfaces."), "provisioning_interface")
-                interface_macs = set()
+                interface_macs = {}
                 interface_ips = set()
                 network_keys_by_nic = _interface_network_keys(host)
                 host_subnets = []
@@ -1523,10 +1534,16 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                     mac = _interface_value(interface, "mac_address")
                     enabled = host.get("enabled", True)
                     if mac:
-                        if mac in interface_macs or (enabled and mac in used_macs and used_macs[mac] != host["id"]):
+                        parent = _vlan_parent_device(interface, name)
+                        # VLAN interfaces can inherit a MAC from their common parent.
+                        if mac in interface_macs and (not parent or interface_macs[mac] != parent):
                             report("hosts", host, Finding("error", resource,
-                                   f"Interface {name} reuses a MAC address already assigned to an interface or enabled host."), "interfaces")
-                        interface_macs.add(mac)
+                                   f"Interface {name} reuses a MAC address. Within a host, all interfaces sharing it "
+                                   "must have a VLAN ID and use the same parent device."), "interfaces")
+                        elif enabled and mac in used_macs and used_macs[mac] != host["id"]:
+                            report("hosts", host, Finding("error", resource,
+                                   f"Interface {name} reuses a MAC address already assigned to another enabled host."), "interfaces")
+                        interface_macs.setdefault(mac, parent)
                         if enabled:
                             used_macs.setdefault(mac, host["id"])
                     if address:
