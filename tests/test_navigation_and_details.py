@@ -1349,6 +1349,15 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert request(submit, host_form).status == "303 See Other"
     host, = load_catalog(config.hosts_file)
     assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2"
+    assert "Leave blank to use the selected network’s default".encode() in form.body
+    for connection, expected in (("Custom connection", "Custom connection"), ("", "Storage eno2")):
+        editor_form = request(f"action=host_edit&id={host_id}")
+        edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
+        edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
+                           provisioning_interface="eno2")
+        edit_fields.update({"nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection})
+        assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
+        assert load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]["connection_name"] == expected
     assert host["network_interfaces"] == {"storage": "eno2"}
 
     edit_form = request(f"action=host_edit&id={host_id}")

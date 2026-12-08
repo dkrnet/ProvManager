@@ -6665,6 +6665,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 variable_notes.append(f"<li>{label}<ul>{items}</ul></li>")
         variable_help = "<p>Variables by selected template</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
         managed = os.path.lexists(config.networks_file)
+        connection_hint = ' <small>(Leave blank to use the selected network’s default)</small>' if managed else ""
         network_options = {}
         kickstart_id = references.get("kickstart_template_id")
         for network in sorted(catalogs.get("networks", []), key=lambda item: str(item.get("name") or "").casefold()):
@@ -6787,6 +6788,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 for field in INTERFACE_FIELDS:
                     key = f"nic.{name}.{field}"
                     label = _field_label(field, sentence_case=True)
+                    if field == "connection_name":
+                        label += connection_hint
                     value = edits.get(field, interfaces[name].get(field, ""))
                     escaped_value = html.escape(str(value) if value is not None else "", quote=True)
                     inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}">')
@@ -6814,6 +6817,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 label = {"name": "Interface name <small>(required)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
                     field, _field_label(field, sentence_case=True)
                 )
+                if field == "connection_name":
+                    label += connection_hint
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and (index == 0 or nic.get("name")) and field in ("name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
@@ -7078,6 +7083,17 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     raise CatalogError("The network catalog could not be read. See Validation.") from None
                 network_connections = {item.get("key"): item.get("connection_name") for item in managed_networks
                                        if isinstance(item.get("key"), str)}
+                def apply_connection_default(name, interface):
+                    if interface.get("connection_name"):
+                        return
+                    for alias, device in aliases.items():
+                        default = network_connections.get(alias)
+                        if device == name and isinstance(default, str) and default:
+                            interface["connection_name"] = re.sub(
+                                r"\{\{[ 	]*interface[ 	]*\}\}", lambda _: name, default
+                            )
+                            return
+
                 new_interfaces = []
                 new_provisioning = []
                 for index, nic in sorted(new_nics.items()):
@@ -7088,12 +7104,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         raise CatalogError("Enter a valid interface name and MAC address for the new NIC.")
                     add_network_names(name, nic)
                     interface = {field: nic[field] for field in INTERFACE_FIELDS if nic.get(field)}
-                    if not interface.get("connection_name"):
-                        for alias, device in aliases.items():
-                            default = network_connections.get(alias)
-                            if device == name and isinstance(default, str) and default:
-                                interface["connection_name"] = re.sub(r"\{\{[ 	]*interface[ 	]*\}\}", lambda _: name, default)
-                                break
+                    apply_connection_default(name, interface)
                     new_interfaces.append((name, interface))
                     if nic.get("provisioning"):
                         new_provisioning.append(name)
@@ -7126,6 +7137,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     name: {field: value for field, value in edits.items() if field in INTERFACE_FIELDS}
                     for name, edits in interface_edits.items()
                 }
+                for name, edits in physical_edits.items():
+                    if name not in removed_nics and "connection_name" in edits:
+                        apply_connection_default(name, edits)
                 updated = _prepare_host_update(
                     config, payload, target_id, changes, identity.username, physical_edits,
                     tuple(new_interfaces), removed_nics, create=creating,
