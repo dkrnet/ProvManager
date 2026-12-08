@@ -1295,7 +1295,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     def add(name, key, connection="", address="", mask="", gateway=""):
         query = "action=network_change"
         fields = hidden(request(query), "csrf", "new_id", "delete")
-        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask, ipv4_gateway=gateway)
+        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask, ipv4_gateway=gateway, vlan_id="120" if key == "storage" else "")
         assert confirm(query, preview(query, fields), fields).status == "303 See Other"
         return fields["new_id"]
 
@@ -1309,7 +1309,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     network_query = "action=network_change"
     overlap = hidden(request(network_query), "csrf", "new_id", "delete")
     overlap.update(name="Overlapping", key="overlapping", connection_name="",
-                   ipv4_network="192.0.2.128", ipv4_netmask="/25", ipv4_gateway="")
+                   ipv4_network="192.0.2.128", ipv4_netmask="/25", ipv4_gateway="", vlan_id="")
     assert b"overlaps network" in preview(network_query, overlap).body
     overlap["ipv4_network"] = "192.0.2.129"
     assert b"zero host bits" in preview(network_query, overlap).body
@@ -1348,7 +1348,10 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     for invalid_vlan in ("0", "4095", "1.5"):
         host_form["new_nic.vlan_id"] = invalid_vlan
         assert b"VLAN ID from 1 to 4094" in request(submit, host_form).body
-    host_form["new_nic.vlan_id"] = "120"
+    host_form["new_nic.vlan_id"] = "121"
+    assert b"must use VLAN ID 120" in request(submit, host_form).body
+    host_form["new_nic.vlan_id"] = ""
+    host_form["new_nic.use_network_vlan"] = "yes"
     host_form["new_nic.ipv4_netmask"] = "255.255.255.0"
     for invalid_address in ("192.168.21.2", "192.168.20.0", "192.168.20.255"):
         host_form["new_nic.ipv4_address"] = invalid_address
@@ -1385,9 +1388,11 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
                            provisioning_interface="eno2")
         gateway = "192.168.20.254" if connection else ""
-        vlan_id = "4094" if connection else ""
+        vlan_id = "120" if connection else ""
+        if connection:
+            edit_fields["nic.eno2.use_network_vlan"] = "yes"
         edit_fields.update({"nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
-                            "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway, "nic.eno2.vlan_id": vlan_id})
+                            "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway, "nic.eno2.vlan_id": ""})
         assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
         interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]
         assert interface["connection_name"] == expected
@@ -1421,7 +1426,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     editor = replace(admin, username="editor")
     fields = hidden(request(rename, identity=editor), "csrf", "new_id", "delete")
     fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }}",
-                  ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="")
+                  ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="", vlan_id="120")
     before = Path(config.networks_file).read_bytes()
     assert b"is not usable on network storage" in preview(rename, fields, editor).body
     assert Path(config.networks_file).read_bytes() == before

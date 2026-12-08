@@ -52,6 +52,7 @@ NETWORK_FORM_FIELDS = {
     "name": "Display name",
     "key": "Template key",
     "connection_name": "Connection name (optional, use {{ interface }} to include the NIC name)",
+    "vlan_id": "Default VLAN ID (optional, 1–4094)",
     "ipv4_network": "IPv4 network address",
     "ipv4_netmask": "IPv4 netmask (dotted decimal or prefix, such as /24)",
     "ipv4_gateway": "IPv4 gateway (optional)",
@@ -1317,6 +1318,7 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
     network_ids = set()
     network_keys = set()
     network_subnets = {}
+    network_vlans = {}
     for network in catalogs["networks"]:
         network_ids.add(network["id"])
         key = network.get("key")
@@ -1326,6 +1328,11 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
             report("networks", network, Finding("error", network["id"], "The network template key is already in use."), "key")
         else:
             network_keys.add(key)
+            vlan_id = _interface_value(network, "vlan_id")
+            if vlan_id is None:
+                report("networks", network, Finding("error", network["id"], "The default VLAN ID must be from 1 to 4094."), "vlan_id")
+            elif vlan_id:
+                network_vlans[key] = vlan_id
             try:
                 subnet = _managed_ipv4_subnet(network)
             except ValueError as error:
@@ -1472,7 +1479,13 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                     elif gateway and ipaddress.IPv4Address(gateway) not in ipaddress.IPv4Network(f"{address}/{mask}", strict=False):
                         report("hosts", host, Finding("error", resource, f"Interface {name} has an IPV4 gateway outside its subnet."), "interfaces")
                     keys = network_keys_by_nic.get(name, [])
+                    vlan_id = _interface_value(interface, "vlan_id")
                     for key in keys:
+                        network_vlan = network_vlans.get(key)
+                        if vlan_id and network_vlan and vlan_id != network_vlan:
+                            report("hosts", host, Finding("error", resource,
+                                   f"Interface {name} must use VLAN ID {network_vlan} for network {key} or be untagged."),
+                                   "interfaces")
                         subnet = network_subnets.get(key)
                         if subnet is None:
                             continue
@@ -3441,7 +3454,7 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
 
 
 CATALOG_DETAIL_FIELDS = {
-    "networks": ("key", "connection_name", "ipv4_network", "ipv4_netmask", "ipv4_gateway"),
+    "networks": ("key", "connection_name", "vlan_id", "ipv4_network", "ipv4_netmask", "ipv4_gateway"),
     "hosts": (
         "provisioning_state", "installer_id", "boot_template_id", "kickstart_template_id",
         "provisioning_interface", "interfaces", "network_interfaces", "network", "mac_addresses",
@@ -5827,7 +5840,7 @@ def _network_plan(config, record_id, fields):
     records = document["records"]
     network_fields = dict(name=name, key=key, connection_name=connection)
     if not delete:
-        network_fields.update({field: fields[field].strip() for field in ("ipv4_network", "ipv4_netmask", "ipv4_gateway")})
+        network_fields.update({field: fields[field].strip() for field in ("vlan_id", "ipv4_network", "ipv4_netmask", "ipv4_gateway")})
         try:
             subnet = _managed_ipv4_subnet(network_fields)
             _managed_ipv4_gateway(network_fields, subnet)
@@ -5965,6 +5978,9 @@ def _network_editor(config, identity, environ, params, body):
                     subnet = _managed_ipv4_subnet({field: fields[field].strip() for field in NETWORK_FORM_FIELDS})
                     if subnet is not None:
                         summary += f"<p>IPv4 subnet <code>{subnet}</code> ({subnet.netmask})</p>"
+                    if fields["vlan_id"].strip():
+                        vlan = html.escape(fields["vlan_id"].strip())
+                        summary += f"<p>Default VLAN ID <code>{vlan}</code></p>"
                     if fields["ipv4_gateway"].strip():
                         gateway = html.escape(fields["ipv4_gateway"].strip())
                         summary += f"<p>IPv4 gateway <code>{gateway}</code></p>"
@@ -6705,6 +6721,13 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 variable_notes.append(f"<li>{label}<ul>{items}</ul></li>")
         variable_help = "<p>Variables by selected template</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
         managed = os.path.lexists(config.networks_file)
+
+        def vlan_default_checkbox(prefix, values):
+            if not managed:
+                return ""
+            checked = " checked" if values.get("use_network_vlan") else ""
+            return (f'<label><input type="checkbox" name="{prefix}use_network_vlan" value="yes"{checked}> '
+                    'Use the selected network’s VLAN ID on save</label>')
         device_hint = " <small>(Leave blank to use the interface name)</small>"
         vlan_hint = " <small>(1–4094, leave blank for untagged)</small>"
         network_default_hint = ' <small>(Leave blank to use the selected network’s default)</small>' if managed else ""
@@ -6839,6 +6862,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     value = edits.get(field, interfaces[name].get(field, ""))
                     escaped_value = html.escape(str(value) if value is not None else "", quote=True)
                     inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}">')
+                inputs.append(vlan_default_checkbox(f"nic.{name}.", edits))
                 inputs.append(network_picker(f"nic.{name}.", edits.get("network_keys", edits.get("network_names", network_names)), name))
                 checked = " checked" if name in removed_nics else ""
                 inputs.append(f'<label><input type="checkbox" name="remove_nic" value="{html.escape(name, quote=True)}"{checked}> Remove this interface on save</label>')
@@ -6872,6 +6896,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and (index == 0 or nic.get("name")) and field in ("name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
+            new_fields.append(vlan_default_checkbox(prefix, nic))
             new_fields.append(network_picker(prefix, nic.get("network_keys", nic.get("network_names", ""))))
             checked = " checked" if nic.get("provisioning") else ""
             new_fields.append(f'<label><input type="checkbox" name="{prefix}provisioning" value="yes"{checked}> Use as provisioning interface</label>')
@@ -7068,9 +7093,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             if field == "network_keys":
                 new_nics.setdefault(index, {})[field] = read_network_keys(items)
                 continue
-            if len(items) != 1 or field not in ("name", "provisioning", *INTERFACE_FIELDS, "network_names"):
+            if len(items) != 1 or field not in ("name", "provisioning", "use_network_vlan", *INTERFACE_FIELDS, "network_names"):
                 raise ValueError
-            if field == "provisioning" and items[0] != "yes":
+            if field in ("provisioning", "use_network_vlan") and items[0] != "yes":
                 raise ValueError
             new_nics.setdefault(index, {})[field] = items[0].strip()
         interface_edits = {}
@@ -7082,6 +7107,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             _, name, field = parts
             if field == "network_keys":
                 interface_edits.setdefault(name, {})[field] = read_network_keys(items)
+            elif field == "use_network_vlan" and items == ["yes"]:
+                interface_edits.setdefault(name, {})[field] = "yes"
             elif len(items) == 1 and field in (*INTERFACE_FIELDS, "network_names"):
                 interface_edits.setdefault(name, {})[field] = items[0].strip()
             else:
@@ -7145,6 +7172,17 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     raise CatalogError("The network catalog could not be read. See Validation.") from None
                 networks_by_key = {item["key"]: item for item in managed_networks if isinstance(item.get("key"), str)}
 
+                def apply_vlan_default(name, interface, form_values):
+                    if not form_values.get("use_network_vlan"):
+                        return
+                    defaults = {
+                        _interface_value(networks_by_key.get(alias, {}), "vlan_id")
+                        for alias, device in aliases.items() if device == name
+                    } - {"", None}
+                    if len(defaults) != 1:
+                        raise CatalogError(f"Interface {name} needs one default VLAN ID among its selected networks.")
+                    interface["vlan_id"] = defaults.pop()
+
                 def apply_network_defaults(name, interface, *, editing=False, address=None):
                     for alias, device in aliases.items():
                         network = networks_by_key.get(alias)
@@ -7184,6 +7222,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         raise CatalogError("Enter a valid interface name and MAC address for the new NIC.")
                     add_network_names(name, nic)
                     interface = {field: nic[field] for field in INTERFACE_FIELDS if nic.get(field)}
+                    apply_vlan_default(name, interface, nic)
                     apply_network_defaults(name, interface, address=interface.get("ipv4_address"))
                     new_interfaces.append((name, interface))
                     if nic.get("provisioning"):
@@ -7225,6 +7264,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     for name, edits in physical_edits.items():
                         if name not in removed_nics:
                             address = edits.get("ipv4_address", _host_interface(current, name).get("ipv4_address"))
+                            apply_vlan_default(name, edits, interface_edits[name])
                             apply_network_defaults(name, edits, editing=True, address=address)
                 updated = _prepare_host_update(
                     config, payload, target_id, changes, identity.username, physical_edits,
