@@ -6887,9 +6887,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 for (const input of row.querySelectorAll("input")) {
                   const field = input.name.split(".").pop();
                   const name = "new_nic." + index + "." + field;
-                  const label = input.labels[0];
-                  if (input.id && label) label.htmlFor = name;
-                  if (input.id) input.id = name;
+                  // Hidden network fields have no labels collection.
+                  if (input.id) {
+                    const label = input.labels?.[0];
+                    if (label) label.htmlFor = name;
+                    input.id = name;
+                  }
                   input.name = name;
                   input.required = false;
                   if (input.type === "checkbox") input.checked = false;
