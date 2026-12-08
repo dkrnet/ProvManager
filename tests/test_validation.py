@@ -4,7 +4,7 @@
 from dataclasses import replace
 from pathlib import Path
 
-from provmanager import Config, Identity, dispatch, validate_catalogs
+from provmanager import Config, Identity, _checkpoint_restore_conflicts, dispatch, validate_catalogs, yaml
 
 
 def _catalog(path: Path, records: str) -> None:
@@ -450,6 +450,44 @@ def test_malformed_role_reference_type_is_reported_not_raised(tmp_path: Path) ->
     )
     messages = [finding.message for finding in validate_catalogs(config)]
     assert "Role references must be an ordered list without duplicates." in messages
+
+
+def test_private_ipv4_subnets_are_scoped_by_network_and_cannot_overlap_per_host(tmp_path: Path) -> None:
+    config = replace(_config(tmp_path), networks_file=str(tmp_path / "networks.yaml"))
+    networks = [
+        {"id": "lab-id", "name": "Lab", "key": "lab", "ipv4_network": "192.168.20.0", "ipv4_netmask": "/24"},
+        {"id": "storage-id", "name": "Storage", "key": "storage",
+         "ipv4_network": "192.168.20.0", "ipv4_netmask": "/25"},
+    ]
+    Path(config.networks_file).write_text(yaml.safe_dump({"schema_version": 1, "records": networks}))
+    source = Path(config.templates_root) / "install.ks"
+    source.touch()
+    _catalog(Path(config.templates_file),
+             f"  - {{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
+             "network_ids: [lab-id, storage-id]}\n")
+    first, second = [
+        {"id": key, "hostname": f"{key}.example", "kickstart_template_id": "ks",
+         "provisioning_interface": "eth0", "network_interfaces": {key: "eth0"}, "interfaces": {"eth0": {
+             "mac_address": f"02:00:00:00:00:0{index}", "ipv4_address": "192.168.20.10", "ipv4_netmask": mask}}}
+        for index, (key, mask) in enumerate((("lab", "255.255.255.0"), ("storage", "255.255.255.128")), start=1)
+    ]
+
+    def errors():
+        Path(config.hosts_file).write_text(yaml.safe_dump({"schema_version": 1, "records": [first, second]}))
+        return [finding for finding in validate_catalogs(config) if finding.severity == "error"]
+
+    assert not errors()
+    assert not _checkpoint_restore_conflicts(config, first, [first, second], networks)
+    second["network_interfaces"] = {"lab": "eth0"}
+    second["interfaces"]["eth0"]["ipv4_netmask"] = "255.255.255.0"
+    duplicate, = errors()
+    assert "reuses an IPv4 address" in duplicate.message
+    assert _checkpoint_restore_conflicts(config, first, [first, second], networks)
+    second["interfaces"]["eth0"]["ipv4_address"] = "192.168.20.11"
+    second["network_interfaces"]["storage"] = "eth1"
+    second["interfaces"]["eth1"] = {"mac_address": "02:00:00:00:00:03"}
+    overlap, = errors()
+    assert "overlapping IPv4 subnets on this host" in overlap.message
 
 
 def test_disabled_host_does_not_reserve_network_identifiers(tmp_path: Path) -> None:

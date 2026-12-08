@@ -307,6 +307,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - Verify `Validate`, `Preview`, `Generate`, `Apply`, and `Execute` remain clearly distinct operations with separate authorizations.
 - `validate` shall render scope selection without modification; `validate_submit` may persist permitted validation/audit summaries but shall not install boot, DHCP, Kickstart, or inventory output.
 - Validate host, selected-host and catalog scopes against YAML/schema, references, duplicates, boot-path availability, allowed roots, template variables, renderer errors, and dependencies.
+- Verify managed IPv4 subnet input, address and netmask membership, rejection of public overlap, permitted private address reuse across networks, and rejection of identical or partially overlapping subnets on one host. Verify rejected network edits preserve the existing catalog.
 - Results shall distinguish blocking errors, warning/acknowledgement conditions, and informational findings.
 - Failure and validation messages shall not disclose secrets or privileged paths to unauthorized users.
 

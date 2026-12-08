@@ -235,7 +235,7 @@ Each host record shall support:
 
 - Hostnames shall be validated as DNS names, normalized case-insensitively for uniqueness, and kept distinct from display descriptions.
 - MAC addresses shall use a normalized colon-delimited form; duplicate MAC addresses across active hosts shall be rejected unless an explicit documented shared-identifier model exists.
-- IP addresses shall be validated by `ipaddress`; uniqueness conflicts among active hosts shall be rejected in a managed network unless explicitly permitted by configuration.
+- IP addresses shall be validated by `ipaddress`. IPv4 assignments on different managed networks with defined RFC 1918 subnets may reuse the same address across enabled hosts. Within one network, or when either assignment lacks a private managed subnet, reject duplicate addresses across enabled hosts. The shared DHCP reservation output still rejects duplicate provisioning addresses.
 - A host may be recorded without having all boot requirements configured; it shall not be considered `ready` unless its selected installer/template and required network settings pass readiness checks.
 - A change that makes a ready/staged host unprovisionable shall recalculate or invalidate its readiness and alert the user.
 - Read-only validation shall report on each ready or staged host when its selected installer, template, or a role referenced directly or through the selected template has blocking catalog errors.
@@ -349,6 +349,7 @@ All pages described below shall share the presentation, authorization, error, ca
 ## Clone Host — `action=host_clone` / `action=host_clone_submit`
 
 - Clone starts from an existing readable host, copies reusable selections and variables, and requires a new unique hostname and hardware identifiers.
+- The clone form shall prefill interface names, network aliases, connection names, netmasks, gateways, and the provisioning-interface selection. Leave MAC and host IPV4 addresses blank.
 - The new record shall have a new ID, new creator/timestamps, no inherited execution history, and default `unconfigured` state until validated.
 - The clone must not alter the original.
 
@@ -407,7 +408,13 @@ All pages described below shall share the presentation, authorization, error, ca
 - An interface may declare a `connection_name` as nonblank printable text. Expose it through the interface and network namespaces and as `provisioning_connection_name` for the selected NIC.
 - Expose the derived `ipv4_prefix` in the interface and network namespaces and as `provisioning_ipv4_prefix`. Render slash notation from a valid `ipv4_netmask`.
 - Hosts may declare `network_interfaces` as a mapping of logical network identifiers to NIC names defined in `interfaces`. Templates may allowlist `networks` or individual `networks.<alias>.<field>` references. Resolve `interface` to the NIC name and all supported interface fields from that NIC's record.
-- Add Host and Clone Host shall offer existing network names from the host catalog for each new interface and allow entering multiple existing or new names.
+- Add Host and Clone Host shall offer managed networks allowed by the selected Kickstart template. Manage the allowed network IDs in the template catalog.
+- Network records in `NETWORKS_FILE` shall have a stable ID, display name, unique template key, and optional connection-name default. The default may expand `{{ interface }}` for a new interface without an explicit connection name.
+- A managed network may define both `ipv4_network` (network address) and `ipv4_netmask` (netmask). Accept a dotted-decimal netmask or prefix length in the editor. Reject malformed IPv4 subnets, addresses with host bits set, and masks with gaps.
+- Permit catalog subnet overlap only if both subnets lie entirely within RFC 1918 private ranges. Reject identical or partially overlapping subnets mapped to the same host, including interfaces without a static address.
+- Static IPv4 on an interface mapped to a defined subnet must be usable on that subnet and use its netmask. Validate these rules on host writes, checkpoint restore, network changes, and the Validation page. Block network changes that introduce invalid current host assignments.
+- Catalog Write users may add, edit, and delete network records. Block deletion while a host or template references the network. Preview key renames, validate and update affected host mappings, template declarations, and source placeholders together, and keep backups, audit records, and interrupted-change recovery information.
+- Saved checkpoints shall retain managed network IDs and resolve current template keys during restore preview without modifying saved data.
 - Resolve reserved, allowlisted `ipv4_address`, `mac_address`, `mac_addresses`, and `role_ids` from host metadata. Emit normalized MACs and directly assigned role IDs as comma-separated text in catalog order. No assigned roles resolves to empty text.
 - Accept literal allowlisted references of the form `interfaces.<name>.<field>` for `mac_address`, `ipv4_address`, `ipv4_netmask`, and `ipv4_gateway`. Interface names are 1–15 ASCII letters, digits, underscores, or hyphens, with no leading hyphen. Expose `provisioning_interface` and the same fields prefixed by `provisioning_` for the designated NIC. The selected NIC supplies the scalar IPV4 and MAC variables and the IPV4 address for Ansible inventory.
 - Resolve allowlisted `installer_kernel_path`, `installer_initrd_path`, and `installer_efi_path` from the host's selected installer. Preserve the stored TFTP-relative paths. These names are reserved for installer data, and an unavailable path counts as missing.

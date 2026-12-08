@@ -4,6 +4,7 @@ HOSTS_FILE=/data/provisioning/hosts.yaml
 INSTALLERS_FILE=/data/provisioning/installers.yaml
 ROLES_FILE=/data/provisioning/roles.yaml
 TEMPLATES_FILE=/data/provisioning/templates.yaml
+NETWORKS_FILE=/data/provisioning/networks.yaml
 AUDIT_LOG_FILE=/var/log/provmanager/audit.log
 # Comma-separated absolute directories containing file-backed installer sources.
 # Leave empty to permit read-only inspection with a validation warning.

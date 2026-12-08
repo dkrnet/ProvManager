@@ -80,6 +80,7 @@ Python 3.13 is not part of the initial supported runtime range because the stand
 | Installer catalog | `/data/provisioning/installers.yaml` |
 | Ansible role catalog | `/data/provisioning/roles.yaml` |
 | Template catalog | `/data/provisioning/templates.yaml` |
+| Network catalog | `/data/provisioning/networks.yaml` |
 | Boot and Kickstart template sources | `/data/provisioning/templates/` |
 | Published Kickstart files | `/data/provisioning/kickstart/` |
 | Ansible content | `/data/provisioning/ansible/` |
@@ -671,6 +672,47 @@ The CGI account needs permission to replace the source in its parent directory
 and to write to `LOCK_DIR`, `BACKUP_DIR`, and the audit log. Keep backups outside
 `KICKSTART_ROOT`, `TFTP_ROOT`, `TEMPLATES_ROOT`, and `ANSIBLE_ROOT`.
 
+### Manage networks
+
+Open **Networks → Add network** to set the display name, template key, and
+optional default connection name. A template key such as `storage` is used
+in a reference such as `networks.storage.ipv4_address`. The CGI creates
+`NETWORKS_FILE` at the first save if it is missing. Give the CGI account
+permission to create and replace the file in its parent directory.
+
+Use **Allowed networks** on the Kickstart template editor to choose which
+networks are available to hosts using that template. A host maps each
+selected network to one of its interfaces. If the interface has no
+connection name, ProvManager uses the first mapped network with a default.
+For example, `Storage {{ interface }}` becomes `Storage eno2` on interface
+`eno2`. An explicit interface connection name takes precedence.
+
+To validate static IPv4 assignments, enter the network address (for example,
+`192.168.20.0`) and netmask (`255.255.255.0` or `/24`). Leave both fields
+blank for a network without a defined subnet. On a mapped interface, enter
+a usable address in the subnet and the matching netmask. Subnet changes that
+would invalidate current host assignments are blocked.
+
+RFC 1918 private subnets may overlap across managed networks. An enabled
+host's private IPv4 address can be reused on a different managed network,
+but a single host cannot connect to overlapping subnets, even with different
+IP addresses. All other IPv4 subnets must be non-overlapping across the
+catalog. The shared DHCP reservations file still requires distinct
+provisioning IPs because it has no separate address spaces.
+
+Use **Edit network** to change the display name, template key, connection
+default, or subnet. The key change preview lists the affected host catalog, template
+catalog, and sources. Apply creates backups before updating dependent
+files. ProvManager retains published files and saved checkpoints. A saved
+checkpoint with managed networks resolves each network's current template
+key when previewing a restore. **Delete network** is available once its
+host and template references have been removed.
+
+If a key change is interrupted, inspect `network-change-pending.json` in
+`LOCK_DIR`. It lists the destinations, prior and proposed checksums, and
+backup paths. Reconcile those files before archiving the recovery record and
+retrying.
+
 ### Filter and edit hosts
 
 On **Hosts**, filter by enabled status, provisioning state, installer,
@@ -698,6 +740,11 @@ Use **Add host** below the Hosts list to create a host. Enter its hostname,
 first interface name, and MAC address. Use **Add another interface** to
 enter more NICs before saving. New hosts start as `unconfigured` and
 use the first NIC for provisioning unless you select another.
+
+**Clone host** prefills the source host's interfaces, network names, and
+provisioning-interface selection. Enter a new MAC for each interface and a
+new IPV4 address for any interface that keeps its static network settings.
+
 
 **Enabled for provisioning** controls whether the host can appear in future
 DHCP and Ansible inventory outputs. Saving this setting leaves deployed
@@ -727,8 +774,8 @@ with the missing value marked.
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
 the NIC used by host views and provisioning previews. Enter network aliases
 in each NIC's **Network names** field as a comma-separated list. When adding
-or cloning a host, the **Add existing network name** picker can fill in names
-used elsewhere in the catalog.
+or cloning a host, the **Add allowed network** picker offers the networks
+selected on the host's Kickstart template.
 The editor also accepts changes to the MAC, IPV4 address, netmask, gateway,
 and connection name of existing NICs.
 Open **Add interface** to add a NIC by name and MAC address. To replace the
