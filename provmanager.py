@@ -45,6 +45,16 @@ PROVMANAGER_VERSION = "1.0.0"
 VARIABLE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 INTERFACE_NAME_SYNTAX = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,14}"
 INTERFACE_NAME_PATTERN = re.compile(INTERFACE_NAME_SYNTAX)
+PRIVATE_IPV4_SUBNETS = tuple(ipaddress.IPv4Network(value) for value in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+))
+NETWORK_FORM_FIELDS = {
+    "name": "Display name",
+    "key": "Template key",
+    "connection_name": "Connection name (optional, use {{ interface }} to include the NIC name)",
+    "ipv4_network": "IPv4 network address",
+    "ipv4_netmask": "IPv4 netmask (dotted decimal or prefix, such as /24)",
+}
 INTERFACE_FIELDS = ("mac_address", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
 INTERFACE_TEMPLATE_FIELDS = (*INTERFACE_FIELDS, "ipv4_prefix")
 TEMPLATE_NAME_SYNTAX = (
@@ -724,6 +734,47 @@ def _interface_value(interface: dict, field: str) -> Optional[str]:
         return None
 
 
+def _managed_ipv4_subnet(record):
+    address = record.get("ipv4_network", "")
+    mask = record.get("ipv4_netmask", "")
+    if address == mask == "":
+        return None
+    if not isinstance(address, str) or not isinstance(mask, str) or not address or not mask:
+        raise ValueError("Enter both an IPv4 network address and netmask.")
+    try:
+        prefix = mask.removeprefix("/")
+        subnet = ipaddress.IPv4Network(f"{address}/{prefix}")
+        if not prefix.isdecimal() and prefix != str(subnet.netmask):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Enter an IPv4 network address with zero host bits and a valid netmask.") from None
+    return subnet
+
+
+def _private_ipv4_subnet(subnet):
+    return any(subnet.subnet_of(private) for private in PRIVATE_IPV4_SUBNETS)
+
+
+def _interface_network_keys(host):
+    aliases = host.get("network_interfaces")
+    keys = {}
+    if isinstance(aliases, dict):
+        for key, nic in aliases.items():
+            if isinstance(key, str) and isinstance(nic, str):
+                keys.setdefault(nic, []).append(key)
+    return keys
+
+
+def _ipv4_address_scopes(keys, subnets):
+    if keys and all(key in subnets and _private_ipv4_subnet(subnets[key]) for key in keys):
+        return frozenset(keys)
+    return frozenset()
+
+
+def _ipv4_scopes_conflict(first, second):
+    return not first or not second or not first.isdisjoint(second)
+
+
 def _template_value(name: str, host: dict, values: dict, defaults: dict, installer: Optional[dict]) -> Any:
     if name.startswith("networks."):
         _, alias, field = name.split(".")
@@ -1240,6 +1291,7 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
 
     network_ids = set()
     network_keys = set()
+    network_subnets = {}
     for network in catalogs["networks"]:
         network_ids.add(network["id"])
         key = network.get("key")
@@ -1249,12 +1301,32 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
             report("networks", network, Finding("error", network["id"], "The network template key is already in use."), "key")
         else:
             network_keys.add(key)
+            try:
+                subnet = _managed_ipv4_subnet(network)
+            except ValueError as error:
+                report("networks", network, Finding("error", network["id"], str(error)), "ipv4_network")
+                continue
+            if subnet is not None:
+                network_subnets[key] = subnet
+    subnet_records = [record for record in catalogs["networks"] if isinstance(record.get("key"), str)
+                      and record["key"] in network_subnets]
+    for index, network in enumerate(subnet_records):
+        subnet = network_subnets[network["key"]]
+        for other in subnet_records[:index]:
+            other_subnet = network_subnets[other["key"]]
+            if subnet.overlaps(other_subnet) and not (
+                _private_ipv4_subnet(subnet) and _private_ipv4_subnet(other_subnet)
+            ):
+                for current, peer in ((network, other), (other, network)):
+                    message = f"IPv4 subnet {network_subnets[current['key']]} overlaps network {peer['key']}."
+                    report("networks", current, Finding("error", current["id"], message), "ipv4_network")
     managed_networks = bool(network_ids) or os.path.lexists(config.networks_file) or "networks" in overrides
     installers = {record["id"]: record for record in catalogs["installers"]}
     roles = {record["id"]: record for record in catalogs["roles"]}
     templates = {record["id"]: record for record in catalogs["templates"]}
     used_macs = {}
     used_ips = {}
+    used_interface_ips = {}
     for host in catalogs["hosts"]:
         resource = str(host.get("hostname") or host["id"])
         inventory_groups = host.get("inventory_groups", [])
@@ -1320,7 +1392,7 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
             except ValueError:
                 report("hosts", host, Finding("error", resource, "{} is invalid.".format(field.replace("_", " ").upper())), field)
                 continue
-            if host.get("enabled", True) and parsed in used_ips:
+            if host.get("enabled", True) and (parsed in used_ips or parsed in used_interface_ips):
                 report("hosts", host, Finding("error", resource, "An IP address is already used by another enabled host."), field)
             elif host.get("enabled", True):
                 used_ips[parsed] = host["id"]
@@ -1348,6 +1420,8 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                     report("hosts", host, Finding("error", resource, "Select a provisioning_interface defined in interfaces."), "provisioning_interface")
                 interface_macs = set()
                 interface_ips = set()
+                network_keys_by_nic = _interface_network_keys(host)
+                host_subnets = []
                 for name, interface in interfaces.items():
                     if not isinstance(name, str) or not INTERFACE_NAME_PATTERN.fullmatch(name) or not isinstance(interface, dict):
                         report("hosts", host, Finding("error", resource, "Each interface must have a valid name and mapping."), "interfaces")
@@ -1364,17 +1438,51 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                         report("hosts", host, Finding("error", resource, f"Interface {name} needs both an IPV4 address and netmask for static configuration."), "interfaces")
                     elif gateway and ipaddress.IPv4Address(gateway) not in ipaddress.IPv4Network(f"{address}/{mask}", strict=False):
                         report("hosts", host, Finding("error", resource, f"Interface {name} has an IPV4 gateway outside its subnet."), "interfaces")
-                    for value, local, shared, label in (
-                        (_interface_value(interface, "mac_address"), interface_macs, used_macs, "MAC address"),
-                        (address, interface_ips, used_ips, "IPV4 address"),
-                    ):
-                        if value is None:
+                    keys = network_keys_by_nic.get(name, [])
+                    for key in keys:
+                        subnet = network_subnets.get(key)
+                        if subnet is None:
                             continue
-                        if value in local or host.get("enabled", True) and value in shared and shared[value] != host["id"]:
-                            report("hosts", host, Finding("error", resource, f"Interface {name} reuses a {label} already assigned to an interface or enabled host."), "interfaces")
-                        local.add(value)
-                        if host.get("enabled", True):
-                            shared.setdefault(value, host["id"])
+                        for previous_key, previous_subnet in host_subnets:
+                            if subnet.overlaps(previous_subnet):
+                                report("hosts", host, Finding("error", resource,
+                                       f"Networks {previous_key} and {key} have overlapping IPv4 subnets on this host."),
+                                       "network_interfaces")
+                        host_subnets.append((key, subnet))
+                        if address:
+                            ip = ipaddress.IPv4Address(address)
+                            if ip not in subnet or (subnet.prefixlen < 31 and ip in (subnet.network_address, subnet.broadcast_address)):
+                                report("hosts", host, Finding("error", resource,
+                                       f"Interface {name} IPv4 address {ip} is not usable on network {key} ({subnet})."),
+                                       "interfaces")
+                            elif mask and mask != str(subnet.netmask):
+                                report("hosts", host, Finding("error", resource,
+                                       f"Interface {name} IPv4 netmask must match network {key} ({subnet.netmask})."),
+                                       "interfaces")
+
+                    mac = _interface_value(interface, "mac_address")
+                    enabled = host.get("enabled", True)
+                    if mac:
+                        if mac in interface_macs or (enabled and mac in used_macs and used_macs[mac] != host["id"]):
+                            report("hosts", host, Finding("error", resource,
+                                   f"Interface {name} reuses a MAC address already assigned to an interface or enabled host."), "interfaces")
+                        interface_macs.add(mac)
+                        if enabled:
+                            used_macs.setdefault(mac, host["id"])
+                    if address:
+                        scopes = _ipv4_address_scopes(keys, network_subnets)
+                        previous = used_interface_ips.get(address, ())
+                        if address in interface_ips or (enabled and (
+                            (address in used_ips and used_ips[address] != host["id"]) or
+                            any(owner != host["id"] and _ipv4_scopes_conflict(scopes, other)
+                                for owner, other in previous)
+                        )):
+                            report("hosts", host, Finding("error", resource,
+                                   f"Interface {name} reuses an IPv4 address already assigned to an interface or enabled host."),
+                                   "interfaces")
+                        interface_ips.add(address)
+                        if enabled:
+                            used_interface_ips.setdefault(address, []).append((host["id"], scopes))
         requires_dependencies = host.get("provisioning_state") in ("ready", "staged")
         has_typed_template = any(host.get(field) not in (None, "") for field in HOST_TEMPLATE_TYPES if field != "template_id")
         if has_typed_template and host.get("template_id") not in (None, ""):
@@ -1429,6 +1537,9 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                 if not isinstance(allowed_networks, list) or networks_by_key.get(key) not in allowed_networks:
                     report("hosts", host, Finding("error", str(host.get("hostname") or host["id"]),
                            f"Network {key} is not allowed by the selected Kickstart template."), "network_interfaces")
+                elif networks_by_key.get(key) in invalid_records["networks"]:
+                    report("hosts", host, Finding("error", str(host.get("hostname") or host["id"]),
+                           f"Network {key} has blocking validation findings."), "network_interfaces")
     template_placeholders = {}
     for template in catalogs["templates"]:
         resource = str(template.get("name") or template["id"])
@@ -3297,7 +3408,7 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
 
 
 CATALOG_DETAIL_FIELDS = {
-    "networks": ("key", "connection_name"),
+    "networks": ("key", "connection_name", "ipv4_network", "ipv4_netmask"),
     "hosts": (
         "provisioning_state", "installer_id", "boot_template_id", "kickstart_template_id",
         "provisioning_interface", "interfaces", "network_interfaces", "network", "mac_addresses",
@@ -3320,6 +3431,8 @@ CATALOG_DETAIL_FIELDS = {
 
 
 CATALOG_REFERENCE_LABELS = {
+    "ipv4_network": "IPv4 Network Address",
+    "ipv4_netmask": "IPv4 Netmask",
     "installer_id": "Installer",
     "network_ids": "Allowed Networks",
     "template_id": "Template",
@@ -4094,8 +4207,26 @@ def _checkpoint_token(secret, identity, host_id, settings, outputs, *, source=""
     return _host_edit_token(secret, identity.username, host_id, _host_catalog_revision(snapshot), "checkpoint_save")
 
 
-def _checkpoint_restore_conflicts(config, selected, hosts):
-    nic = _host_interface(selected, selected.get("provisioning_interface"))
+def _checkpoint_restore_conflicts(config, selected, hosts, networks):
+    provisioning_interface = selected.get("provisioning_interface")
+    nic = _host_interface(selected, provisioning_interface)
+    subnets = {}
+    for network in networks:
+        try:
+            subnet = _managed_ipv4_subnet(network)
+        except ValueError:
+            continue  # Already reported by catalog validation.
+        if subnet is not None and isinstance(network.get("key"), str):
+            subnets[network["key"]] = subnet
+    selected_keys = _interface_network_keys(selected)
+    selected_interfaces = selected.get("interfaces")
+    selected_ips = []
+    if isinstance(selected_interfaces, dict):
+        for name in selected_interfaces:
+            address = _interface_value(_host_interface(selected, name), "ipv4_address")
+            if address:
+                scopes = _ipv4_address_scopes(selected_keys.get(name, []), subnets)
+                selected_ips.append((name, address, scopes))
     hostname = str(selected.get("hostname") or "").rstrip(".").casefold()
     kickstart = _kickstart_publish_target(selected, config)
     conflicts = []
@@ -4108,12 +4239,26 @@ def _checkpoint_restore_conflicts(config, selected, hosts):
         if kickstart and kickstart == _kickstart_publish_target(other, config):
             conflicts.append(f"Kickstart destination {kickstart} is used by {owner}.")
         interfaces = other.get("interfaces")
-        if not isinstance(interfaces, dict):
-            continue
-        for field, label in (("ipv4_address", "Provisioning IPV4 address"), ("mac_address", "Provisioning MAC address")):
-            value = _interface_value(nic, field)
-            if value and any(_interface_value(_host_interface(other, name), field) == value for name in interfaces):
-                conflicts.append(f"{label} {value} is used by {owner}.")
+        keys_by_nic = _interface_network_keys(other)
+        other_ips = []
+        legacy_ip = _interface_value(other, "ipv4_address")
+        if legacy_ip:
+            other_ips.append((legacy_ip, frozenset()))
+        if isinstance(interfaces, dict):
+            mac = _interface_value(nic, "mac_address")
+            for name in interfaces:
+                interface = _host_interface(other, name)
+                if mac and _interface_value(interface, "mac_address") == mac:
+                    conflicts.append(f"Provisioning MAC address {mac} is used by {owner}.")
+                address = _interface_value(interface, "ipv4_address")
+                if address:
+                    scopes = _ipv4_address_scopes(keys_by_nic.get(name, []), subnets)
+                    other_ips.append((address, scopes))
+        for name, address, scopes in selected_ips:
+            if any(address == value and _ipv4_scopes_conflict(scopes, other_scopes)
+                   for value, other_scopes in other_ips):
+                label = "Provisioning IPV4 address" if name == provisioning_interface else f"Interface {name} IPv4 address"
+                conflicts.append(f"{label} {address} is used by {owner}.")
     return conflicts
 
 
@@ -4128,7 +4273,7 @@ def _checkpoint_proposal(config, host_id, document, settings):
     except (yaml.YAMLError, RecursionError) as error:
         raise CatalogError("The saved host settings are invalid.") from error
     proposed_catalogs, findings = _validated_catalog_snapshot(config, host_payload=proposed.encode("utf-8"))
-    conflicts = _checkpoint_restore_conflicts(config, selected, hosts)
+    conflicts = _checkpoint_restore_conflicts(config, selected, hosts, proposed_catalogs.get("networks", []))
     conflicts.extend(
         finding.message for finding in findings if finding.severity == "error"
         and (not finding.catalog or (finding.catalog == "hosts" and finding.record_id == host_id))
@@ -5646,22 +5791,39 @@ def _network_plan(config, record_id, fields):
         raise CatalogError("The network name or template key is already in use.")
     changes, sources = _network_source_changes(config, existing, key, delete) if existing else ({}, {})
     records = document["records"]
+    network_fields = dict(name=name, key=key, connection_name=connection)
+    if not delete:
+        network_fields.update({field: fields[field].strip() for field in ("ipv4_network", "ipv4_netmask")})
+        try:
+            subnet = _managed_ipv4_subnet(network_fields)
+        except ValueError as error:
+            raise CatalogError(str(error)) from error
+        if subnet is not None:
+            network_fields.update(ipv4_network=str(subnet.network_address), ipv4_netmask=str(subnet.netmask))
     if delete:
         records.remove(existing)
     elif existing:
-        existing.update(name=name, key=key, connection_name=connection)
+        existing.update(network_fields)
     else:
-        records.append({"id": fields["new_id"], "name": name, "key": key, "connection_name": connection})
+        records.append({"id": fields["new_id"], **network_fields})
     encoded = yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
     changes["networks"] = (target, metadata, payload, encoded)
-    if sources or len(changes) > 1:
-        _, before = _validated_catalog_snapshot(config)
+    if not delete or sources or len(changes) > 1:
+        # Use an empty catalog for the baseline on first save so unrelated
+        # mappings do not appear to become invalid merely by creating the file.
+        _, before = _validated_catalog_snapshot(
+            config, catalog_payloads={"networks": payload if payload is not None else b"schema_version: 1\nrecords: []\n"}
+        )
         _, after = _validated_catalog_snapshot(config, catalog_payloads={name: change[3] for name, change in changes.items()},
                                               template_sources={path: updated for path, (_, updated) in sources.items()})
         existing_errors = {(f.catalog, f.record_id, f.message) for f in before if f.severity == "error"}
         for item in after:
-            if item.severity == "error" and (item.catalog, item.record_id, item.message) not in existing_errors:
+            if item.severity != "error":
+                continue
+            if item.catalog == "networks" and item.record_id == (record_id or fields["new_id"]):
                 raise CatalogError(item.message)
+            if (item.catalog, item.record_id, item.message) not in existing_errors:
+                raise CatalogError(f"{item.resource}: {item.message}")
     plan = list(changes.values())
     for path, (previous, source) in sources.items():
         original, current = _managed_file_snapshot(path, "template source", create=True, max_bytes=config.max_template_bytes)
@@ -5688,13 +5850,13 @@ def _network_editor(config, identity, environ, params, body):
         if fields["delete"] == "1":
             inputs = f'<p>Delete {html.escape(fields["name"])}?</p>'
             inputs += "".join(f'<input type="hidden" name="{key}" value="{html.escape(fields[key])}">'
-                              for key in ("name", "key", "connection_name"))
+                              for key in NETWORK_FORM_FIELDS)
         else:
             inputs = "".join(f'<label for="network-{key}">{label}</label><input id="network-{key}" name="{key}" value="{html.escape(fields[key])}">'
-                             for key, label in (("name", "Display name"), ("key", "Template key"), ("connection_name", "Connection name (optional, use {{ interface }} to include the NIC name)")))
+                             for key, label in NETWORK_FORM_FIELDS.items())
         if preview:
             inputs = "".join(f'<input type="hidden" name="{key}" value="{html.escape(fields[key])}">'
-                             for key in ("name", "key", "connection_name"))
+                             for key in NETWORK_FORM_FIELDS)
         button = "Confirm change" if preview else "Preview change"
         return (f'<form method="post" action="?{query}">{inputs}'
                 f'<input type="hidden" name="csrf" value="{token}"><input type="hidden" name="delete" value="{fields["delete"]}">'
@@ -5712,7 +5874,7 @@ def _network_editor(config, identity, environ, params, body):
             current = next((item for item in networks if item["id"] == network_id), {})
             if network_id and not current:
                 return page("<p>The network was not found.</p>", "404 Not Found")
-            fields = {key: str(current.get(key) or "") for key in ("name", "key", "connection_name")}
+            fields = {key: str(current.get(key) or "") for key in NETWORK_FORM_FIELDS}
             fields["delete"] = "1" if _query_value(params, "delete") == "1" else "0"
             fields["new_id"] = str(uuid.uuid4())
             token = _host_edit_token(secret, identity.username, network_id, fields["new_id"], action)
@@ -5720,8 +5882,9 @@ def _network_editor(config, identity, environ, params, body):
         if len(body) > HOST_FORM_LIMIT or environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
             return page("<p>Submit a valid URL-encoded network form.</p>", "400 Bad Request")
         try:
-            values = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, max_num_fields=7)
-            if set(values) != {"name", "key", "connection_name", "delete", "new_id", "csrf", "intent"}:
+            values = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=len(NETWORK_FORM_FIELDS) + 4)
+            if set(values) != {*NETWORK_FORM_FIELDS, "delete", "new_id", "csrf", "intent"}:
                 raise ValueError
             fields = {key: value[0] for key, value in values.items()}
             if (str(uuid.UUID(fields["new_id"])) != fields["new_id"] or fields["delete"] not in ("0", "1")
@@ -5763,6 +5926,10 @@ def _network_editor(config, identity, environ, params, body):
                     files.append(f"<li><code>{html.escape(path)}</code>{items}</li>")
                 name, key = html.escape(fields["name"]), html.escape(fields["key"])
                 summary = f"<p>Delete {name}?</p>" if fields["delete"] == "1" else f"<p>{name} · <code>networks.{key}</code></p>"
+                if fields["delete"] != "1":
+                    subnet = _managed_ipv4_subnet({field: fields[field].strip() for field in NETWORK_FORM_FIELDS})
+                    if subnet is not None:
+                        summary += f"<p>IPv4 subnet <code>{subnet}</code> ({subnet.netmask})</p>"
                 return page(f'<h2>Review network change</h2>{summary}<p>Files to update</p><ul>{"".join(files)}</ul>' + form(fields, token, True))
             if not hmac.compare_digest(fields["csrf"], token):
                 raise HostCatalogConflict("The network or a dependent file changed. Preview the change again.")

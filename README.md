@@ -687,8 +687,21 @@ connection name, ProvManager uses the first mapped network with a default.
 For example, `Storage {{ interface }}` becomes `Storage eno2` on interface
 `eno2`. An explicit interface connection name takes precedence.
 
-Use **Edit network** to change the display name, template key, or connection
-default. The key change preview lists the affected host catalog, template
+To validate static IPv4 assignments, enter the network address (for example,
+`192.168.20.0`) and netmask (`255.255.255.0` or `/24`). Leave both fields
+blank for a network without a defined subnet. On a mapped interface, enter
+a usable address in the subnet and the matching netmask. Subnet changes that
+would invalidate current host assignments are blocked.
+
+RFC 1918 private subnets may overlap across managed networks. An enabled
+host's private IPv4 address can be reused on a different managed network,
+but a single host cannot connect to overlapping subnets, even with different
+IP addresses. All other IPv4 subnets must be non-overlapping across the
+catalog. The shared DHCP reservations file still requires distinct
+provisioning IPs because it has no separate address spaces.
+
+Use **Edit network** to change the display name, template key, connection
+default, or subnet. The key change preview lists the affected host catalog, template
 catalog, and sources. Apply creates backups before updating dependent
 files. ProvManager retains published files and saved checkpoints. A saved
 checkpoint with managed networks resolves each network's current template
