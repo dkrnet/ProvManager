@@ -155,7 +155,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'name="network_interfaces"' not in form.body
     assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02"' in form.body
     assert b'<summary>Add interface</summary>' in form.body
-    assert b'Interface name <small>(defaults to device name)</small></label>' in form.body
+    assert b'Interface key <small>(defaults to device name)</small></label>' in form.body
     assert b'Device name <small>(required)</small></label>' in form.body
     assert b'name="nic.eno2.device_name" value="eno2"' in form.body
     assert b'MAC address <small>(required)</small></label>' in form.body
@@ -165,10 +165,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     detail = request("host_view").body
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in detail
     assert (
-        b'<thead><tr><th scope="col">Interface</th><th scope="col">Network names</th>'
-        b'<th scope="col">MAC Address</th></tr></thead><tbody>'
-        b'<tr><th scope="row">eno1</th><td>provisioning</td><td>02:00:00:00:00:01</td></tr>'
-        b'<tr><th scope="row">eno2</th><td>\xe2\x80\x94</td><td>02:00:00:00:00:02</td></tr></tbody>'
+        b'<thead><tr><th scope="col">Interface key</th><th scope="col">Network keys</th>'
+        b'<th scope="col">Interface Name</th><th scope="col">MAC Address</th></tr></thead><tbody>'
+        b'<tr><th scope="row">eno1</th><td>provisioning</td><td>eno1</td><td>02:00:00:00:00:01</td></tr>'
+        b'<tr><th scope="row">eno2</th><td>\xe2\x80\x94</td><td>eno2</td><td>02:00:00:00:00:02</td></tr></tbody>'
     ) in detail
     assert b"Network Interfaces</th>" not in detail
     assert (
@@ -327,9 +327,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<select class="network-name-picker">' not in clone_form.body
     assert b'action=host_clone_submit&amp;id=h' in clone_form.body
     assert b'name="hostname" value=""' in clone_form.body
-    assert b'name="new_nic.name" value="eno1"' in clone_form.body
+    assert b'name="new_nic.interface_key" value="eno1"' in clone_form.body
     assert b'name="new_nic.device_name" value="eno1" required' in clone_form.body
-    assert b'name="new_nic.1.name" value="eno3"' in clone_form.body
+    assert b'name="new_nic.1.interface_key" value="eno3"' in clone_form.body
     assert b'name="new_nic.1.mac_address" value=""' in clone_form.body
     assert b'name="new_nic.1.ipv4_address" value=""' in clone_form.body
     assert b'name="new_nic.1.ipv4_netmask" value="255.255.255.0"' in clone_form.body
@@ -354,7 +354,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "new_nic.mac_address": "02:00:00:00:00:01",
         "new_nic.1.mac_address": "02:00:00:00:00:07",
         "new_nic.network_names": "provisioning, management",
-        "new_nic.device_name": "eno1", "new_nic.1.name": "eno3",
+        "new_nic.device_name": "eno1", "new_nic.1.interface_key": "eno3",
         "new_nic.1.device_name": "eno3", "new_nic.1.network_names": "storage",
         "new_nic.1.connection_name": "Storage connection", "new_nic.1.ipv4_address": "192.0.2.31",
         "new_nic.1.ipv4_netmask": "255.255.255.0", "new_nic.1.ipv4_gateway": "192.0.2.1",

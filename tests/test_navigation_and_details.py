@@ -1299,7 +1299,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert confirm(query, preview(query, fields), fields).status == "303 See Other"
         return fields["new_id"]
 
-    network_id = add("Storage Fabric", "storage", "Storage {{ interface }} {{ device }}", "192.168.20.0", "/24", "192.168.20.1")
+    network_id = add("Storage Fabric", "storage", "Storage {{ interface_key }} {{ device_name }}", "192.168.20.0", "/24", "192.168.20.1")
     other_network_id = add("Other Fabric", "other", address="192.168.20.0", mask="255.255.255.128")
     created = load_catalog(config.networks_file)[0]
     assert created["ipv4_netmask"] == "255.255.255.0"
@@ -1322,9 +1322,9 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert request("action=network_change", identity=viewer).status == "403 Forbidden"
 
     source = Path(config.templates_root) / "installer.ks"
-    source.write_text("# {{ networks.storage.interface }}\n", encoding="utf-8")
+    source.write_text("# {{ networks.storage.interface_key }}\n", encoding="utf-8")
     template = {"id": "ks", "name": "Setup", "template_type": "kickstart", "content_path": str(source),
-                "optional_variables": ["networks.storage.interface"], "network_ids": [network_id]}
+                "optional_variables": ["networks.storage.interface_key"], "network_ids": [network_id]}
     Path(config.templates_file).write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": [template]}))
     assert b'network_ids" value="' + network_id.encode() + b'" checked' in request("action=template_edit&id=ks").body
     form = request("action=host_create")
@@ -1338,7 +1338,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host_form = {**hidden(form, "csrf", "revision"), "hostname": "build.example", "description": "", "tags": "",
                  "variables": "", "enabled": "true", "provisioning_state": "", "provisioning_interface": "",
                  "installer_id": "", "kickstart_template_id": "ks", "boot_template_id": "",
-                 "new_nic.name": "eno2", "new_nic.device_name": "install0", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
+                 "new_nic.interface_key": "eno2", "new_nic.device_name": "install0", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
     submit = f"action=host_create_submit&id={host_id}"
     assert b"Network other is not allowed" in request(submit, host_form).body
     host_form["new_nic.network_keys"] = ["", "storage"]
@@ -1383,7 +1383,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
     assert host["interfaces"]["eno2"]["ipv4_gateway"] == "192.168.20.1"
     assert form.body.count("Leave blank to use the selected network’s default".encode()) == 3
-    for connection, expected in (("Custom {{ device }}", "Custom install1"), ("", "Storage eno2 install1")):
+    for connection, expected in (("{{ interface_name }} on {{ device_name }}", "Storage uplink on install1"), ("", "Storage eno2 install1")):
         editor_form = request(f"action=host_edit&id={host_id}")
         edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
         edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
@@ -1392,11 +1392,16 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         vlan_id = "120" if connection else ""
         if connection:
             edit_fields["nic.eno2.use_network_vlan"] = "yes"
-        edit_fields.update({"nic.eno2.device_name": "install1", "nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
+        edit_fields.update({"nic.eno2.device_name": "install1", "nic.eno2.interface_name": "Storage uplink", "nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
                             "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway, "nic.eno2.vlan_id": ""})
         assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
         interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]
         assert interface["device_name"] == "install1"
+        assert interface["interface_name"] == "Storage uplink"
+        label_source = "{{ networks.storage.interface_key }}:{{ networks.storage.interface_name }}:{{ interfaces.eno2.interface_name }}"
+        assert provmanager._render_template_preview(
+            label_source, load_catalog(config.hosts_file)[0], device_template, 1024
+        ) == "eno2:Storage uplink:Storage uplink"
         assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"storage": "eno2"}
         assert interface["connection_name"] == expected
         assert interface["ipv4_netmask"] == "255.255.255.0"
@@ -1428,7 +1433,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert b"A host still uses this network" in preview(rename, delete).body
     editor = replace(admin, username="editor")
     fields = hidden(request(rename, identity=editor), "csrf", "new_id", "delete")
-    fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }} {{ device }}",
+    fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface_key }} {{ device_name }}",
                   ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="", vlan_id="120")
     before = Path(config.networks_file).read_bytes()
     assert b"is not usable on network storage" in preview(rename, fields, editor).body
@@ -1436,7 +1441,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     fields.update(key="new_storage", ipv4_network="192.168.20.0", ipv4_gateway="192.168.20.1")
     reviewed = preview(rename, fields, editor)
     assert b"Review network change" in reviewed.body and str(source).encode() in reviewed.body
-    assert b"networks.storage.interface" in source.read_bytes()
+    assert b"networks.storage.interface_key" in source.read_bytes()
     protected = {path: path.read_bytes() for path in (Path(config.networks_file), Path(config.hosts_file),
                                                        Path(config.templates_file), source)}
     install = provmanager._install_managed_file
@@ -1449,8 +1454,8 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert confirm(rename, reviewed, fields, editor).status == "500 Internal Server Error"
     assert all(path.read_bytes() == old for path, old in protected.items())
     assert confirm(rename, reviewed, fields, editor).status == "303 See Other"
-    assert b"networks.new_storage.interface" in source.read_bytes()
-    assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface"]
+    assert b"networks.new_storage.interface_key" in source.read_bytes()
+    assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface_key"]
     assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"new_storage": "eno2"}
     edited = load_catalog(config.networks_file)[0]
     assert edited["id"] == network_id
@@ -1781,7 +1786,7 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
 def test_template_preview_resolves_individual_and_provisioning_interface_fields(tmp_path: Path, interface_allowlist: str) -> None:
     config = _config(tmp_path)
     source = Path(config.templates_root) / "setup.ks"
-    source.write_text("{{ provisioning_interface }} {{ ipv4_address }} {{ interfaces.eno2.ipv4_address }} {{ interfaces.eno2.ipv4_netmask }}", encoding="utf-8")
+    source.write_text("{{ provisioning_interface_key }} {{ ipv4_address }} {{ interfaces.eno2.ipv4_address }} {{ interfaces.eno2.ipv4_netmask }}", encoding="utf-8")
     Path(config.hosts_file).write_text(
         "schema_version: 1\nrecords:\n"
         "  - id: host\n    hostname: host.example\n    provisioning_interface: eno1\n    interfaces:\n"
@@ -1791,7 +1796,7 @@ def test_template_preview_resolves_individual_and_provisioning_interface_fields(
     )
     Path(config.templates_file).write_text(
         f"schema_version: 1\nrecords: [{{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
-        f"optional_variables: [provisioning_interface, ipv4_address, {interface_allowlist}], "
+        f"optional_variables: [provisioning_interface_key, ipv4_address, {interface_allowlist}], "
         "required_variables: [interfaces.eno2.ipv4_address]}]\n",
         encoding="utf-8",
     )
@@ -1822,12 +1827,12 @@ def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
     )
     hosts.write_text(host_yaml, encoding="utf-8")
     source = Path(config.templates_root) / "network.txt"
-    source.write_text("{{ networks.storage.interface }} {{ networks.storage.ipv4_address }}{{ networks.storage.ipv4_prefix }} {{ networks.storage.connection_name }}", encoding="utf-8")
+    source.write_text("{{ networks.storage.interface_key }} {{ networks.storage.ipv4_address }}{{ networks.storage.ipv4_prefix }} {{ networks.storage.connection_name }}", encoding="utf-8")
     Path(config.templates_file).write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Kickstart, template_type: kickstart, content_path: '{source}', optional_variables: [networks]}}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}', "
-        "optional_variables: [networks.storage.interface, networks.storage.ipv4_address, networks.storage.ipv4_prefix, networks.storage.connection_name]}\n",
+        "optional_variables: [networks.storage.interface_key, networks.storage.ipv4_address, networks.storage.ipv4_prefix, networks.storage.connection_name]}\n",
         encoding="utf-8",
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
@@ -1842,7 +1847,7 @@ def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
     assert b"Network storage must reference an interface defined on this host." in _dispatch(
         "action=validate&host_id=one", viewer, config,
     ).body
-    assert b"Template variable networks.storage.interface has no value." in _dispatch(
+    assert b"Template variable networks.storage.interface_key has no value." in _dispatch(
         "action=template_preview&host_id=one&template_id=ks", viewer, config,
     ).body
 

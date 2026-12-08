@@ -48,9 +48,10 @@ variables. Define NIC addresses in the `interfaces` mapping.
 Each NIC requires a MAC. Static IPV4 settings require an address and netmask.
 
 Enter a device name such as `install0` when adding a host interface.
-If you leave **Interface name** blank, the device name becomes its key
+If you leave **Interface key** blank, the device name becomes its key
 in the `interfaces` mapping. The key stays fixed when you edit the device
-name. For example, use `{{ interfaces.eno2.device_name }}`,
+name. The optional **Interface name** is an editable label and defaults to
+the key. For example, use `{{ interfaces.eno2.device_name }}`,
 `{{ networks.storage.device_name }}`, or `{{ provisioning_device_name }}`.
 Existing records without a `device_name` use their interface key as the device name.
 
@@ -74,15 +75,15 @@ notation. For example, `{{ networks.storage.ipv4_prefix }}` renders
 no additional YAML field.
 
 Managed network entries in `NETWORKS_FILE` use a stable `id`, display
-`name`, template `key`, and optional `connection_name`. Declare the allowed
+`name`, network `key`, and optional `connection_name`. Declare the allowed
 networks on a Kickstart template in `network_ids`, using network IDs.
-A connection name may use `{{ interface }}` to insert the host's NIC name
-when a new interface has no explicit connection name.
+A default or explicitly entered connection name may use
+`{{ interface_key }}`, `{{ interface_name }}`, or `{{ device_name }}`.
 
 To reuse a template when NIC names vary, map logical network names to NICs in
 each host record. For example, `network_interfaces: {provisioning: eno1, storage: eno2}`
 maps storage to `eno2`. With `networks` in the template's allowlist,
-`{{ networks.storage.interface }}` renders `eno2` and
+`{{ networks.storage.interface_key }}` renders `eno2` and
 `{{ networks.storage.ipv4_address }}` reads that NIC's IPV4 address.
 The same template works on another host whose `storage` alias points to
 `enp5s0`. Individual dotted references can also be allowlisted.

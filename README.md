@@ -686,9 +686,9 @@ networks are available to hosts using that template. In **Add host**,
 to select its networks. Each network can be assigned to one interface per
 host. If the interface has no
 connection name, ProvManager uses the first mapped network with a default.
-Use `{{ interface }}` for the interface key and `{{ device }}` for the OS
-device name in a default or explicitly entered connection name. For example,
-`Storage {{ device }}` becomes `Storage eno2` for device `eno2`.
+Use `{{ interface_key }}`, `{{ interface_name }}`, or `{{ device_name }}`
+in a default or explicitly entered connection name. For example,
+`Storage {{ device_name }}` becomes `Storage eno2` for device `eno2`.
 An explicit interface connection name takes precedence.
 
 To validate static IPv4 assignments, enter the network address (for example,

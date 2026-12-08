@@ -49,20 +49,22 @@ PRIVATE_IPV4_SUBNETS = tuple(ipaddress.IPv4Network(value) for value in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
 ))
 NETWORK_FORM_FIELDS = {
-    "name": "Display name",
-    "key": "Template key",
-    "connection_name": "Connection name (optional, supports {{ interface }} and {{ device }})",
+    "name": "Network name",
+    "key": "Network key",
+    "connection_name": "Connection name (optional, supports {{ interface_key }}, {{ interface_name }}, and {{ device_name }})",
     "vlan_id": "Default VLAN ID (optional, 1–4094)",
     "ipv4_network": "IPv4 network address",
     "ipv4_netmask": "IPv4 netmask (dotted decimal or prefix, such as /24)",
     "ipv4_gateway": "IPv4 gateway (optional)",
 }
-INTERFACE_FIELDS = ("device_name", "mac_address", "vlan_id", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
+INTERFACE_FIELDS = ("device_name", "interface_name", "mac_address", "vlan_id", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
 INTERFACE_TEMPLATE_FIELDS = (*INTERFACE_FIELDS, "ipv4_prefix")
+CONNECTION_NAME_PLACEHOLDERS = ("interface_key", "interface_name", "device_name")
+CONNECTION_NAME_TOKEN = re.compile(r"\{\{[ 	]*([^{}]*?)[ 	]*\}\}")
 TEMPLATE_NAME_SYNTAX = (
     r"[A-Za-z_][A-Za-z0-9_]*|interfaces\." + INTERFACE_NAME_SYNTAX
     + r"\.(?:" + "|".join(INTERFACE_TEMPLATE_FIELDS) + ")"
-    + r"|networks\.[A-Za-z_][A-Za-z0-9_]*\.(?:" + "|".join(("interface", *INTERFACE_TEMPLATE_FIELDS)) + ")"
+    + r"|networks\.[A-Za-z_][A-Za-z0-9_]*\.(?:" + "|".join(("interface_key", *INTERFACE_TEMPLATE_FIELDS)) + ")"
 )
 TEMPLATE_NAME_PATTERN = re.compile(TEMPLATE_NAME_SYNTAX)
 TEMPLATE_SCALAR_TYPES = (str, int, float, bool)
@@ -698,12 +700,12 @@ def _boot_retrieval_path(target: str, config: Config) -> Optional[str]:
     return "/".join((*parts, filename)) if parts else None
 
 
-def _host_interface_label(host: dict, name: str) -> str:
+def _host_interface_label(host: dict, key: str) -> str:
+    name = _interface_value(_host_interface(host, key), "interface_name", key) or key
     aliases = host.get("network_interfaces")
-    if not isinstance(aliases, dict):
-        return name
-    networks = sorted(alias for alias, nic in aliases.items() if isinstance(alias, str) and nic == name)
-    return f"{name} ({', '.join(networks)})" if networks else name
+    networks = sorted(alias for alias, nic in aliases.items() if isinstance(alias, str) and nic == key) if isinstance(aliases, dict) else []
+    details = ([key] if key != name else []) + networks
+    return f"{name} ({', '.join(details)})" if details else name
 
 
 def _host_interface(host: dict, name: Any) -> dict:
@@ -714,7 +716,7 @@ def _host_interface(host: dict, name: Any) -> dict:
     return interface if isinstance(interface, dict) else {}
 
 
-def _interface_value(interface: dict, field: str, interface_name: Optional[str] = None) -> Optional[str]:
+def _interface_value(interface: dict, field: str, interface_key: Optional[str] = None) -> Optional[str]:
     value = interface.get("ipv4_netmask" if field == "ipv4_prefix" else field)
     if field == "vlan_id":
         if value in (None, ""):
@@ -723,8 +725,11 @@ def _interface_value(interface: dict, field: str, interface_name: Optional[str] 
             value = int(value)
         return str(value) if type(value) is int and 1 <= value <= 4094 else None
     if field == "device_name":
-        device = interface_name if value in (None, "") else value
+        device = interface_key if value in (None, "") else value
         return device if isinstance(device, str) and INTERFACE_NAME_PATTERN.fullmatch(device) else None
+    if field == "interface_name":
+        name = interface_key if value in (None, "") else value
+        return name if isinstance(name, str) and bool(name.strip()) and name.isprintable() and len(name) <= 120 else None
     if field == "connection_name":
         if isinstance(value, str) and value.strip() and value.isprintable():
             return value
@@ -808,13 +813,13 @@ def _template_value(name: str, host: dict, values: dict, defaults: dict, install
         interface = _host_interface(host, selected)
         if not interface:
             return None
-        return selected if field == "interface" else _interface_value(interface, field, selected)
+        return selected if field == "interface_key" else _interface_value(interface, field, selected)
     if name.startswith("interfaces."):
         _, interface, field = name.split(".")
         nic = _host_interface(host, interface)
         return _interface_value(nic, field, interface) if nic else None
-    if name == "provisioning_interface":
-        selected = host.get(name)
+    if name == "provisioning_interface_key":
+        selected = host.get("provisioning_interface")
         return selected if _host_interface(host, selected) else None
     if name.startswith("provisioning_") and name[len("provisioning_"):] in INTERFACE_TEMPLATE_FIELDS:
         interface = host.get("provisioning_interface")
@@ -2281,7 +2286,7 @@ def _format_template_variables(variables):
 def _template_variable_from_form_fields(name: str) -> bool:
     return name in {
         "hostname", "short_hostname", "ipv4_address", "mac_address", "mac_addresses", "role_ids",
-        "provisioning_interface", *INSTALLER_TEMPLATE_PATHS,
+        "provisioning_interface_key", *INSTALLER_TEMPLATE_PATHS,
         *(f"provisioning_{field}" for field in INTERFACE_TEMPLATE_FIELDS),
     } or name.split(".", 1)[0] in {"interfaces", "networks"}
 
@@ -3253,6 +3258,8 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
             field: {item["id"]: item.get("name") or item["id"] for item in filter_catalogs.get(catalog, [])}
             for field, catalog in (("installer_id", "installers"), ("role_ids", "roles"))
         }
+    elif action == "networks":
+        column_labels = {"name": "Network name", "key": "Network key"}
 
     def column_value(record, column):
         value = record.get(column)
@@ -3432,7 +3439,9 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
         not isinstance(fields, dict) for fields in interfaces.values()
     ):
         return html.escape(_display_value(interfaces, "interfaces")) + unused_note
-    columns = sorted({field for fields in interfaces.values() for field in fields}, key=str)
+    columns = ["interface_name", *sorted(
+        {field for fields in interfaces.values() for field in fields if field != "interface_name"}, key=str
+    )]
     headers = "".join(
         f'<th scope="col">{html.escape(_field_label(field))}</th>'
         for field in columns
@@ -3441,14 +3450,17 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
     for name, fields in sorted(interfaces.items(), key=lambda item: str(item[0])):
         sensitive_name = _sensitive_key(str(name))
         cells = "".join(
-            '<td>{}</td>'.format(html.escape(_display_value(fields.get(field), str(name) if sensitive_name else str(field))))
+            '<td>{}</td>'.format(html.escape(_display_value(
+                _interface_value(fields, field, name) if field == "interface_name" else fields.get(field),
+                str(name) if sensitive_name else str(field),
+            )))
             for field in columns
         )
         networks = html.escape(", ".join(networks_by_interface.get(name, ()))) or "—"
         rows.append(f'<tr><th scope="row">{html.escape(str(name))}</th><td>{networks}</td>{cells}</tr>')
     return (
         '<table aria-label="Interfaces" style="overflow-wrap:anywhere">'
-        f'<thead><tr><th scope="col">Interface</th><th scope="col">Network names</th>{headers}</tr></thead>'
+        f'<thead><tr><th scope="col">Interface key</th><th scope="col">Network keys</th>{headers}</tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table>{unused_note}'
     )
 
@@ -3528,10 +3540,11 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
             rendered_value = reference
         else:
             rendered_value = render_markdown(str(value)) if key == "description" and value else html.escape(_display_value(value, str(key)))
+        label = CATALOG_REFERENCE_LABELS.get(key, _field_label(key))
+        if catalog_action == "networks" and key in ("name", "key"):
+            label = NETWORK_FORM_FIELDS[key]
         rows.append(
-            "<tr><th scope=\"row\">{}</th><td>{}</td></tr>".format(
-                html.escape(CATALOG_REFERENCE_LABELS.get(key, _field_label(key))), rendered_value
-            )
+            "<tr><th scope=\"row\">{}</th><td>{}</td></tr>".format(html.escape(label), rendered_value)
         )
     return "<table><tbody>{}</tbody></table>{}".format("".join(rows), _dependency_section(catalog_action, record, catalogs))
 
@@ -5836,6 +5849,8 @@ def _network_plan(config, record_id, fields):
         item.get("key") == key or str(item.get("name") or "").casefold() == name.casefold()
     ) for item in document["records"]):
         raise CatalogError("The network name or template key is already in use.")
+    if not delete and any(token not in CONNECTION_NAME_PLACEHOLDERS for token in CONNECTION_NAME_TOKEN.findall(connection)):
+        raise CatalogError("Connection names support only interface_key, interface_name, and device_name placeholders.")
     changes, sources = _network_source_changes(config, existing, key, delete) if existing else ({}, {})
     records = document["records"]
     network_fields = dict(name=name, key=key, connection_name=connection)
@@ -6623,10 +6638,10 @@ def _clone_interface_rows(host):
     for name, interface in interfaces.items():
         if not isinstance(name, str) or not INTERFACE_NAME_PATTERN.fullmatch(name) or not isinstance(interface, dict):
             continue
-        row = {"name": name, "device_name": _interface_value(interface, "device_name", name) or ""}
+        row = {"interface_key": name, "device_name": _interface_value(interface, "device_name", name) or ""}
         if vlan_id := _interface_value(interface, "vlan_id"):
             row["vlan_id"] = vlan_id
-        for field in ("connection_name", "ipv4_netmask", "ipv4_gateway"):
+        for field in ("interface_name", "connection_name", "ipv4_netmask", "ipv4_gateway"):
             if isinstance(value := interface.get(field), str):
                 row[field] = value
         row["network_names"] = ", ".join(
@@ -6729,7 +6744,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             return (f'<label><input type="checkbox" name="{prefix}use_network_vlan" value="yes"{checked}> '
                     'Use the selected network’s VLAN ID on save</label>')
         device_hint = " <small>(required)</small>"
-        connection_hint = " <small>(Supports {{ interface }} and {{ device }})</small>"
+        connection_hint = " <small>(Supports {{ interface_key }}, {{ interface_name }}, and {{ device_name }})</small>"
+        interface_name_hint = " <small>(defaults to the interface key)</small>"
         vlan_hint = " <small>(1–4094, leave blank for untagged)</small>"
         network_default_hint = ' <small>(Leave blank to use the selected network’s default)</small>' if managed else ""
         network_options = {}
@@ -6860,6 +6876,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                             label += connection_hint
                     elif field == "device_name":
                         label += device_hint
+                    elif field == "interface_name":
+                        label += interface_name_hint
                     elif field == "vlan_id":
                         label += vlan_hint
                     stored = interfaces[name].get(field, "")
@@ -6888,9 +6906,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         for index, nic in sorted(new_nics.items()):
             prefix = "new_nic." if index == 0 else f"new_nic.{index}."
             new_fields = []
-            for field in ("device_name", "name", *INTERFACE_FIELDS[1:]):
+            for field in ("device_name", "interface_key", *INTERFACE_FIELDS[1:]):
                 key = prefix + field
-                label = {"name": "Interface name <small>(defaults to device name)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
+                label = {"interface_key": "Interface key <small>(defaults to device name)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
                     field, _field_label(field, sentence_case=True)
                 )
                 if field in ("connection_name", "ipv4_netmask", "ipv4_gateway"):
@@ -6899,10 +6917,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         label += connection_hint
                 elif field == "device_name":
                     label += device_hint
+                elif field == "interface_name":
+                    label += interface_name_hint
                 elif field == "vlan_id":
                     label += vlan_hint
                 value = html.escape(nic.get(field, ""), quote=True)
-                required = " required" if creating and (index == 0 or nic.get("name") or nic.get("device_name")) and field in ("device_name", "mac_address") else ""
+                required = " required" if creating and (index == 0 or nic.get("interface_key") or nic.get("device_name")) and field in ("device_name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
             new_fields.append(vlan_default_checkbox(prefix, nic))
             new_fields.append(network_picker(prefix, nic.get("network_keys", nic.get("network_names", ""))))
@@ -6930,7 +6950,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 const selections = [];
                 for (const group of groups) {
                   const row = group.parentElement;
-                  const name = group.dataset.nic || row.querySelector('input[name$=".name"]')?.value ||
+                  const name = row.querySelector('input[name$=".interface_name"]')?.value || group.dataset.nic ||
+                    row.querySelector('input[name$=".interface_key"]')?.value ||
                     row.querySelector('input[name$=".device_name"]')?.value || "another new interface";
                   const removed = row.querySelector('input[name="remove_nic"]')?.checked;
                   for (const input of group.querySelectorAll('input[type="checkbox"]:checked')) {
@@ -6971,8 +6992,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                   refreshNetworks();
                 }
               });
-              rows.addEventListener("input", event => {
-                if (event.target.matches('input[name$=".name"], input[name$=".device_name"]')) refreshNetworks();
+              document.addEventListener("input", event => {
+                if (event.target.matches('input[name$=".interface_name"], input[name$=".interface_key"], input[name$=".device_name"]')) refreshNetworks();
               });
               rows.addEventListener("click", event => {
                 if (!event.target.matches(".remove-nic-row")) return;
@@ -7102,7 +7123,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             if field == "network_keys":
                 new_nics.setdefault(index, {})[field] = read_network_keys(items)
                 continue
-            if len(items) != 1 or field not in ("name", "provisioning", "use_network_vlan", *INTERFACE_FIELDS, "network_names"):
+            if len(items) != 1 or field not in ("interface_key", "provisioning", "use_network_vlan", *INTERFACE_FIELDS, "network_names"):
                 raise ValueError
             if field in ("provisioning", "use_network_vlan") and items[0] != "yes":
                 raise ValueError
@@ -7192,7 +7213,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         raise CatalogError(f"Interface {name} needs one default VLAN ID among its selected networks.")
                     interface["vlan_id"] = defaults.pop()
 
-                def apply_network_defaults(name, interface, *, device_name, editing=False, address=None):
+                def apply_network_defaults(name, interface, *, device_name, interface_name, editing=False, address=None):
                     for alias, device in aliases.items():
                         network = networks_by_key.get(alias)
                         if device != name or not network:
@@ -7219,9 +7240,10 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                             if value and not interface.get(field) and (not editing or field in interface):
                                 interface[field] = value
                     if connection := interface.get("connection_name"):
-                        substitutions = {"interface": name, "device": device_name}
-                        interface["connection_name"] = re.sub(
-                            r"\{\{[ 	]*(interface|device)[ 	]*\}\}",
+                        substitutions = {"interface_key": name, "interface_name": interface_name, "device_name": device_name}
+                        if any(token not in substitutions for token in CONNECTION_NAME_TOKEN.findall(connection)):
+                            raise CatalogError("Connection names support only interface_key, interface_name, and device_name placeholders.")
+                        interface["connection_name"] = CONNECTION_NAME_TOKEN.sub(
                             lambda match: substitutions[match[1]], connection,
                         )
 
@@ -7231,15 +7253,17 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     if not any(nic.values()):
                         continue
                     device_name = nic.get("device_name", "")
-                    name = nic.get("name") or device_name
+                    name = nic.get("interface_key") or device_name
                     if not INTERFACE_NAME_PATTERN.fullmatch(device_name):
                         raise CatalogError("Enter a valid device name for the new interface.")
                     if not INTERFACE_NAME_PATTERN.fullmatch(name) or not nic.get("mac_address"):
-                        raise CatalogError("Enter a valid interface name and MAC address for the new interface.")
+                        raise CatalogError("Enter a valid interface key and MAC address for the new interface.")
                     add_network_names(name, nic)
                     interface = {field: nic[field] for field in INTERFACE_FIELDS if nic.get(field)}
                     apply_vlan_default(name, interface, nic)
-                    apply_network_defaults(name, interface, device_name=device_name, address=interface.get("ipv4_address"))
+                    apply_network_defaults(name, interface, device_name=device_name,
+                                           interface_name=interface.get("interface_name") or name,
+                                           address=interface.get("ipv4_address"))
                     new_interfaces.append((name, interface))
                     if nic.get("provisioning"):
                         new_provisioning.append(name)
@@ -7285,7 +7309,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                             address = edits.get("ipv4_address", original_nic.get("ipv4_address"))
                             device_name = edits.get("device_name") or _interface_value(original_nic, "device_name", name) or name
                             apply_vlan_default(name, edits, interface_edits[name])
-                            apply_network_defaults(name, edits, device_name=device_name, editing=True, address=address)
+                            interface_name = edits.get("interface_name", original_nic.get("interface_name")) or name
+                            apply_network_defaults(name, edits, device_name=device_name, interface_name=interface_name,
+                                                   editing=True, address=address)
                 updated = _prepare_host_update(
                     config, payload, target_id, changes, identity.username, physical_edits,
                     tuple(new_interfaces), removed_nics, create=creating,
