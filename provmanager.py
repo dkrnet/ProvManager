@@ -5941,8 +5941,15 @@ def _network_editor(config, identity, environ, params, body):
             inputs += "".join(f'<input type="hidden" name="{key}" value="{html.escape(fields[key])}">'
                               for key in NETWORK_FORM_FIELDS)
         else:
-            inputs = "".join(f'<label for="network-{key}">{label}</label><input id="network-{key}" name="{key}" value="{html.escape(fields[key])}">'
-                             for key, label in NETWORK_FORM_FIELDS.items())
+            hints = {
+                "name": " <small>(shown in the app)</small>",
+                "key": " <small>(used in template references)</small>",
+            }
+            inputs = "".join(
+                f'<label for="network-{key}">{label}{hints.get(key, "")}</label>'
+                f'<input id="network-{key}" name="{key}" value="{html.escape(fields[key])}">'
+                for key, label in NETWORK_FORM_FIELDS.items()
+            )
         if preview:
             inputs = "".join(f'<input type="hidden" name="{key}" value="{html.escape(fields[key])}">'
                              for key in NETWORK_FORM_FIELDS)
@@ -6938,7 +6945,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             new_fields = []
             for field in ("device_name", "interface_key", *INTERFACE_FIELDS[1:]):
                 key = prefix + field
-                label = {"interface_key": "Interface key <small>(defaults to device name)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
+                label = {"interface_key": "Interface key <small>(used in mappings and templates, defaults to device name)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
                     field, _field_label(field, sentence_case=True)
                 )
                 if field in ("connection_name", "firewall_zone", "ipv4_netmask", "ipv4_gateway"):

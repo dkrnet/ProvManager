@@ -155,7 +155,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'name="network_interfaces"' not in form.body
     assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02"' in form.body
     assert b'<summary>Add interface</summary>' in form.body
-    assert b'Interface key <small>(defaults to device name)</small></label>' in form.body
+    assert b'Interface key <small>(used in mappings and templates, defaults to device name)</small></label>' in form.body
     assert b'Device name <small>(required)</small></label>' in form.body
     assert b'name="nic.eno2.device_name" value="eno2"' in form.body
     assert b'MAC address <small>(required)</small></label>' in form.body

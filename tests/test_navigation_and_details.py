@@ -1336,7 +1336,10 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert b'name="new_nic.network_names"' not in form.body
     assert b'name="new_nic.device_name"' in form.body
     assert re.search(rb'name="new_nic.vlan_id"[^>]*><label><input type="checkbox" name="new_nic.use_network_vlan"', form.body)
-    assert b'name="device_name"' not in request("action=network_change").body
+    network_form = request("action=network_change").body
+    assert b'name="device_name"' not in network_form
+    assert b'Network name <small>(shown in the app)</small>' in network_form
+    assert b'Network key <small>(used in template references)</small>' in network_form
     assert b"Other Fabric" not in form.body
     host_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', form.body)[1].decode()
     host_form = {**hidden(form, "csrf", "revision"), "hostname": "build.example", "description": "", "tags": "",
