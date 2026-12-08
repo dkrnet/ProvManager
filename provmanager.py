@@ -51,6 +51,7 @@ PRIVATE_IPV4_SUBNETS = tuple(ipaddress.IPv4Network(value) for value in (
 NETWORK_FORM_FIELDS = {
     "name": "Display name",
     "key": "Template key",
+    "device_name": "Device name (optional, defaults to the host interface name)",
     "connection_name": "Connection name (optional, use {{ interface }} to include the NIC name)",
     "ipv4_network": "IPv4 network address",
     "ipv4_netmask": "IPv4 netmask (dotted decimal or prefix, such as /24)",
@@ -61,7 +62,7 @@ INTERFACE_TEMPLATE_FIELDS = (*INTERFACE_FIELDS, "ipv4_prefix")
 TEMPLATE_NAME_SYNTAX = (
     r"[A-Za-z_][A-Za-z0-9_]*|interfaces\." + INTERFACE_NAME_SYNTAX
     + r"\.(?:" + "|".join(INTERFACE_TEMPLATE_FIELDS) + ")"
-    + r"|networks\.[A-Za-z_][A-Za-z0-9_]*\.(?:" + "|".join(("interface", *INTERFACE_TEMPLATE_FIELDS)) + ")"
+    + r"|networks\.[A-Za-z_][A-Za-z0-9_]*\.(?:" + "|".join(("interface", "device_name", *INTERFACE_TEMPLATE_FIELDS)) + ")"
 )
 TEMPLATE_NAME_PATTERN = re.compile(TEMPLATE_NAME_SYNTAX)
 TEMPLATE_SCALAR_TYPES = (str, int, float, bool)
@@ -788,7 +789,17 @@ def _ipv4_scopes_conflict(first, second):
     return not first or not second or not first.isdisjoint(second)
 
 
-def _template_value(name: str, host: dict, values: dict, defaults: dict, installer: Optional[dict]) -> Any:
+def _network_device_names(networks):
+    return {
+        item["key"]: name for item in networks
+        if isinstance(item.get("key"), str)
+        and isinstance(name := item.get("device_name"), str)
+        and INTERFACE_NAME_PATTERN.fullmatch(name)
+    }
+
+
+def _template_value(name: str, host: dict, values: dict, defaults: dict, installer: Optional[dict],
+                    network_device_names=None) -> Any:
     if name.startswith("networks."):
         _, alias, field = name.split(".")
         aliases = host.get("network_interfaces")
@@ -798,6 +809,8 @@ def _template_value(name: str, host: dict, values: dict, defaults: dict, install
         interface = _host_interface(host, selected)
         if not interface:
             return None
+        if field == "device_name":
+            return (network_device_names or {}).get(alias, selected)
         return selected if field == "interface" else _interface_value(interface, field)
     if name.startswith("interfaces."):
         _, interface, field = name.split(".")
@@ -855,7 +868,7 @@ def _template_value(name: str, host: dict, values: dict, defaults: dict, install
 
 
 def _render_template_preview(source: str, host: dict, template: dict, limit: int, installer: Optional[dict] = None,
-                             *, for_publish: bool = False) -> str:
+                             *, for_publish: bool = False, network_device_names=None) -> str:
     allowed = template.get("optional_variables", [])
     required = template.get("required_variables", [])
     defaults = template.get("variable_defaults", {})
@@ -869,7 +882,7 @@ def _render_template_preview(source: str, host: dict, template: dict, limit: int
         not _template_name_allowed(name, allowed_names) for name in defaults
     ):
         raise ValueError("Check the template allowlist for duplicate or undeclared names.")
-    missing = sorted(name for name in required if _template_value(name, host, values, defaults, installer) is None)
+    missing = sorted(name for name in required if _template_value(name, host, values, defaults, installer, network_device_names) is None)
     if missing:
         raise ValueError("Missing required template variables: " + ", ".join(missing) + ".")
 
@@ -877,7 +890,7 @@ def _render_template_preview(source: str, host: dict, template: dict, limit: int
     remaining = limit
     for index, chunk in enumerate(chunks):
         if index % 2:
-            value = _template_value(chunk, host, values, defaults, installer)
+            value = _template_value(chunk, host, values, defaults, installer, network_device_names)
             if value is None:
                 raise ValueError(f"Template variable {chunk} has no value.")
             if not isinstance(value, TEMPLATE_SCALAR_TYPES):
@@ -1303,10 +1316,17 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                     report(action, record, Finding("error", resource, f"{field} must be nonempty text."), field)
 
     network_ids = set()
+    network_device_names = _network_device_names(catalogs["networks"])
     network_keys = set()
     network_subnets = {}
     for network in catalogs["networks"]:
         network_ids.add(network["id"])
+        device_name = network.get("device_name", "")
+        if device_name != "" and (
+            not isinstance(device_name, str) or not INTERFACE_NAME_PATTERN.fullmatch(device_name)
+        ):
+            report("networks", network, Finding("error", network["id"], "Enter a valid device name or leave it blank."),
+                   "device_name")
         key = network.get("key")
         if not isinstance(key, str) or not VARIABLE_NAME_PATTERN.fullmatch(key):
             report("networks", network, Finding("error", network["id"], "Enter a valid network template key."), "key")
@@ -1675,7 +1695,7 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                     missing = sorted({
                         name for name in (*required, *template_placeholders.get(template_id, ()))
                         if isinstance(name, str) and TEMPLATE_NAME_PATTERN.fullmatch(name)
-                        and _template_name_allowed(name, (*allowed, *required)) and _template_value(name, host, variables, defaults, installer) is None
+                        and _template_name_allowed(name, (*allowed, *required)) and _template_value(name, host, variables, defaults, installer, network_device_names) is None
                     })
                     if missing:
                         message = "Missing required template variables: " + ", ".join(missing) + "."
@@ -1684,7 +1704,7 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                         )
                         report("hosts", host, Finding("error", resource, message), field)
                     for name in sorted(template_placeholders.get(template_id, ())):
-                        value = _template_value(name, host, variables, defaults, installer)
+                        value = _template_value(name, host, variables, defaults, installer, network_device_names)
                         if value is not None and not isinstance(value, TEMPLATE_SCALAR_TYPES):
                             field = "variables" if name in variables else template_field
                             message = f"Template variable {name} must have a scalar value."
@@ -3425,7 +3445,7 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
 
 
 CATALOG_DETAIL_FIELDS = {
-    "networks": ("key", "connection_name", "ipv4_network", "ipv4_netmask", "ipv4_gateway"),
+    "networks": ("key", "device_name", "connection_name", "ipv4_network", "ipv4_netmask", "ipv4_gateway"),
     "hosts": (
         "provisioning_state", "installer_id", "boot_template_id", "kickstart_template_id",
         "provisioning_interface", "interfaces", "network_interfaces", "network", "mac_addresses",
@@ -5337,7 +5357,7 @@ def _host_file_candidate(config, kind, host_id, catalogs, findings):
         locator = _boot_retrieval_path(target, config)
         if locator is None:
             raise CatalogError("BOOT_RETRIEVAL_SUBDIR must be a TFTP-relative directory without traversal, or a dot for the TFTP root.")
-    protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
+    protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file, config.networks_file,
                  config.audit_log_file, config.site_config_file, config.dhcp_hosts_file,
                  config.dhcp_config_file, config.inventory_output_file]
     protected.extend(item.get("content_path") for item in catalogs["templates"])
@@ -5362,7 +5382,10 @@ def _host_file_candidate(config, kind, host_id, catalogs, findings):
     if source is None:
         raise CatalogError(f"The {label} template source is unavailable.")
     try:
-        rendered = _render_template_preview(source, host, template, config.max_template_bytes, installer, for_publish=True)
+        rendered = _render_template_preview(
+            source, host, template, config.max_template_bytes, installer, for_publish=True,
+            network_device_names=_network_device_names(catalogs.get("networks", [])),
+        )
     except ValueError as error:
         raise CatalogError(str(error)) from error
     if not rendered.strip() or "\x00" in rendered:
@@ -5811,7 +5834,7 @@ def _network_plan(config, record_id, fields):
     records = document["records"]
     network_fields = dict(name=name, key=key, connection_name=connection)
     if not delete:
-        network_fields.update({field: fields[field].strip() for field in ("ipv4_network", "ipv4_netmask", "ipv4_gateway")})
+        network_fields.update({field: fields[field].strip() for field in ("device_name", "ipv4_network", "ipv4_netmask", "ipv4_gateway")})
         try:
             subnet = _managed_ipv4_subnet(network_fields)
             _managed_ipv4_gateway(network_fields, subnet)
@@ -5949,6 +5972,9 @@ def _network_editor(config, identity, environ, params, body):
                     subnet = _managed_ipv4_subnet({field: fields[field].strip() for field in NETWORK_FORM_FIELDS})
                     if subnet is not None:
                         summary += f"<p>IPv4 subnet <code>{subnet}</code> ({subnet.netmask})</p>"
+                    if fields["device_name"].strip():
+                        device = html.escape(fields["device_name"].strip())
+                        summary += f"<p>Device name <code>{device}</code></p>"
                     if fields["ipv4_gateway"].strip():
                         gateway = html.escape(fields["ipv4_gateway"].strip())
                         summary += f"<p>IPv4 gateway <code>{gateway}</code></p>"
@@ -7635,7 +7661,10 @@ def dispatch(
             try:
                 if source is None:
                     raise ValueError("Template source is unavailable.")
-                rendered = _render_template_preview(source, host, template, active.max_template_bytes, installer)
+                rendered = _render_template_preview(
+                    source, host, template, active.max_template_bytes, installer,
+                    network_device_names=_network_device_names(catalogs.get("networks", [])),
+                )
             except ValueError as error:
                 content += f"<p>{html.escape(str(error))}</p>"
             else:
@@ -7671,8 +7700,15 @@ def dispatch(
         try:
             if source is None:
                 raise ValueError("Template source is unavailable. Check the content path, readability, encoding, and size limit.")
-            rendered = _render_template_preview(source, host, template, active.max_template_bytes, installer)
-        except ValueError as error:
+            networks = load_catalog(active.networks_file) if os.path.lexists(active.networks_file) and (
+                re.search(r"\bnetworks\.[A-Za-z_][A-Za-z0-9_]*\.device_name\b", source)
+                or any(name.endswith(".device_name") for name in _declared_template_names(template))
+            ) else []
+            rendered = _render_template_preview(
+                source, host, template, active.max_template_bytes, installer,
+                network_device_names=_network_device_names(networks),
+            )
+        except (CatalogError, ValueError) as error:
             return _html_response(title, f"<p>{html.escape(str(error))}</p>", "400 Bad Request", public=False, identity=identity, config=active)
         context = "<p>Host {} · Template {}</p>".format(_record_link("hosts", host), _record_link("templates", template))
         content = context + f"<pre>{html.escape(rendered)}</pre>"
