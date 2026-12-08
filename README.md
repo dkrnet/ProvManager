@@ -681,8 +681,10 @@ in a reference such as `networks.storage.ipv4_address`. The CGI creates
 permission to create and replace the file in its parent directory.
 
 Use **Allowed networks** on the Kickstart template editor to choose which
-networks are available to hosts using that template. A host maps each
-selected network to one of its interfaces. If the interface has no
+networks are available to hosts using that template. In **Add host**,
+**Edit host**, or **Clone host**, use each interface’s **Networks** checkboxes
+to select its networks. Each network can be assigned to one interface per
+host. If the interface has no
 connection name, ProvManager uses the first mapped network with a default.
 For example, `Storage {{ interface }}` becomes `Storage eno2` on interface
 `eno2`. An explicit interface connection name takes precedence.

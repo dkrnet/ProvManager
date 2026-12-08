@@ -1280,7 +1280,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
                          "REQUEST_METHOD": "POST" if data is not None else "GET",
                          "CONTENT_TYPE": "application/x-www-form-urlencoded",
                          "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
-                        urlencode(data or {}).encode(), config, lambda *_: identity)
+                        urlencode(data or {}, doseq=True).encode(), config, lambda *_: identity)
 
     def hidden(response, *keys):
         assert response.status == "200 OK", response.body
@@ -1323,16 +1323,18 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     Path(config.templates_file).write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": [template]}))
     assert b'network_ids" value="' + network_id.encode() + b'" checked' in request("action=template_edit&id=ks").body
     form = request("action=host_create")
-    assert b'value="storage" data-templates="[&quot;ks&quot;]">Storage Fabric</option>' in form.body
+    assert b'<input type="checkbox" name="new_nic.network_keys" value="storage" data-templates="[&quot;ks&quot;]"' in form.body
+    assert b'Storage Fabric <small>(192.168.20.0/24)</small>' in form.body
+    assert b'name="new_nic.network_names"' not in form.body
     assert b"Other Fabric" not in form.body
     host_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', form.body)[1].decode()
     host_form = {**hidden(form, "csrf", "revision"), "hostname": "build.example", "description": "", "tags": "",
                  "variables": "", "enabled": "true", "provisioning_state": "", "provisioning_interface": "",
                  "installer_id": "", "kickstart_template_id": "ks", "boot_template_id": "",
-                 "new_nic.name": "eno2", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_names": "other"}
+                 "new_nic.name": "eno2", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
     submit = f"action=host_create_submit&id={host_id}"
     assert b"Network other is not allowed" in request(submit, host_form).body
-    host_form["new_nic.network_names"] = "storage"
+    host_form["new_nic.network_keys"] = ["", "storage"]
     host_form["new_nic.ipv4_netmask"] = "255.255.255.0"
     for invalid_address in ("192.168.21.2", "192.168.20.0", "192.168.20.255"):
         host_form["new_nic.ipv4_address"] = invalid_address
@@ -1345,6 +1347,25 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host, = load_catalog(config.hosts_file)
     assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2"
     assert host["network_interfaces"] == {"storage": "eno2"}
+
+    edit_form = request(f"action=host_edit&id={host_id}")
+    clone_form = request(f"action=host_clone&id={host_id}")
+    for response, field in ((edit_form, b"nic.eno2.network_keys"), (clone_form, b"new_nic.network_keys")):
+        assert re.search(rb'name="' + re.escape(field) + rb'" value="storage"[^>]* checked>', response.body)
+    templates_path = Path(config.templates_file)
+    original_template = templates_path.read_bytes()
+    template["network_ids"].append(other_network_id)
+    templates_path.write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": [template]}))
+    overlap_page = request("action=host_create")
+    overlap_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', overlap_page.body)[1].decode()
+    overlap_form = {**host_form, **hidden(overlap_page, "csrf", "revision"), "hostname": "overlap.example",
+                    "new_nic.mac_address": "02:00:00:00:00:03", "new_nic.ipv4_address": "192.168.20.3",
+                    "new_nic.1.name": "eno3", "new_nic.1.mac_address": "02:00:00:00:00:04",
+                    "new_nic.1.network_keys": ["", "other"]}
+    rejected = request(f"action=host_create_submit&id={overlap_id}", overlap_form)
+    assert b"have overlapping IPv4 subnets on this host" in rejected.body
+    assert re.search(rb'name="new_nic.1.network_keys" value="other"[^>]* checked>', rejected.body)
+    templates_path.write_bytes(original_template)
 
     rename = f"action=network_change&id={network_id}"
     delete = hidden(request(rename + "&delete=1"), "csrf", "new_id", "delete", *provmanager.NETWORK_FORM_FIELDS)

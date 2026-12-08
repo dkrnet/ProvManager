@@ -2173,7 +2173,7 @@ def _html_page(title: str, content: str, public: bool = True, identity: Optional
     document = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{0} · ProvManager</title><link rel="icon" href="?action=favicon">
-<style>body{{font-family:system-ui,sans-serif;margin:2rem;line-height:1.45}}header{{height:35px;background:linear-gradient(90deg,#E6E9EF,transparent);color:#7b8290;padding:.5rem 1rem}}main{{max-width:70rem;margin:1.5rem auto}}.utility-row{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.welcome{{margin:.5rem 0}}.catalog-search{{display:flex;justify-content:flex-end;align-items:center;font-size:.9rem}}.visually-hidden{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}}.status-filter label,.validation-filter label{{display:inline;margin:0}}.status-filter,.validation-filter{{display:flex;justify-content:flex-start;align-items:center;gap:.4rem;font-size:.9rem;margin-bottom:.6rem}}nav{{display:flex;gap:.8rem;flex-wrap:wrap}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}th,td{{padding:.4rem;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}}.operations-section{{padding:1rem 0 1.5rem}}.operations-section h2{{margin:0 0 .65rem}}.operations-section table,.operations-section thead th{{border:1px solid #767676}}.operations-section tbody tr:last-child>*{{border-bottom-color:#767676}}.operations-table{{overflow-x:auto}}.operations-table-links{{margin:.45rem 0 0}}.list-summary{{display:flex;justify-content:space-between;align-items:center;gap:1rem}}.list-summary,.summary-text{{font-size:.82rem}}.pagination{{font-size:.82rem;text-align:right;margin:.5rem 0}}.pagination select{{font-size:inherit;padding:.1rem .25rem}}.finding-summary{{display:flex;gap:.75rem;flex-wrap:wrap;margin:.75rem 0}}.severity{{display:inline-block;padding:.1rem .4rem;border-radius:.25rem;font-size:.78rem;font-weight:600}}.severity-error{{background:#f8d7da;color:#842029}}.severity-warning{{background:#fff3cd;color:#664d03}}.severity-information{{background:#cff4fc;color:#055160}}label{{display:block;margin-top:.8rem}}input{{padding:.4rem}}footer{{text-align:center;color:#667;margin-top:3rem}}</style></head>
+<style>body{{font-family:system-ui,sans-serif;margin:2rem;line-height:1.45}}header{{height:35px;background:linear-gradient(90deg,#E6E9EF,transparent);color:#7b8290;padding:.5rem 1rem}}main{{max-width:70rem;margin:1.5rem auto}}.utility-row{{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}}.welcome{{margin:.5rem 0}}.catalog-search{{display:flex;justify-content:flex-end;align-items:center;font-size:.9rem}}.visually-hidden{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}}.status-filter label,.validation-filter label{{display:inline;margin:0}}.status-filter,.validation-filter{{display:flex;justify-content:flex-start;align-items:center;gap:.4rem;font-size:.9rem;margin-bottom:.6rem}}nav{{display:flex;gap:.8rem;flex-wrap:wrap}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}th,td{{padding:.4rem;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}}.operations-section{{padding:1rem 0 1.5rem}}.operations-section h2{{margin:0 0 .65rem}}.operations-section table,.operations-section thead th{{border:1px solid #767676}}.operations-section tbody tr:last-child>*{{border-bottom-color:#767676}}.operations-table{{overflow-x:auto}}.operations-table-links{{margin:.45rem 0 0}}.list-summary{{display:flex;justify-content:space-between;align-items:center;gap:1rem}}.list-summary,.summary-text{{font-size:.82rem}}.pagination{{font-size:.82rem;text-align:right;margin:.5rem 0}}.pagination select{{font-size:inherit;padding:.1rem .25rem}}.finding-summary{{display:flex;gap:.75rem;flex-wrap:wrap;margin:.75rem 0}}.severity{{display:inline-block;padding:.1rem .4rem;border-radius:.25rem;font-size:.78rem;font-weight:600}}.severity-error{{background:#f8d7da;color:#842029}}.severity-warning{{background:#fff3cd;color:#664d03}}.severity-information{{background:#cff4fc;color:#055160}}label{{display:block;margin-top:.8rem}}.interface-networks{{margin:.6rem 0;padding:.35rem .6rem}}.interface-networks label{{margin:.15rem 0}}.interface-networks [hidden]{{display:none}}.network-conflicts:not(:empty){{display:block;margin-top:.35rem;color:#842029}}input{{padding:.4rem}}footer{{text-align:center;color:#667;margin-top:3rem}}</style></head>
 <body>{6}<main><div class="utility-row">{3}{5}</div>{4}<h1>{0}</h1>{1}</main>{2}</body></html>""".format(
         html.escape(title), content, footer, welcome, navigation, top_controls, banner
     )
@@ -6654,6 +6654,55 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 )
                 variable_notes.append(f"<li>{label}<ul>{items}</ul></li>")
         variable_help = "<p>Variables by selected template</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
+        managed = os.path.lexists(config.networks_file)
+        network_options = {}
+        kickstart_id = references.get("kickstart_template_id")
+        for network in sorted(catalogs.get("networks", []), key=lambda item: str(item.get("name") or "").casefold()):
+            key = network.get("key")
+            if not isinstance(key, str) or not VARIABLE_NAME_PATTERN.fullmatch(key):
+                continue
+            templates = [item["id"] for item in catalogs["templates"] if item.get("template_type") == "kickstart"
+                         and isinstance(item.get("network_ids"), list) and network["id"] in item["network_ids"]]
+            try:
+                subnet = _managed_ipv4_subnet(network)
+            except ValueError:
+                subnet = None
+            network_options[key] = (str(network.get("name") or key), templates, subnet)
+
+        def network_picker(prefix, selected, nic_name=""):
+            if not managed:
+                value = html.escape(selected if isinstance(selected, str) else ", ".join(selected), quote=True)
+                key = prefix + "network_names"
+                return (f'<label for="{key}">Network names <small>(comma-separated)</small></label>'
+                        f'<input id="{key}" name="{key}" value="{value}">')
+            selected = [key.strip() for key in selected.split(",") if key.strip()] if isinstance(selected, str) else selected
+            options = []
+            for key in dict.fromkeys([*network_options, *selected]):
+                name, templates, subnet = network_options.get(key, (key, [], None))
+                checked = key in selected
+                available = kickstart_id in templates
+                if not templates and not checked:
+                    continue
+                details = f' <small>({subnet})</small>' if subnet is not None else ""
+                subnet_range = (f' data-first="{int(subnet.network_address)}" data-last="{int(subnet.broadcast_address)}"'
+                                if subnet is not None else "")
+                options.append(
+                    f'<label{" hidden" if not available and not checked else ""}>'
+                    f'<input type="checkbox" name="{prefix}network_keys" value="{html.escape(key, quote=True)}"'
+                    f' data-templates="{html.escape(json.dumps(templates), quote=True)}"'
+                    f' data-network-name="{html.escape(name, quote=True)}"{subnet_range}{" checked" if checked else ""}> '
+                    f'{html.escape(name)}{details}<small class="network-assignment">'
+                    f'{" (unavailable for this template)" if checked and not available else ""}</small></label>'
+                )
+            empty = " hidden" if any(key in selected or kickstart_id in data[1] for key, data in network_options.items()) or any(selected) else ""
+            return (
+                f'<fieldset class="interface-networks" data-nic="{html.escape(nic_name, quote=True)}"><legend>Networks</legend>'
+                f'<input type="hidden" name="{prefix}network_keys" value="">'
+                + "".join(options)
+                + f'<small class="network-empty"{empty}>No networks available for the selected Kickstart template.</small>'
+                '<small class="network-conflicts" aria-live="polite"></small></fieldset>'
+            )
+
         interfaces = current_host.get("interfaces")
         selected_nic = references.get("provisioning_interface")
         selected_nic = selected_nic if isinstance(selected_nic, str) else ""
@@ -6681,6 +6730,25 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             )
         else:
             selectors.append('<input type="hidden" name="provisioning_state" value="">')
+        for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
+            selected = references.get(field) or ""
+            selected = selected if isinstance(selected, str) else ""
+            kind = HOST_TEMPLATE_TYPES.get(field)
+            choices = {"": f"No {label.lower()}"}
+            for item in sorted(catalogs[catalog], key=lambda item: (str(item.get("name", "")).casefold(), item["id"])):
+                if item.get("enabled", True) is not False and (catalog, item["id"]) not in blocked and (
+                    kind is None or item.get("template_type") == kind
+                ):
+                    choices[item["id"]] = str(item.get("name") or item["id"])
+            if selected not in choices:
+                choices[selected] = f"{selected} (unavailable)"
+            options = "".join(
+                '<option value="{}"{}>{}</option>'.format(
+                    html.escape(value, quote=True), " selected" if value == selected else "", html.escape(name)
+                )
+                for value, name in choices.items()
+            )
+            selectors.append(f'<label for="{field}">{label}</label><select id="{field}" name="{field}">{options}</select>')
         if isinstance(interfaces, dict) and interfaces:
             nics = sorted(name for name, nic in interfaces.items() if isinstance(name, str) and isinstance(nic, dict))
             options = ['<option value="">Select an interface</option>']
@@ -6706,16 +6774,13 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 network_names = ", ".join(
                     sorted(network for network, nic in aliases.items() if isinstance(network, str) and nic == name)
                 ) if isinstance(aliases, dict) else ""
-                for field in (*INTERFACE_FIELDS, "network_names"):
+                for field in INTERFACE_FIELDS:
                     key = f"nic.{name}.{field}"
                     label = _field_label(field, sentence_case=True)
-                    if field == "network_names":
-                        label = "Network names <small>(comma-separated)</small>"
-                        value = edits.get(field, network_names)
-                    else:
-                        value = edits.get(field, interfaces[name].get(field, ""))
+                    value = edits.get(field, interfaces[name].get(field, ""))
                     escaped_value = html.escape(str(value) if value is not None else "", quote=True)
                     inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}">')
+                inputs.append(network_picker(f"nic.{name}.", edits.get("network_keys", edits.get("network_names", network_names)), name))
                 checked = " checked" if name in removed_nics else ""
                 inputs.append(f'<label><input type="checkbox" name="remove_nic" value="{html.escape(name, quote=True)}"{checked}> Remove this interface on save</label>')
                 selectors.append(f'<fieldset><legend>{html.escape(_host_interface_label(current_host, name))}</legend>{"".join(inputs)}</fieldset>')
@@ -6727,43 +6792,22 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             if unused:
                 selectors.append(
                     f'<p>Unused network names: {html.escape(", ".join(unused))}. '
-                    'Enter any names you want to keep in the appropriate interface fields before saving.</p>'
-                )
-        network_options = ""
-        if catalogs.get("networks"):
-            options = []
-            for network in sorted(catalogs["networks"], key=lambda item: str(item.get("name") or "").casefold()):
-                key = network.get("key")
-                if not isinstance(key, str) or not VARIABLE_NAME_PATTERN.fullmatch(key):
-                    continue
-                templates = [item["id"] for item in catalogs["templates"] if item.get("template_type") == "kickstart"
-                             and isinstance(item.get("network_ids"), list) and network["id"] in item["network_ids"]]
-                if not templates:
-                    continue
-                allowed = html.escape(json.dumps(templates))
-                name = html.escape(str(network.get("name") or key))
-                options.append(f'<option value="{key}" data-templates="{allowed}">{name}</option>')
-            if options:
-                network_options = (
-                    '<label hidden>Add allowed network <select class="network-name-picker">'
-                    '<option value="">Select a network</option>' + "".join(options) + '</select></label>'
+                    'Assign any networks you want to keep to an interface before saving.</p>'
                 )
         new_nics = new_nics or {0: {}}
         nic_rows = []
         for index, nic in sorted(new_nics.items()):
             prefix = "new_nic." if index == 0 else f"new_nic.{index}."
             new_fields = []
-            for field in ("name", *INTERFACE_FIELDS, "network_names"):
+            for field in ("name", *INTERFACE_FIELDS):
                 key = prefix + field
                 label = {"name": "Interface name <small>(required)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
-                    field, "Network names <small>(comma-separated)</small>" if field == "network_names"
-                    else _field_label(field, sentence_case=True)
+                    field, _field_label(field, sentence_case=True)
                 )
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and (index == 0 or nic.get("name")) and field in ("name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
-                if field == "network_names":
-                    new_fields.append(network_options)
+            new_fields.append(network_picker(prefix, nic.get("network_keys", nic.get("network_names", ""))))
             checked = " checked" if nic.get("provisioning") else ""
             new_fields.append(f'<label><input type="checkbox" name="{prefix}provisioning" value="yes"{checked}> Use as provisioning interface</label>')
             nic_rows.append(f'<fieldset data-index="{index}"><legend>New interface</legend>{"".join(new_fields)}</fieldset>')
@@ -6778,29 +6822,54 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
               const button = document.getElementById("add-nic-row");
               let index = Math.max(...Array.from(rows.children, row => Number(row.dataset.index)));
               button.hidden = false;
-              const originalPicker = rows.querySelector(".network-name-picker");
-              const networkOptions = originalPicker ? Array.from(originalPicker.options).slice(1) : [];
               function refreshNetworks() {
                 const template = document.getElementById("kickstart_template_id");
-                const allowed = networkOptions.filter(option => JSON.parse(option.dataset.templates).includes(template?.value));
-                for (const picker of rows.querySelectorAll(".network-name-picker")) {
-                  picker.replaceChildren(new Option("Select a network", ""), ...allowed.map(option => option.cloneNode(true)));
-                  picker.closest("label").hidden = allowed.length === 0;
+                const groups = Array.from(document.querySelectorAll(".interface-networks"));
+                const selections = [];
+                for (const group of groups) {
+                  const row = group.parentElement;
+                  const name = group.dataset.nic || row.querySelector('input[name$=".name"]')?.value || "another new interface";
+                  const removed = row.querySelector('input[name="remove_nic"]')?.checked;
+                  for (const input of group.querySelectorAll('input[type="checkbox"]:checked')) {
+                    if (!removed) selections.push({input, group, name});
+                  }
+                }
+                for (const group of groups) {
+                  let visible = false;
+                  const conflicts = new Set();
+                  for (const input of group.querySelectorAll('input[type="checkbox"]')) {
+                    const available = JSON.parse(input.dataset.templates).includes(template?.value);
+                    const label = input.closest("label");
+                    label.hidden = !available && !input.checked;
+                    visible ||= !label.hidden;
+                    const note = label.querySelector(".network-assignment");
+                    const other = selections.find(item => item.input !== input && item.input.value === input.value);
+                    const notes = [];
+                    if (!available && input.checked) notes.push("unavailable for this template");
+                    if (other) notes.push("assigned to " + other.name);
+                    note.textContent = notes.length ? " (" + notes.join(", ") + ")" : "";
+                    if (!input.dataset.first || !selections.some(item => item.input === input)) continue;
+                    for (const {input: peer} of selections) {
+                      if (peer.value !== input.value && peer.dataset.first &&
+                          Number(input.dataset.first) <= Number(peer.dataset.last) &&
+                          Number(peer.dataset.first) <= Number(input.dataset.last)) {
+                        const names = [input.dataset.networkName, peer.dataset.networkName].sort();
+                        conflicts.add(names.join(" and ") + " have overlapping IPv4 subnets.");
+                      }
+                    }
+                  }
+                  group.querySelector(".network-empty").hidden = visible;
+                  group.querySelector(".network-conflicts").textContent = Array.from(conflicts).join(" ");
                 }
               }
-              document.addEventListener("DOMContentLoaded", () => {
-                const template = document.getElementById("kickstart_template_id");
-                if (template) template.addEventListener("change", refreshNetworks);
-                refreshNetworks();
+              document.addEventListener("DOMContentLoaded", refreshNetworks);
+              document.addEventListener("change", event => {
+                if (event.target.matches('#kickstart_template_id, .interface-networks input, input[name="remove_nic"]')) {
+                  refreshNetworks();
+                }
               });
-              rows.addEventListener("change", event => {
-                const picker = event.target;
-                if (!picker.matches(".network-name-picker") || !picker.value) return;
-                const input = picker.closest("fieldset").querySelector('input[name$=".network_names"]');
-                const names = input.value.split(",").map(name => name.trim()).filter(Boolean);
-                if (!names.includes(picker.value)) names.push(picker.value);
-                input.value = names.join(", ");
-                picker.value = "";
+              rows.addEventListener("input", event => {
+                if (event.target.matches('input[name$=".name"]')) refreshNetworks();
               });
               button.addEventListener("click", () => {
                 const row = rows.firstElementChild.cloneNode(true);
@@ -6814,33 +6883,15 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                   input.name = name;
                   input.required = false;
                   if (input.type === "checkbox") input.checked = false;
-                  else input.value = "";
+                  else if (input.type !== "hidden") input.value = "";
                 }
                 rows.append(row);
+                refreshNetworks();
                 row.querySelector("input").focus();
               });
             })();
             </script>"""
         )
-        for field, (catalog, label) in HOST_EDIT_REFERENCES.items():
-            selected = references.get(field) or ""
-            selected = selected if isinstance(selected, str) else ""
-            kind = HOST_TEMPLATE_TYPES.get(field)
-            choices = {"": f"No {label.lower()}"}
-            for item in sorted(catalogs[catalog], key=lambda item: (str(item.get("name", "")).casefold(), item["id"])):
-                if item.get("enabled", True) is not False and (catalog, item["id"]) not in blocked and (
-                    kind is None or item.get("template_type") == kind
-                ):
-                    choices[item["id"]] = str(item.get("name") or item["id"])
-            if selected not in choices:
-                choices[selected] = f"{selected} (unavailable)"
-            options = "".join(
-                '<option value="{}"{}>{}</option>'.format(
-                    html.escape(value, quote=True), " selected" if value == selected else "", html.escape(name)
-                )
-                for value, name in choices.items()
-            )
-            selectors.append(f'<label for="{field}">{label}</label><select id="{field}" name="{field}">{options}</select>')
         checkpoint_controls = ""
         if not creating:
             checkpoint_token = ""
@@ -6921,14 +6972,23 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         removed_nics = tuple(fields.pop("remove_nic", []))
         if any(not INTERFACE_NAME_PATTERN.fullmatch(name) for name in removed_nics) or len(set(removed_nics)) != len(removed_nics):
             raise ValueError
+        def read_network_keys(items):
+            keys = [item for item in items if item]
+            if items.count("") > 1 or not all(VARIABLE_NAME_PATTERN.fullmatch(key) for key in keys):
+                raise ValueError
+            return keys
+
         new_nics = {0: {}}
         for key in [name for name in fields if name.startswith("new_nic.")]:
             match = re.fullmatch(r"new_nic\.(?:([1-9][0-9]{0,2})\.)?([a-z_0-9]+)", key)
             items = fields.pop(key)
-            if not match or len(items) != 1:
+            if not match:
                 raise ValueError
             index, field = int(match.group(1) or 0), match.group(2)
-            if field not in ("name", "provisioning", *INTERFACE_FIELDS, "network_names"):
+            if field == "network_keys":
+                new_nics.setdefault(index, {})[field] = read_network_keys(items)
+                continue
+            if len(items) != 1 or field not in ("name", "provisioning", *INTERFACE_FIELDS, "network_names"):
                 raise ValueError
             if field == "provisioning" and items[0] != "yes":
                 raise ValueError
@@ -6937,9 +6997,15 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         for key in [name for name in fields if name.startswith("nic.")]:
             parts = key.split(".")
             items = fields.pop(key)
-            if len(parts) != 3 or len(items) != 1 or not INTERFACE_NAME_PATTERN.fullmatch(parts[1]) or parts[2] not in (*INTERFACE_FIELDS, "network_names"):
+            if len(parts) != 3 or not INTERFACE_NAME_PATTERN.fullmatch(parts[1]):
                 raise ValueError
-            interface_edits.setdefault(parts[1], {})[parts[2]] = items[0].strip()
+            _, name, field = parts
+            if field == "network_keys":
+                interface_edits.setdefault(name, {})[field] = read_network_keys(items)
+            elif len(items) == 1 and field in (*INTERFACE_FIELDS, "network_names"):
+                interface_edits.setdefault(name, {})[field] = items[0].strip()
+            else:
+                raise ValueError
         if len(roles) > HOST_ROLE_LIMIT or set(fields) != expected_fields or any(len(items) != 1 for items in fields.values()):
             raise ValueError
     except (ValueError, UnicodeError):
@@ -6979,10 +7045,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
                 changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
                 aliases = {}
-                def add_network_names(nic_name, text):
-                    if not text:
-                        return
-                    for name in (part.strip() for part in text.split(",")):
+                def add_network_names(nic_name, fields):
+                    names = fields.get("network_keys")
+                    if names is None:
+                        text = fields.get("network_names", "")
+                        names = [part.strip() for part in text.split(",")] if text else []
+                    for name in names:
                         if not VARIABLE_NAME_PATTERN.fullmatch(name):
                             raise CatalogError("Enter valid network names separated by commas.")
                         if name in aliases:
@@ -6990,7 +7058,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         aliases[name] = nic_name
 
                 for name, edits in interface_edits.items():
-                    add_network_names(name, edits.get("network_names", ""))
+                    add_network_names(name, edits)
                 try:
                     managed_networks = load_catalog(config.networks_file) if os.path.lexists(config.networks_file) else []
                 except CatalogError:
@@ -7005,7 +7073,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     name = nic.get("name", "")
                     if not INTERFACE_NAME_PATTERN.fullmatch(name) or not nic.get("mac_address"):
                         raise CatalogError("Enter a valid interface name and MAC address for the new NIC.")
-                    add_network_names(name, nic.get("network_names", ""))
+                    add_network_names(name, nic)
                     interface = {field: nic[field] for field in INTERFACE_FIELDS if nic.get(field)}
                     if not interface.get("connection_name"):
                         for alias, device in aliases.items():
@@ -7037,7 +7105,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     changes["provisioning_interface"] = new_provisioning[0]
                 elif creating:
                     changes["provisioning_interface"] = new_interfaces[0][0]
-                if aliases or changes["provisioning_interface"] or any("network_names" in edits for edits in interface_edits.values()):
+                if aliases or changes["provisioning_interface"] or any(
+                    "network_keys" in edits or "network_names" in edits for edits in interface_edits.values()
+                ):
                     changes["network_interfaces"] = aliases
                 physical_edits = {
                     name: {field: value for field, value in edits.items() if field in INTERFACE_FIELDS}
