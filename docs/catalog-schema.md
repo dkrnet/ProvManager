@@ -64,6 +64,12 @@ tagged interface, check **Use the selected network’s VLAN ID on save** to
 copy that default into the host interface. Leave the checkbox unchecked
 and the VLAN ID blank for an untagged interface.
 
+A managed network can define a default `firewall_zone`, such as `internal`.
+On a host interface, leave **Firewall zone** blank to use that default,
+or enter a zone to override it. Templates can use
+`{{ interfaces.eno2.firewall_zone }}`, `{{ networks.storage.firewall_zone }}`,
+or `{{ provisioning_firewall_zone }}`. An interface without a zone renders empty text.
+
 Set an optional `connection_name: "Storage connection"` on a NIC to name its
 connection profile. It must be nonblank printable text. Templates can use
 `{{ interfaces.eno2.connection_name }}`, `{{ networks.storage.connection_name }}`,

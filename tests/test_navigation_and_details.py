@@ -1295,7 +1295,8 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     def add(name, key, connection="", address="", mask="", gateway=""):
         query = "action=network_change"
         fields = hidden(request(query), "csrf", "new_id", "delete")
-        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask, ipv4_gateway=gateway, vlan_id="120" if key == "storage" else "")
+        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask, ipv4_gateway=gateway, vlan_id="120" if key == "storage" else "",
+                      firewall_zone="internal" if key == "storage" else "")
         assert confirm(query, preview(query, fields), fields).status == "303 See Other"
         return fields["new_id"]
 
@@ -1309,12 +1310,14 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     network_query = "action=network_change"
     overlap = hidden(request(network_query), "csrf", "new_id", "delete")
     overlap.update(name="Overlapping", key="overlapping", connection_name="",
-                   ipv4_network="192.0.2.128", ipv4_netmask="/25", ipv4_gateway="", vlan_id="")
+                   ipv4_network="192.0.2.128", ipv4_netmask="/25", ipv4_gateway="", vlan_id="", firewall_zone="")
     assert b"overlaps network" in preview(network_query, overlap).body
     overlap["ipv4_network"] = "192.0.2.129"
     assert b"zero host bits" in preview(network_query, overlap).body
     overlap.update(ipv4_network="192.0.3.0", ipv4_gateway="192.0.4.1")
     assert b"IPv4 gateway must be usable" in preview(network_query, overlap).body
+    overlap.update(ipv4_gateway="", firewall_zone="bad zone")
+    assert b"Enter a firewall zone" in preview(network_query, overlap).body
     listing = request("action=networks")
     assert b">Storage Fabric</a>" in listing.body
     assert request(f"action=network_view&id={network_id}").status == "200 OK"
@@ -1366,6 +1369,12 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2 install0"
     assert host["interfaces"]["eno2"]["device_name"] == "install0"
     assert host["interfaces"]["eno2"]["vlan_id"] == "120"
+    assert host["interfaces"]["eno2"]["firewall_zone"] == "internal"
+    zone_template = {"optional_variables": ["interfaces", "networks", "provisioning_firewall_zone"]}
+    zone_source = "{{ interfaces.eno2.firewall_zone }}:{{ networks.storage.firewall_zone }}:{{ provisioning_firewall_zone }}"
+    assert provmanager._render_template_preview(zone_source, host, zone_template, 1024) == "internal:internal:internal"
+    no_zone = {**host, "interfaces": {"eno2": {"device_name": "install0"}}}
+    assert provmanager._render_template_preview(zone_source, no_zone, zone_template, 1024) == "::"
     vlan_template = {"optional_variables": ["interfaces", "networks", "provisioning_vlan_id"]}
     vlan_source = "{{ interfaces.eno2.vlan_id }}:{{ networks.storage.vlan_id }}:{{ provisioning_vlan_id }}"
     assert provmanager._render_template_preview(vlan_source, host, vlan_template, 1024) == "120:120:120"
@@ -1382,7 +1391,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert b'name="new_nic.vlan_id" value="120"' in clone.body
     assert host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
     assert host["interfaces"]["eno2"]["ipv4_gateway"] == "192.168.20.1"
-    assert form.body.count("Leave blank to use the selected network’s default".encode()) == 3
+    assert form.body.count("Leave blank to use the selected network’s default".encode()) == 4
     for connection, expected in (("{{ interface_name }} on {{ device_name }}", "Storage uplink on install1"), ("", "Storage eno2 install1")):
         editor_form = request(f"action=host_edit&id={host_id}")
         edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
@@ -1390,10 +1399,11 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
                            provisioning_interface="eno2")
         gateway = "192.168.20.254" if connection else ""
         vlan_id = "120" if connection else ""
+        zone = "trusted" if connection else ""
         if connection:
             edit_fields["nic.eno2.use_network_vlan"] = "yes"
         edit_fields.update({"nic.eno2.device_name": "install1", "nic.eno2.interface_name": "Storage uplink", "nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
-                            "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway, "nic.eno2.vlan_id": ""})
+                            "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway, "nic.eno2.vlan_id": "", "nic.eno2.firewall_zone": zone})
         assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
         interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]
         assert interface["device_name"] == "install1"
@@ -1407,6 +1417,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert interface["ipv4_netmask"] == "255.255.255.0"
         assert interface["ipv4_gateway"] == (gateway or "192.168.20.1")
         assert interface.get("vlan_id", "") == vlan_id
+        assert interface["firewall_zone"] == (zone or "internal")
     assert host["network_interfaces"] == {"storage": "eno2"}
 
     edit_form = request(f"action=host_edit&id={host_id}")
@@ -1434,7 +1445,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     editor = replace(admin, username="editor")
     fields = hidden(request(rename, identity=editor), "csrf", "new_id", "delete")
     fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface_key }} {{ device_name }}",
-                  ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="", vlan_id="120")
+                  ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="", vlan_id="120", firewall_zone="internal")
     before = Path(config.networks_file).read_bytes()
     assert b"is not usable on network storage" in preview(rename, fields, editor).body
     assert Path(config.networks_file).read_bytes() == before

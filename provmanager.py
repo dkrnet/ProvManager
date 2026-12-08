@@ -53,11 +53,12 @@ NETWORK_FORM_FIELDS = {
     "key": "Network key",
     "connection_name": "Connection name (optional, supports {{ interface_key }}, {{ interface_name }}, and {{ device_name }})",
     "vlan_id": "Default VLAN ID (optional, 1–4094)",
+    "firewall_zone": "Default firewall zone (optional)",
     "ipv4_network": "IPv4 network address",
     "ipv4_netmask": "IPv4 netmask (dotted decimal or prefix, such as /24)",
     "ipv4_gateway": "IPv4 gateway (optional)",
 }
-INTERFACE_FIELDS = ("device_name", "interface_name", "mac_address", "vlan_id", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
+INTERFACE_FIELDS = ("device_name", "interface_name", "mac_address", "vlan_id", "firewall_zone", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
 INTERFACE_TEMPLATE_FIELDS = (*INTERFACE_FIELDS, "ipv4_prefix")
 CONNECTION_NAME_PLACEHOLDERS = ("interface_key", "interface_name", "device_name")
 CONNECTION_NAME_TOKEN = re.compile(r"\{\{[ 	]*([^{}]*?)[ 	]*\}\}")
@@ -718,6 +719,10 @@ def _host_interface(host: dict, name: Any) -> dict:
 
 def _interface_value(interface: dict, field: str, interface_key: Optional[str] = None) -> Optional[str]:
     value = interface.get("ipv4_netmask" if field == "ipv4_prefix" else field)
+    if field == "firewall_zone":
+        if value in (None, ""):
+            return ""
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value) else None
     if field == "vlan_id":
         if value in (None, ""):
             return ""
@@ -1333,6 +1338,10 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
             report("networks", network, Finding("error", network["id"], "The network template key is already in use."), "key")
         else:
             network_keys.add(key)
+            if _interface_value(network, "firewall_zone") is None:
+                report("networks", network, Finding("error", network["id"],
+                       "Enter a firewall zone using letters, digits, underscores, or hyphens, starting with a letter or digit."),
+                       "firewall_zone")
             vlan_id = _interface_value(network, "vlan_id")
             if vlan_id is None:
                 report("networks", network, Finding("error", network["id"], "The default VLAN ID must be from 1 to 4094."), "vlan_id")
@@ -3466,7 +3475,7 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
 
 
 CATALOG_DETAIL_FIELDS = {
-    "networks": ("key", "connection_name", "vlan_id", "ipv4_network", "ipv4_netmask", "ipv4_gateway"),
+    "networks": ("key", "connection_name", "vlan_id", "firewall_zone", "ipv4_network", "ipv4_netmask", "ipv4_gateway"),
     "hosts": (
         "provisioning_state", "installer_id", "boot_template_id", "kickstart_template_id",
         "provisioning_interface", "interfaces", "network_interfaces", "network", "mac_addresses",
@@ -5855,7 +5864,7 @@ def _network_plan(config, record_id, fields):
     records = document["records"]
     network_fields = dict(name=name, key=key, connection_name=connection)
     if not delete:
-        network_fields.update({field: fields[field].strip() for field in ("vlan_id", "ipv4_network", "ipv4_netmask", "ipv4_gateway")})
+        network_fields.update({field: fields[field].strip() for field in ("vlan_id", "firewall_zone", "ipv4_network", "ipv4_netmask", "ipv4_gateway")})
         try:
             subnet = _managed_ipv4_subnet(network_fields)
             _managed_ipv4_gateway(network_fields, subnet)
@@ -5993,6 +6002,9 @@ def _network_editor(config, identity, environ, params, body):
                     subnet = _managed_ipv4_subnet({field: fields[field].strip() for field in NETWORK_FORM_FIELDS})
                     if subnet is not None:
                         summary += f"<p>IPv4 subnet <code>{subnet}</code> ({subnet.netmask})</p>"
+                    if fields["firewall_zone"].strip():
+                        zone = html.escape(fields["firewall_zone"].strip())
+                        summary += f"<p>Default firewall zone <code>{zone}</code></p>"
                     if fields["vlan_id"].strip():
                         vlan = html.escape(fields["vlan_id"].strip())
                         summary += f"<p>Default VLAN ID <code>{vlan}</code></p>"
@@ -6641,7 +6653,7 @@ def _clone_interface_rows(host):
         row = {"interface_key": name, "device_name": _interface_value(interface, "device_name", name) or ""}
         if vlan_id := _interface_value(interface, "vlan_id"):
             row["vlan_id"] = vlan_id
-        for field in ("interface_name", "connection_name", "ipv4_netmask", "ipv4_gateway"):
+        for field in ("interface_name", "connection_name", "firewall_zone", "ipv4_netmask", "ipv4_gateway"):
             if isinstance(value := interface.get(field), str):
                 row[field] = value
         row["network_names"] = ", ".join(
@@ -6870,7 +6882,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 for field in INTERFACE_FIELDS:
                     key = f"nic.{name}.{field}"
                     label = _field_label(field, sentence_case=True)
-                    if field in ("connection_name", "ipv4_netmask", "ipv4_gateway"):
+                    if field in ("connection_name", "firewall_zone", "ipv4_netmask", "ipv4_gateway"):
                         label += network_default_hint
                         if field == "connection_name":
                             label += connection_hint
@@ -6911,7 +6923,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 label = {"interface_key": "Interface key <small>(defaults to device name)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
                     field, _field_label(field, sentence_case=True)
                 )
-                if field in ("connection_name", "ipv4_netmask", "ipv4_gateway"):
+                if field in ("connection_name", "firewall_zone", "ipv4_netmask", "ipv4_gateway"):
                     label += network_default_hint
                     if field == "connection_name":
                         label += connection_hint
@@ -7223,6 +7235,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                             not editing or "connection_name" in interface
                         ):
                             interface["connection_name"] = connection
+                        zone = _interface_value(network, "firewall_zone")
+                        if zone and not interface.get("firewall_zone") and (not editing or "firewall_zone" in interface):
+                            interface["firewall_zone"] = zone
                         if not address:
                             continue
                         try:
