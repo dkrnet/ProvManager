@@ -692,7 +692,9 @@ For example, `Storage {{ interface }}` becomes `Storage eno2` on interface
 To validate static IPv4 assignments, enter the network address (for example,
 `192.168.20.0`) and netmask (`255.255.255.0` or `/24`). Leave both fields
 blank for a network without a defined subnet. On a mapped interface, enter
-a usable address in the subnet and the matching netmask. Subnet changes that
+a usable address in the subnet. Leave the netmask or gateway blank to use
+the network’s netmask or optional gateway. An entered netmask must match
+the subnet, and an entered gateway must be on that subnet. Subnet changes that
 would invalidate current host assignments are blocked.
 
 RFC 1918 private subnets may overlap across managed networks. An enabled

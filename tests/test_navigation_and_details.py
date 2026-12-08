@@ -1292,14 +1292,14 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     def confirm(query, response, fields, identity=admin):
         return request(query, {**fields, **hidden(response, "csrf"), "intent": "save"}, identity)
 
-    def add(name, key, connection="", address="", mask=""):
+    def add(name, key, connection="", address="", mask="", gateway=""):
         query = "action=network_change"
         fields = hidden(request(query), "csrf", "new_id", "delete")
-        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask)
+        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask, ipv4_gateway=gateway)
         assert confirm(query, preview(query, fields), fields).status == "303 See Other"
         return fields["new_id"]
 
-    network_id = add("Storage Fabric", "storage", "Storage {{ interface }}", "192.168.20.0", "/24")
+    network_id = add("Storage Fabric", "storage", "Storage {{ interface }}", "192.168.20.0", "/24", "192.168.20.1")
     other_network_id = add("Other Fabric", "other", address="192.168.20.0", mask="255.255.255.128")
     created = load_catalog(config.networks_file)[0]
     assert created["ipv4_netmask"] == "255.255.255.0"
@@ -1309,10 +1309,12 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     network_query = "action=network_change"
     overlap = hidden(request(network_query), "csrf", "new_id", "delete")
     overlap.update(name="Overlapping", key="overlapping", connection_name="",
-                   ipv4_network="192.0.2.128", ipv4_netmask="/25")
+                   ipv4_network="192.0.2.128", ipv4_netmask="/25", ipv4_gateway="")
     assert b"overlaps network" in preview(network_query, overlap).body
     overlap["ipv4_network"] = "192.0.2.129"
     assert b"zero host bits" in preview(network_query, overlap).body
+    overlap.update(ipv4_network="192.0.3.0", ipv4_gateway="192.0.4.1")
+    assert b"IPv4 gateway must be usable" in preview(network_query, overlap).body
     listing = request("action=networks")
     assert b">Storage Fabric</a>" in listing.body
     assert request(f"action=network_view&id={network_id}").status == "200 OK"
@@ -1345,19 +1347,26 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host_form["new_nic.ipv4_address"] = "192.168.20.2"
     host_form["new_nic.ipv4_netmask"] = "255.255.255.128"
     assert b"netmask must match network storage" in request(submit, host_form).body
-    host_form["new_nic.ipv4_netmask"] = "255.255.255.0"
+    host_form["new_nic.ipv4_netmask"] = ""
     assert request(submit, host_form).status == "303 See Other"
     host, = load_catalog(config.hosts_file)
     assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2"
-    assert "Leave blank to use the selected network’s default".encode() in form.body
+    assert host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
+    assert host["interfaces"]["eno2"]["ipv4_gateway"] == "192.168.20.1"
+    assert form.body.count("Leave blank to use the selected network’s default".encode()) == 3
     for connection, expected in (("Custom connection", "Custom connection"), ("", "Storage eno2")):
         editor_form = request(f"action=host_edit&id={host_id}")
         edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
         edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
                            provisioning_interface="eno2")
-        edit_fields.update({"nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection})
+        gateway = "192.168.20.254" if connection else ""
+        edit_fields.update({"nic.eno2.network_keys": ["", "storage"], "nic.eno2.connection_name": connection,
+                            "nic.eno2.ipv4_netmask": "", "nic.eno2.ipv4_gateway": gateway})
         assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
-        assert load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]["connection_name"] == expected
+        interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2"]
+        assert interface["connection_name"] == expected
+        assert interface["ipv4_netmask"] == "255.255.255.0"
+        assert interface["ipv4_gateway"] == (gateway or "192.168.20.1")
     assert host["network_interfaces"] == {"storage": "eno2"}
 
     edit_form = request(f"action=host_edit&id={host_id}")
@@ -1385,11 +1394,11 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     editor = replace(admin, username="editor")
     fields = hidden(request(rename, identity=editor), "csrf", "new_id", "delete")
     fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }}",
-                  ipv4_network="192.168.21.0", ipv4_netmask="/24")
+                  ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="")
     before = Path(config.networks_file).read_bytes()
     assert b"is not usable on network storage" in preview(rename, fields, editor).body
     assert Path(config.networks_file).read_bytes() == before
-    fields.update(key="new_storage", ipv4_network="192.168.20.0")
+    fields.update(key="new_storage", ipv4_network="192.168.20.0", ipv4_gateway="192.168.20.1")
     reviewed = preview(rename, fields, editor)
     assert b"Review network change" in reviewed.body and str(source).encode() in reviewed.body
     assert b"networks.storage.interface" in source.read_bytes()

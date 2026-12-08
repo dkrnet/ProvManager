@@ -54,6 +54,7 @@ NETWORK_FORM_FIELDS = {
     "connection_name": "Connection name (optional, use {{ interface }} to include the NIC name)",
     "ipv4_network": "IPv4 network address",
     "ipv4_netmask": "IPv4 netmask (dotted decimal or prefix, such as /24)",
+    "ipv4_gateway": "IPv4 gateway (optional)",
 }
 INTERFACE_FIELDS = ("mac_address", "ipv4_address", "ipv4_netmask", "ipv4_gateway", "connection_name")
 INTERFACE_TEMPLATE_FIELDS = (*INTERFACE_FIELDS, "ipv4_prefix")
@@ -751,6 +752,18 @@ def _managed_ipv4_subnet(record):
     return subnet
 
 
+def _managed_ipv4_gateway(record, subnet):
+    if record.get("ipv4_gateway", "") == "":
+        return None
+    address = _interface_value(record, "ipv4_gateway")
+    if address is None or subnet is None:
+        raise ValueError("A gateway requires a valid IPv4 address and network subnet.")
+    ip = ipaddress.IPv4Address(address)
+    if ip not in subnet or (subnet.prefixlen < 31 and ip in (subnet.network_address, subnet.broadcast_address)):
+        raise ValueError(f"The IPv4 gateway must be usable on the network subnet ({subnet}).")
+    return address
+
+
 def _private_ipv4_subnet(subnet):
     return any(subnet.subnet_of(private) for private in PRIVATE_IPV4_SUBNETS)
 
@@ -1306,6 +1319,10 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
             except ValueError as error:
                 report("networks", network, Finding("error", network["id"], str(error)), "ipv4_network")
                 continue
+            try:
+                _managed_ipv4_gateway(network, subnet)
+            except ValueError as error:
+                report("networks", network, Finding("error", network["id"], str(error)), "ipv4_gateway")
             if subnet is not None:
                 network_subnets[key] = subnet
     subnet_records = [record for record in catalogs["networks"] if isinstance(record.get("key"), str)
@@ -3408,7 +3425,7 @@ def _host_interfaces_detail(interfaces: Any, aliases: dict) -> str:
 
 
 CATALOG_DETAIL_FIELDS = {
-    "networks": ("key", "connection_name", "ipv4_network", "ipv4_netmask"),
+    "networks": ("key", "connection_name", "ipv4_network", "ipv4_netmask", "ipv4_gateway"),
     "hosts": (
         "provisioning_state", "installer_id", "boot_template_id", "kickstart_template_id",
         "provisioning_interface", "interfaces", "network_interfaces", "network", "mac_addresses",
@@ -3432,6 +3449,7 @@ CATALOG_DETAIL_FIELDS = {
 
 CATALOG_REFERENCE_LABELS = {
     "ipv4_network": "IPv4 Network Address",
+    "ipv4_gateway": "IPv4 Gateway",
     "ipv4_netmask": "IPv4 Netmask",
     "installer_id": "Installer",
     "network_ids": "Allowed Networks",
@@ -5793,9 +5811,10 @@ def _network_plan(config, record_id, fields):
     records = document["records"]
     network_fields = dict(name=name, key=key, connection_name=connection)
     if not delete:
-        network_fields.update({field: fields[field].strip() for field in ("ipv4_network", "ipv4_netmask")})
+        network_fields.update({field: fields[field].strip() for field in ("ipv4_network", "ipv4_netmask", "ipv4_gateway")})
         try:
             subnet = _managed_ipv4_subnet(network_fields)
+            _managed_ipv4_gateway(network_fields, subnet)
         except ValueError as error:
             raise CatalogError(str(error)) from error
         if subnet is not None:
@@ -5930,6 +5949,9 @@ def _network_editor(config, identity, environ, params, body):
                     subnet = _managed_ipv4_subnet({field: fields[field].strip() for field in NETWORK_FORM_FIELDS})
                     if subnet is not None:
                         summary += f"<p>IPv4 subnet <code>{subnet}</code> ({subnet.netmask})</p>"
+                    if fields["ipv4_gateway"].strip():
+                        gateway = html.escape(fields["ipv4_gateway"].strip())
+                        summary += f"<p>IPv4 gateway <code>{gateway}</code></p>"
                 return page(f'<h2>Review network change</h2>{summary}<p>Files to update</p><ul>{"".join(files)}</ul>' + form(fields, token, True))
             if not hmac.compare_digest(fields["csrf"], token):
                 raise HostCatalogConflict("The network or a dependent file changed. Preview the change again.")
@@ -6665,7 +6687,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 variable_notes.append(f"<li>{label}<ul>{items}</ul></li>")
         variable_help = "<p>Variables by selected template</p><ul>" + "".join(variable_notes) + "</ul>" if variable_notes else ""
         managed = os.path.lexists(config.networks_file)
-        connection_hint = ' <small>(Leave blank to use the selected network’s default)</small>' if managed else ""
+        network_default_hint = ' <small>(Leave blank to use the selected network’s default)</small>' if managed else ""
         network_options = {}
         kickstart_id = references.get("kickstart_template_id")
         for network in sorted(catalogs.get("networks", []), key=lambda item: str(item.get("name") or "").casefold()):
@@ -6788,8 +6810,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 for field in INTERFACE_FIELDS:
                     key = f"nic.{name}.{field}"
                     label = _field_label(field, sentence_case=True)
-                    if field == "connection_name":
-                        label += connection_hint
+                    if field in ("connection_name", "ipv4_netmask", "ipv4_gateway"):
+                        label += network_default_hint
                     value = edits.get(field, interfaces[name].get(field, ""))
                     escaped_value = html.escape(str(value) if value is not None else "", quote=True)
                     inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}">')
@@ -6817,8 +6839,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 label = {"name": "Interface name <small>(required)</small>", "mac_address": "MAC address <small>(required)</small>"}.get(
                     field, _field_label(field, sentence_case=True)
                 )
-                if field == "connection_name":
-                    label += connection_hint
+                if field in ("connection_name", "ipv4_netmask", "ipv4_gateway"):
+                    label += network_default_hint
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and (index == 0 or nic.get("name")) and field in ("name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
@@ -7081,18 +7103,36 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     managed_networks = load_catalog(config.networks_file) if os.path.lexists(config.networks_file) else []
                 except CatalogError:
                     raise CatalogError("The network catalog could not be read. See Validation.") from None
-                network_connections = {item.get("key"): item.get("connection_name") for item in managed_networks
-                                       if isinstance(item.get("key"), str)}
-                def apply_connection_default(name, interface):
-                    if interface.get("connection_name"):
-                        return
+                networks_by_key = {item["key"]: item for item in managed_networks if isinstance(item.get("key"), str)}
+
+                def apply_network_defaults(name, interface, *, editing=False, address=None):
                     for alias, device in aliases.items():
-                        default = network_connections.get(alias)
-                        if device == name and isinstance(default, str) and default:
+                        network = networks_by_key.get(alias)
+                        if device != name or not network:
+                            continue
+                        connection = network.get("connection_name")
+                        if isinstance(connection, str) and connection and not interface.get("connection_name") and (
+                            not editing or "connection_name" in interface
+                        ):
                             interface["connection_name"] = re.sub(
-                                r"\{\{[ 	]*interface[ 	]*\}\}", lambda _: name, default
+                                r"\{\{[ 	]*interface[ 	]*\}\}", lambda _: name, connection
                             )
-                            return
+                        if not address:
+                            continue
+                        try:
+                            subnet = _managed_ipv4_subnet(network)
+                            gateway = _managed_ipv4_gateway(network, subnet)
+                        except ValueError:
+                            continue  # Catalog validation reports invalid selected networks.
+                        if subnet is None:
+                            continue
+                        netmask = str(subnet.netmask)
+                        ip = _interface_value({"ipv4_address": address}, "ipv4_address")
+                        if not ip or ipaddress.IPv4Address(ip) not in subnet or interface.get("ipv4_netmask") not in (None, "", netmask):
+                            gateway = None
+                        for field, value in (("ipv4_netmask", netmask), ("ipv4_gateway", gateway)):
+                            if value and not interface.get(field) and (not editing or field in interface):
+                                interface[field] = value
 
                 new_interfaces = []
                 new_provisioning = []
@@ -7104,7 +7144,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         raise CatalogError("Enter a valid interface name and MAC address for the new NIC.")
                     add_network_names(name, nic)
                     interface = {field: nic[field] for field in INTERFACE_FIELDS if nic.get(field)}
-                    apply_connection_default(name, interface)
+                    apply_network_defaults(name, interface, address=interface.get("ipv4_address"))
                     new_interfaces.append((name, interface))
                     if nic.get("provisioning"):
                         new_provisioning.append(name)
@@ -7137,9 +7177,13 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     name: {field: value for field, value in edits.items() if field in INTERFACE_FIELDS}
                     for name, edits in interface_edits.items()
                 }
-                for name, edits in physical_edits.items():
-                    if name not in removed_nics and "connection_name" in edits:
-                        apply_connection_default(name, edits)
+                if physical_edits:
+                    current = next((item for item in _parse_catalog_document(payload)["records"]
+                                    if item["id"] == target_id), {})
+                    for name, edits in physical_edits.items():
+                        if name not in removed_nics:
+                            address = edits.get("ipv4_address", _host_interface(current, name).get("ipv4_address"))
+                            apply_network_defaults(name, edits, editing=True, address=address)
                 updated = _prepare_host_update(
                     config, payload, target_id, changes, identity.username, physical_edits,
                     tuple(new_interfaces), removed_nics, create=creating,
