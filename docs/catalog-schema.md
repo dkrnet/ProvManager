@@ -47,6 +47,11 @@ The selected NIC supplies the `ipv4_address` and `mac_address` template
 variables. Define NIC addresses in the `interfaces` mapping.
 Each NIC requires a MAC. Static IPV4 settings require an address and netmask.
 
+Set an optional `device_name: install0` on a host interface to supply a
+device name in templates. For example, use `{{ interfaces.eno2.device_name }}`,
+`{{ networks.storage.device_name }}`, or `{{ provisioning_device_name }}`.
+A blank device name resolves to the host interface name.
+
 Set an optional `connection_name: "Storage connection"` on a NIC to name its
 connection profile. It must be nonblank printable text. Templates can use
 `{{ interfaces.eno2.connection_name }}`, `{{ networks.storage.connection_name }}`,

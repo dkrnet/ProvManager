@@ -675,10 +675,7 @@ and to write to `LOCK_DIR`, `BACKUP_DIR`, and the audit log. Keep backups outsid
 ### Manage networks
 
 Open **Networks → Add network** to set the display name, template key, and
-optional default connection name and device name. Use
-`{{ networks.storage.device_name }}` for the configured device name or,
-when it is blank, the host’s mapped interface name.
-`{{ networks.storage.interface }}` always returns the mapped interface name. A template key such as `storage` is used
+optional default connection name. A template key such as `storage` is used
 in a reference such as `networks.storage.ipv4_address`. The CGI creates
 `NETWORKS_FILE` at the first save if it is missing. Give the CGI account
 permission to create and replace the file in its parent directory.

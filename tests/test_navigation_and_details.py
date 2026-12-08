@@ -1295,7 +1295,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     def add(name, key, connection="", address="", mask="", gateway=""):
         query = "action=network_change"
         fields = hidden(request(query), "csrf", "new_id", "delete")
-        fields.update(name=name, key=key, connection_name=connection, device_name="storage0" if key == "storage" else "", ipv4_network=address, ipv4_netmask=mask, ipv4_gateway=gateway)
+        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask, ipv4_gateway=gateway)
         assert confirm(query, preview(query, fields), fields).status == "303 See Other"
         return fields["new_id"]
 
@@ -1308,15 +1308,13 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     add("Public Fabric", "public_net", address="192.0.2.0", mask="24")
     network_query = "action=network_change"
     overlap = hidden(request(network_query), "csrf", "new_id", "delete")
-    overlap.update(name="Overlapping", key="overlapping", connection_name="", device_name="",
+    overlap.update(name="Overlapping", key="overlapping", connection_name="",
                    ipv4_network="192.0.2.128", ipv4_netmask="/25", ipv4_gateway="")
     assert b"overlaps network" in preview(network_query, overlap).body
     overlap["ipv4_network"] = "192.0.2.129"
     assert b"zero host bits" in preview(network_query, overlap).body
     overlap.update(ipv4_network="192.0.3.0", ipv4_gateway="192.0.4.1")
     assert b"IPv4 gateway must be usable" in preview(network_query, overlap).body
-    overlap.update(ipv4_gateway="", device_name="bad device")
-    assert b"Enter a valid device name" in preview(network_query, overlap).body
     listing = request("action=networks")
     assert b">Storage Fabric</a>" in listing.body
     assert request(f"action=network_view&id={network_id}").status == "200 OK"
@@ -1324,15 +1322,17 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert request("action=network_change", identity=viewer).status == "403 Forbidden"
 
     source = Path(config.templates_root) / "installer.ks"
-    source.write_text("# {{ networks.storage.interface }} → {{ networks.storage.device_name }}\n", encoding="utf-8")
+    source.write_text("# {{ networks.storage.interface }}\n", encoding="utf-8")
     template = {"id": "ks", "name": "Setup", "template_type": "kickstart", "content_path": str(source),
-                "optional_variables": ["networks.storage.interface", "networks.storage.device_name"], "network_ids": [network_id]}
+                "optional_variables": ["networks.storage.interface"], "network_ids": [network_id]}
     Path(config.templates_file).write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": [template]}))
     assert b'network_ids" value="' + network_id.encode() + b'" checked' in request("action=template_edit&id=ks").body
     form = request("action=host_create")
     assert b'<input type="checkbox" name="new_nic.network_keys" value="storage" data-templates="[&quot;ks&quot;]"' in form.body
     assert b'Storage Fabric <small>(192.168.20.0/24)</small>' in form.body
     assert b'name="new_nic.network_names"' not in form.body
+    assert b'name="new_nic.device_name"' in form.body
+    assert b'name="device_name"' not in request("action=network_change").body
     assert b"Other Fabric" not in form.body
     host_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', form.body)[1].decode()
     host_form = {**hidden(form, "csrf", "revision"), "hostname": "build.example", "description": "", "tags": "",
@@ -1342,6 +1342,9 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     submit = f"action=host_create_submit&id={host_id}"
     assert b"Network other is not allowed" in request(submit, host_form).body
     host_form["new_nic.network_keys"] = ["", "storage"]
+    host_form["new_nic.device_name"] = "bad device"
+    assert b"Interface eno2 has an invalid device_name" in request(submit, host_form).body
+    host_form["new_nic.device_name"] = "install0"
     host_form["new_nic.ipv4_netmask"] = "255.255.255.0"
     for invalid_address in ("192.168.21.2", "192.168.20.0", "192.168.20.255"):
         host_form["new_nic.ipv4_address"] = invalid_address
@@ -1353,6 +1356,14 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert request(submit, host_form).status == "303 See Other"
     host, = load_catalog(config.hosts_file)
     assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2"
+    assert host["interfaces"]["eno2"]["device_name"] == "install0"
+    device_template = {"optional_variables": ["networks", "interfaces", "provisioning_device_name"]}
+    device_source = "{{ networks.storage.device_name }} {{ interfaces.eno2.device_name }} {{ provisioning_device_name }}"
+    assert provmanager._render_template_preview(device_source, host, device_template, 1024) == "install0 install0 install0"
+    assert provmanager._render_template_preview(
+        device_source, {**host, "interfaces": {"eno2": {"connection_name": "Storage eno2"}}}, device_template, 1024
+    ) == "eno2 eno2 eno2"
+    assert b'name="new_nic.device_name" value="install0"' in request(f"action=host_clone&id={host_id}").body
     assert host["interfaces"]["eno2"]["ipv4_netmask"] == "255.255.255.0"
     assert host["interfaces"]["eno2"]["ipv4_gateway"] == "192.168.20.1"
     assert form.body.count("Leave blank to use the selected network’s default".encode()) == 3
@@ -1370,9 +1381,6 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert interface["ipv4_netmask"] == "255.255.255.0"
         assert interface["ipv4_gateway"] == (gateway or "192.168.20.1")
     assert host["network_interfaces"] == {"storage": "eno2"}
-    rendered = request(f"action=template_preview&template_id=ks&host_id={host_id}")
-    assert "eno2 → storage0".encode() in rendered.body
-    assert "eno2 → eno2" in provmanager._render_template_preview(source.read_text(), host, template, 1024)
 
     edit_form = request(f"action=host_edit&id={host_id}")
     clone_form = request(f"action=host_clone&id={host_id}")
@@ -1398,7 +1406,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert b"A host still uses this network" in preview(rename, delete).body
     editor = replace(admin, username="editor")
     fields = hidden(request(rename, identity=editor), "csrf", "new_id", "delete")
-    fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }}", device_name="storage0",
+    fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }}",
                   ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="")
     before = Path(config.networks_file).read_bytes()
     assert b"is not usable on network storage" in preview(rename, fields, editor).body
@@ -1420,7 +1428,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert all(path.read_bytes() == old for path, old in protected.items())
     assert confirm(rename, reviewed, fields, editor).status == "303 See Other"
     assert b"networks.new_storage.interface" in source.read_bytes()
-    assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface", "networks.new_storage.device_name"]
+    assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface"]
     assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"new_storage": "eno2"}
     edited = load_catalog(config.networks_file)[0]
     assert edited["id"] == network_id
