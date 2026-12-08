@@ -6847,6 +6847,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             new_fields.append(network_picker(prefix, nic.get("network_keys", nic.get("network_names", ""))))
             checked = " checked" if nic.get("provisioning") else ""
             new_fields.append(f'<label><input type="checkbox" name="{prefix}provisioning" value="yes"{checked}> Use as provisioning interface</label>')
+            new_fields.append('<button type="button" class="remove-nic-row" hidden>Remove interface</button>')
             nic_rows.append(f'<fieldset data-index="{index}"><legend>New interface</legend>{"".join(new_fields)}</fieldset>')
         open_details = " open" if creating or any(any(nic.values()) for nic in new_nics.values()) else ""
         selectors.append(
@@ -6859,6 +6860,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
               const button = document.getElementById("add-nic-row");
               let index = Math.max(...Array.from(rows.children, row => Number(row.dataset.index)));
               button.hidden = false;
+              for (const remove of rows.querySelectorAll(".remove-nic-row")) remove.hidden = false;
+              // Keep a detached row to clone even after all visible rows are removed.
+              const rowTemplate = rows.firstElementChild.cloneNode(true);
               function refreshNetworks() {
                 const template = document.getElementById("kickstart_template_id");
                 const groups = Array.from(document.querySelectorAll(".interface-networks"));
@@ -6908,8 +6912,16 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
               rows.addEventListener("input", event => {
                 if (event.target.matches('input[name$=".name"]')) refreshNetworks();
               });
+              rows.addEventListener("click", event => {
+                if (!event.target.matches(".remove-nic-row")) return;
+                const row = event.target.closest("fieldset[data-index]");
+                const next = row.nextElementSibling || row.previousElementSibling;
+                row.remove();
+                refreshNetworks();
+                (next?.querySelector("input") || button).focus();
+              });
               button.addEventListener("click", () => {
-                const row = rows.firstElementChild.cloneNode(true);
+                const row = rowTemplate.cloneNode(true);
                 row.dataset.index = String(++index);
                 for (const input of row.querySelectorAll("input")) {
                   const field = input.name.split(".").pop();
@@ -7137,7 +7149,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 new_interfaces = []
                 new_provisioning = []
                 for index, nic in sorted(new_nics.items()):
-                    if not any(nic.values()) and not (creating and index == 0):
+                    if not any(nic.values()):
                         continue
                     name = nic.get("name", "")
                     if not INTERFACE_NAME_PATTERN.fullmatch(name) or not nic.get("mac_address"):
@@ -7168,6 +7180,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 if new_provisioning:
                     changes["provisioning_interface"] = new_provisioning[0]
                 elif creating:
+                    if not new_interfaces:
+                        raise CatalogError("Add at least one interface to save this host.")
                     changes["provisioning_interface"] = new_interfaces[0][0]
                 if aliases or changes["provisioning_interface"] or any(
                     "network_keys" in edits or "network_names" in edits for edits in interface_edits.values()

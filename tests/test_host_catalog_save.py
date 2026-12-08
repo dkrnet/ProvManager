@@ -289,6 +289,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     hosts_list = request("hosts").body
     assert b'</table><div class="list-summary"><a href="?action=host_create">Add host</a><form class="pagination"' in hosts_list
     assert b'id="add-nic-row"' in create_form.body
+    assert b'class="remove-nic-row" hidden>Remove interface</button>' in create_form.body
     new_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', create_form.body)[1].decode()
     create_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', create_form.body)[1].decode()
     create_fields = {
@@ -300,6 +301,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "new_nic.1.name": "eno2", "new_nic.1.mac_address": "02:00:00:00:00:05",
         "new_nic.1.provisioning": "yes",
     }
+    no_interfaces = {key: value for key, value in create_fields.items() if not key.startswith("new_nic.")}
+    rejected = request("host_create_submit", "POST", urlencode(no_interfaces).encode(), record_id=new_id)
+    assert rejected.status.startswith("400")
+    assert b"Add at least one interface" in rejected.body
     create_body = urlencode(create_fields).encode()
     assert request("host_update", "POST", create_body, record_id=new_id).status.startswith("403")
     result = request("host_create_submit", "POST", create_body, record_id=new_id)

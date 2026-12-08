@@ -340,6 +340,7 @@ All pages described below shall share the presentation, authorization, error, ca
 ## Edit Host — `action=host_edit` / `action=host_update`
 
 - GET prepopulates the same logical fields as Create Host and includes the record revision.
+- Add, Edit, and Clone Host allow removal of unsaved interface rows without clearing other form values. A new host must still have at least one interface.
 - POST shall validate the record and its current revision under lock, preserve immutable ID/creator, update edit metadata, and log changed field names with safe old/new values where permitted.
 - A hostname change shall preserve references using the immutable ID and shall flag generated artifacts that need regeneration.
 - Changing installer, template, roles, MAC, or IP shall mark existing generated output stale, not silently deploy it.
