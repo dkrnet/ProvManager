@@ -6898,7 +6898,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     value = edits.get(field, stored)
                     escaped_value = html.escape(str(value) if value is not None else "", quote=True)
                     inputs.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{escaped_value}">')
-                inputs.append(vlan_default_checkbox(f"nic.{name}.", edits))
+                    if field == "vlan_id":
+                        inputs.append(vlan_default_checkbox(f"nic.{name}.", edits))
                 inputs.append(network_picker(f"nic.{name}.", edits.get("network_keys", edits.get("network_names", network_names)), name))
                 checked = " checked" if name in removed_nics else ""
                 inputs.append(f'<label><input type="checkbox" name="remove_nic" value="{html.escape(name, quote=True)}"{checked}> Remove this interface on save</label>')
@@ -6936,7 +6937,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 value = html.escape(nic.get(field, ""), quote=True)
                 required = " required" if creating and (index == 0 or nic.get("interface_key") or nic.get("device_name")) and field in ("device_name", "mac_address") else ""
                 new_fields.append(f'<label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}"{required}>')
-            new_fields.append(vlan_default_checkbox(prefix, nic))
+                if field == "vlan_id":
+                    new_fields.append(vlan_default_checkbox(prefix, nic))
             new_fields.append(network_picker(prefix, nic.get("network_keys", nic.get("network_names", ""))))
             checked = " checked" if nic.get("provisioning") else ""
             new_fields.append(f'<label><input type="checkbox" name="{prefix}provisioning" value="yes"{checked}> Use as provisioning interface</label>')

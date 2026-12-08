@@ -1335,6 +1335,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert b'Storage Fabric <small>(192.168.20.0/24)</small>' in form.body
     assert b'name="new_nic.network_names"' not in form.body
     assert b'name="new_nic.device_name"' in form.body
+    assert re.search(rb'name="new_nic.vlan_id"[^>]*><label><input type="checkbox" name="new_nic.use_network_vlan"', form.body)
     assert b'name="device_name"' not in request("action=network_change").body
     assert b"Other Fabric" not in form.body
     host_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', form.body)[1].decode()
@@ -1394,6 +1395,9 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert form.body.count("Leave blank to use the selected network’s default".encode()) == 4
     for connection, expected in (("{{ interface_name }} on {{ device_name }}", "Storage uplink on install1"), ("", "Storage eno2np0.30 install1")):
         editor_form = request(f"action=host_edit&id={host_id}")
+        prefix = rb"nic\.eno2np0\.30\."
+        assert re.search(rb'name="' + prefix + rb'vlan_id"[^>]*><label><input type="checkbox" name="' +
+                         prefix + rb'use_network_vlan"', editor_form.body)
         edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
         edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
                            provisioning_interface="eno2np0.30")
