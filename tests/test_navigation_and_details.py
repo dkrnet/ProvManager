@@ -519,6 +519,8 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
         {"id": "b", "provisioning_state": "staged"},
         {"id": "c", "provisioning_state": "ready", "enabled": False},
         {"id": "d", "provisioning_state": "staged"},
+        {"id": "e", "provisioning_state": "retired", "enabled": False},
+        {"id": "f", "provisioning_state": "failed"},
     ]
     findings = [
         Finding("error", "d", message, catalog="hosts", record_id="d")
@@ -532,10 +534,10 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
     assert response.status == "200 OK"
     readiness = response.body.split(b'<table aria-label="Host readiness">')[1].split(b"</table>")[0]
     assert re.findall(rb'<th scope="col">([^<]+)</th>', readiness) == [
-        b"Total hosts", b"Unconfigured", b"Ready", b"Staged", b"Provisioning",
-        b"Completed", b"Failed", b"Disabled", b"Retired", b"Has errors",
+        b"Total hosts", b"Unconfigured", b"Ready", b"Disabled", b"Retired", b"Has errors",
     ]
-    assert re.findall(rb"<td>([^<]+)</td>", readiness) == [b"4", b"0", b"1", b"1", b"0", b"0", b"0", b"1", b"0", b"1"]
+    assert re.findall(rb"<td>([^<]+)</td>", readiness) == [b"6", b"0", b"2", b"1", b"1", b"1"]
+    assert b"Outside the current provisioning workflow: Failed (1)." in response.body
     assert b'action=validate&amp;catalog=hosts">Has errors</a>' in response.body
     assert b'action=validate&amp;catalog=templates">Valid</a>' in response.body
     validation = _dispatch("action=validate&catalog=hosts", admin, config)

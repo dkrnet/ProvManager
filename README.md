@@ -324,8 +324,9 @@ Other users land on **Hosts**.
 
 **Operations** puts items that need attention at the top. **Catalog validation**
 shows each catalog's status and links to its findings. **Host readiness**
-counts hosts by provisioning state, with separate counts for disabled hosts
-and hosts with validation errors.
+shows counts for Unconfigured, Ready, Disabled, Retired, and Has errors.
+Enabled hosts recorded as Staged count as Ready when they pass validation.
+Hosts recorded in execution states appear in a separate note when present.
 
 With Apply permission, **Shared Configurations** compares DHCP reservations and the
 full Ansible inventory on disk with the output ProvManager would publish.

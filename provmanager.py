@@ -2154,14 +2154,21 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
                 state = "has errors"
             elif state != "retired" and host.get("enabled", True) is False:
                 state = "disabled"
+            elif state == "staged":
+                state = "ready"
             counts[state] += 1
+        categories = ("unconfigured", "ready", "disabled", "retired", "has errors")
         readiness = _operations_summary_table("Host readiness", [
             ("Total hosts", len(hosts)),
-            *((state.capitalize(), counts[state]) for state in HOST_PROVISIONING_STATES),
-            ("Has errors", counts["has errors"]),
+            *((state.capitalize(), counts[state]) for state in categories),
         ])
-        if counts["failed"]:
-            attention.append(f'<a href="#host-readiness">Hosts in Failed state ({counts["failed"]})</a>')
+        other = [(state, counts[state]) for state in HOST_PROVISIONING_STATES
+                 if state not in categories and counts[state]]
+        if other:
+            total = sum(count for _, count in other)
+            breakdown = ", ".join(f"{state.capitalize()} ({count})" for state, count in other)
+            readiness += f'<p class="summary-text">Outside the current provisioning workflow: {breakdown}.</p>'
+            attention.append(f'<a href="#host-readiness">Hosts outside the current provisioning workflow ({total})</a>')
     sections.append('<h2 id="host-readiness">Host readiness</h2>' + readiness)
 
     shared_links = []
