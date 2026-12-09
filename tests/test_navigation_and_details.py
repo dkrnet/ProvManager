@@ -139,8 +139,8 @@ def test_settings_edit_only_updates_allowlisted_values(tmp_path: Path) -> None:
 def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     log = tmp_path / "audit.log"
     events = [
-        {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "checkpoint_apply",
-         "target_ids": ["checkpoint-host"], "outcome": "rolled_back", "summary": "secret details"},
+        {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "snapshot_apply",
+         "target_ids": ["snapshot-host"], "outcome": "rolled_back", "summary": "secret details"},
         {"timestamp": "2026-11-28T12:00:00+00:00", "actor": "old-admin", "action": "host_update",
          "target_ids": ["host-a"], "outcome": "saved", "summary": "ignored"},
         {"timestamp": "2026-11-30T15:30:00Z", "actor": "<editor>", "action": "role_update",
@@ -168,15 +168,15 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert b'<div class="list-summary"><span>3 matching audit event(s)</span><form class="pagination"' in result.body
     assert b'</form></div><table>' in result.body
     page_two = _dispatch("action=audit&page=2", auditor, config)
-    assert b"checkpoint-host" in page_two.body and b"secret details" not in page_two.body
+    assert b"snapshot-host" in page_two.body and b"secret details" not in page_two.body
     assert page_two.body.count(b'<option value="2" selected>2</option>') == 2
     assert b"Host host-a" in _dispatch("action=audit&page=3", auditor, config).body
     filtered = _dispatch(
-        "action=audit&from=2026-11-30&actor=admin&resource=checkpoint-host&event=checkpoint_apply&outcome=any_failure",
+        "action=audit&from=2026-11-30&actor=admin&resource=snapshot-host&event=snapshot_apply&outcome=any_failure",
         auditor, config,
     )
     assert b"1 matching audit event" in filtered.body and b"Rolled back" in filtered.body
-    assert filtered.body.count(b'<input type="hidden" name="resource" value="checkpoint-host">') == 2
+    assert filtered.body.count(b'<input type="hidden" name="resource" value="snapshot-host">') == 2
     assert _dispatch("action=audit&from=2026-12-01&to=2026-11-30", auditor, config).status.startswith("400")
     assert log.read_bytes() == original
 
@@ -542,7 +542,7 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
     assert validation.status == "200 OK" and b"Invalid address" in validation.body
     user_page = _dispatch("action=operations", user, config)
     assert user_page.status == "200 OK" and b"DHCP reservations" in user_page.body
-    assert b'id="checkpoint-activity"' not in user_page.body
+    assert b'id="snapshot-activity"' not in user_page.body
     assert _dispatch("action=operations", viewer, config).status == "403 Forbidden"
     post = dispatch({"QUERY_STRING": "action=operations", "REMOTE_USER": admin.username, "REQUEST_METHOD": "POST"},
                     config=config, identity_resolver=lambda username, active: admin)
@@ -917,7 +917,7 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     assert b"without traversal or symlink redirection" in request("boot_publish").body
 
 
-def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeypatch) -> None:
+def test_host_snapshots_save_clone_apply_and_roll_back(tmp_path: Path, monkeypatch) -> None:
     directories = {name: tmp_path / name for name in ("efi", "kickstart", "ansible", "locks", "backups", "generated", "template-sources")}
     for directory in directories.values():
         directory.mkdir()
@@ -949,13 +949,13 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
             {"id": "ks", "template_type": "kickstart", "content_path": str(kickstart)},
         ],
     }
-    def snapshot(active, host_payload=None):
+    def catalog_snapshot(active, host_payload=None):
         if host_payload is None:
             return catalogs, []
         host_records = provmanager._parse_catalog_document(host_payload)["records"]
         return {**catalogs, "hosts": host_records}, []
 
-    monkeypatch.setattr("provmanager._validated_catalog_snapshot", snapshot)
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", catalog_snapshot)
     admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
 
     def request(action, method="GET", body=b"", identity=admin):
@@ -995,56 +995,56 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     other = {"id": "other", "hostname": "other.example", "provisioning_state": "ready", "provisioning_interface": "eno1",
              "interfaces": {"eno1": {"mac_address": "02:00:00:00:00:02", "ipv4_address": "192.0.2.11"}}}
     catalogs["hosts"].append(other)
-    preview_action = "action=host_view&id=h&checkpoint_preview=1"
-    checkpoint_action = "action=checkpoint_save&id=h"
+    preview_action = "action=host_view&id=h&snapshot_preview=1"
+    snapshot_action = "action=snapshot_save&id=h"
     live = {path: path.read_bytes() for path in (boot_target, kickstart_target, dhcp, inventory)}
     protected = {Path(config.hosts_file): Path(config.hosts_file).read_bytes(), **live}
     audit_before = audit.read_bytes()
     preview = request(preview_action)
     assert b"host build.example {" in preview.body and b"builders:" in preview.body
     assert b'<a href="?action=host_view&amp;id=h">Cancel</a>' in preview.body
-    assert b">Create checkpoint</a>" in request("action=host_view&id=h").body
+    assert b">Create snapshot</a>" in request("action=host_view&id=h").body
     assert b"other.example" not in preview.body
     assert re.search('Retire host</a> · <a href="[^"]+">Validate host</a></p>'.encode(), preview.body)
     viewer_preview = request(preview_action, identity=viewer).body
     assert b">Validate host</a>" in viewer_preview
     assert b">Retire host</a>" not in viewer_preview
-    assert b"Save checkpoint" not in viewer_preview
+    assert b"Save snapshot" not in viewer_preview
     assert audit.read_bytes() == audit_before
 
-    def checkpoint_form(page, name):
+    def snapshot_form(page, name):
         token = re.search(rb'name="csrf" value="([0-9a-f]+)"', page.body)[1].decode()
         return urlencode({"csrf": token, "name": name, "description": "Known <good> settings"}).encode()
 
-    form = checkpoint_form(preview, "Baseline")
-    assert request(checkpoint_action).status == "405 Method Not Allowed"
-    assert request(checkpoint_action, "POST", form, viewer).status == "403 Forbidden"
+    form = snapshot_form(preview, "Baseline")
+    assert request(snapshot_action).status == "405 Method Not Allowed"
+    assert request(snapshot_action, "POST", form, viewer).status == "403 Forbidden"
     host["inventory_groups"] = ["changed"]
-    assert request(checkpoint_action, "POST", form).status == "409 Conflict"
-    assert not list(directories["generated"].glob("checkpoint-*"))
+    assert request(snapshot_action, "POST", form).status == "409 Conflict"
+    assert not list(directories["generated"].glob("snapshot-*"))
     host["inventory_groups"] = ["builders"]
-    saved = request(checkpoint_action, "POST", form)
+    saved = request(snapshot_action, "POST", form)
     assert saved.status == "303 See Other"
     assert all(path.read_bytes() == content for path, content in protected.items())
-    checkpoint, = directories["generated"].glob("checkpoint-*.json")
-    assert checkpoint.stat().st_mode & 0o777 == 0o600
-    assert audit.read_bytes().count(b'"action": "checkpoint_save"') == 2
+    snapshot, = directories["generated"].glob("snapshot-*.json")
+    assert snapshot.stat().st_mode & 0o777 == 0o600
+    assert audit.read_bytes().count(b'"action": "snapshot_save"') == 2
 
     host["inventory_groups"] = ["changed"]
     destination = dict(saved.headers)["Location"]
-    assert destination == "?action=host_view&id=h&result=checkpoint_saved#configuration-checkpoints"
+    assert destination == "?action=host_view&id=h&result=snapshot_saved#configuration-snapshots"
     host_detail = request(destination[1:].split("#")[0]).body
-    assert b"Checkpoint saved." in host_detail and b"Checkpoint history" in host_detail
+    assert b"Snapshot saved." in host_detail and b"Snapshot history" in host_detail
     assert b">Baseline</a>" in host_detail and b"Saved host settings" not in host_detail
-    revision = json.loads(checkpoint.read_bytes())["revision"]
-    location = f"action=host_view&id=h&checkpoint={revision}"
-    reviewed_checkpoint = request(location)
-    assert b"Known &lt;good&gt; settings" in reviewed_checkpoint.body
-    assert b"builders:" in reviewed_checkpoint.body and b"changed:" not in reviewed_checkpoint.body
-    assert b"The checkpoint is unavailable." in request(location.replace("id=h&", "id=other&")).body
-    assert b">Preview restore</a>" in reviewed_checkpoint.body
-    restore_query = location + "&checkpoint_restore=1"
-    checkpoint_before = checkpoint.read_bytes()
+    revision = json.loads(snapshot.read_bytes())["revision"]
+    location = f"action=host_view&id=h&snapshot={revision}"
+    reviewed_snapshot = request(location)
+    assert b"Known &lt;good&gt; settings" in reviewed_snapshot.body
+    assert b"builders:" in reviewed_snapshot.body and b"changed:" not in reviewed_snapshot.body
+    assert b"The snapshot is unavailable." in request(location.replace("id=h&", "id=other&")).body
+    assert b">Preview restore</a>" in reviewed_snapshot.body
+    restore_query = location + "&snapshot_restore=1"
+    snapshot_before = snapshot.read_bytes()
     audit_after_save = audit.read_bytes()
     other["inventory_groups"] = ["other_group"]
     def write_hosts():
@@ -1067,7 +1067,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert b"Provisioning IPV4 address 192.0.2.10 is used by other.example (other)." in conflict
     assert b"Provisioning MAC address 02:00:00:00:00:01 is used by other.example (other)." in conflict
     assert b"Proposed DHCP reservations" not in conflict
-    assert checkpoint.read_bytes() == checkpoint_before
+    assert snapshot.read_bytes() == snapshot_before
     assert audit.read_bytes() == audit_after_save
     assert all(path.read_bytes() == content for path, content in protected.items())
 
@@ -1077,11 +1077,11 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     boot_target.write_bytes(b"# newer live boot configuration\n")
     backup_inputs = {path: path.read_bytes() for path in protected}
     boot.write_text("# A newer template\n", encoding="utf-8")
-    restore_submit = location.replace("action=host_view", "action=checkpoint_apply", 1)
+    restore_submit = location.replace("action=host_view", "action=snapshot_apply", 1)
 
     def restore_form():
         preview = request(restore_query).body
-        assert b">Apply checkpoint</button>" in preview
+        assert b">Apply snapshot</button>" in preview
         token = re.search(rb'name="csrf" value="([0-9a-f]+)"', preview)[1].decode()
         return urlencode({"csrf": token}).encode()
 
@@ -1097,7 +1097,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
         assert request(restore_submit, "POST", restore_form()).status == "400 Bad Request"
     assert all(path.read_bytes() == data for path, data in backup_inputs.items())
 
-    restore_pending = directories["generated"] / provmanager.CHECKPOINT_PENDING
+    restore_pending = directories["generated"] / provmanager.SNAPSHOT_PENDING
     with monkeypatch.context() as patch:
         def interrupt_host_catalog(target, label, original, content, mode):
             if target == config.hosts_file:
@@ -1109,7 +1109,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
             request(restore_submit, "POST", restore_form())
     marker = json.loads(restore_pending.read_bytes())
     assert any(item["target"] == config.hosts_file for item in marker["files"])
-    assert b"Checkpoint restore needs recovery review" in request("action=operations").body
+    assert b"Snapshot restore needs recovery review" in request("action=operations").body
     for path, data in backup_inputs.items():
         path.write_bytes(data)
     restore_pending.unlink()
@@ -1129,39 +1129,39 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     result = request(restore_submit, "POST", restore_form())
     assert result.status == "303 See Other"
     applied_location = dict(result.headers)["Location"].split("#")[0][1:]
-    assert b"Checkpoint applied." in request(applied_location).body
+    assert b"Snapshot applied." in request(applied_location).body
     restored_hosts = provmanager.load_catalog(config.hosts_file)
     assert restored_hosts[0]["inventory_groups"] == ["builders"]
     assert restored_hosts[1] == other
     assert b"other_group:" in inventory.read_bytes() and b"builders:" in inventory.read_bytes()
     assert b"host other.example {" in dhcp.read_bytes()
     assert boot_target.read_bytes() == expected_boot
-    assert b"The host and all outputs already match this checkpoint." in request(restore_query).body
+    assert b"The host and all outputs already match this snapshot." in request(restore_query).body
     operations = request("action=operations").body
     assert b"Needs publishing" in operations and b"Review UEFI boot publishing" in operations
 
-    assert checkpoint.read_bytes() == checkpoint_before
+    assert snapshot.read_bytes() == snapshot_before
     assert not restore_pending.exists()
     operations = request("action=operations").body
-    assert b"Recent checkpoint activity" in operations and b">Baseline</a>" in operations
+    assert b"Recent snapshot activity" in operations and b">Baseline</a>" in operations
     assert b"Start a deployment" not in operations
     assert b"Deployment history" not in operations
 
     write_hosts()
     assert request(restore_submit, "POST", restore_form()).status == "303 See Other"
-    assert checkpoint.read_bytes() == checkpoint_before
+    assert snapshot.read_bytes() == snapshot_before
 
-    assert b">Clone checkpoint</a>" in request(applied_location).body
-    revise_link = applied_location + "&checkpoint_revise=1"
+    assert b">Clone snapshot</a>" in request(applied_location).body
+    revise_link = applied_location + "&snapshot_revise=1"
     editor = request(revise_link).body
     assert b">Preview cloned configuration</button>" in editor
     draft_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', editor)[1].decode()
-    original = json.loads(checkpoint_before)
+    original = json.loads(snapshot_before)
     source = original["revision"]
-    cancel_query = f"action=host_view&id=h&checkpoint={source}"
-    cancel_link = f'href="?{cancel_query.replace("&", "&amp;")}#configuration-checkpoints">Cancel</a>'.encode()
+    cancel_query = f"action=host_view&id=h&snapshot={source}"
+    cancel_link = f'href="?{cancel_query.replace("&", "&amp;")}#configuration-snapshots">Cancel</a>'.encode()
     assert cancel_link in editor
-    revise_submit = checkpoint_action + "&source=" + source
+    revise_submit = snapshot_action + "&source=" + source
     settings = provmanager.yaml.safe_load(original["settings"])
     settings["interfaces"]["eno1"]["ipv4_address"] = "192.0.2.11"
     fields = {"csrf": draft_token, "settings": provmanager.yaml.safe_dump(settings),
@@ -1171,18 +1171,18 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert denied.status == "403 Forbidden"
     conflicting = request(revise_submit, "POST", urlencode(fields).encode()).body
     assert b"Provisioning IPV4 address 192.0.2.11 is used by other.example" in conflicting
-    assert b">Save as new checkpoint</button>" not in conflicting
+    assert b">Save as new snapshot</button>" not in conflicting
     settings["interfaces"]["eno1"]["ipv4_address"] = "192.0.2.12"
     fields["settings"] = provmanager.yaml.safe_dump(settings)
     preview = request(revise_submit, "POST", urlencode(fields).encode()).body
     assert b"fixed-address 192.0.2.12;" in preview
-    assert b">Save as new checkpoint</button> " + b"<a " + cancel_link in preview
+    assert b">Save as new snapshot</button> " + b"<a " + cancel_link in preview
     cancelled = request(cancel_query).body
-    assert b">Clone checkpoint</a>" in cancelled
+    assert b">Clone snapshot</a>" in cancelled
     assert b">Preview cloned configuration</button>" not in cancelled
     fields["intent"] = "save"
     fields["csrf"] = re.search(rb'<textarea hidden name="csrf">([0-9a-f]+)</textarea>', preview)[1].decode()
-    assert len(list(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))) == 1
+    assert len(list(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json"))) == 1
     previous_template = boot.read_bytes()
     boot.write_bytes(b"# Source changed since draft preview\n")
     assert request(revise_submit, "POST", urlencode(fields).encode()).status == "409 Conflict"
@@ -1191,51 +1191,51 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert revised.status == "303 See Other"
     assert dict(revised.headers)["Location"] == destination
     revised_history = request(destination[1:].split("#")[0]).body
-    revised_query = re.search(rb'href="\?([^"]+#configuration-checkpoints)">Alternate address</a>', revised_history)[1]
+    revised_query = re.search(rb'href="\?([^"]+#configuration-snapshots)">Alternate address</a>', revised_history)[1]
     revised_page = request(revised_query.decode().replace("&amp;", "&").split("#")[0]).body
-    assert b"Source checkpoint" in revised_page and b"fixed-address 192.0.2.12;" in revised_page
-    assert checkpoint.read_bytes() == checkpoint_before
+    assert b"Source snapshot" in revised_page and b"fixed-address 192.0.2.12;" in revised_page
+    assert snapshot.read_bytes() == snapshot_before
     assert all(path.read_bytes() == content for path, content in before_revise.items())
 
     def snapshot_current(active, host_payload=None):
-        return snapshot(active, host_payload if host_payload is not None else Path(config.hosts_file).read_bytes())
+        return catalog_snapshot(active, host_payload if host_payload is not None else Path(config.hosts_file).read_bytes())
 
     monkeypatch.setattr(provmanager, "_validated_catalog_snapshot", snapshot_current)
     edit = request("action=host_edit&id=h").body
-    assert b'for="checkpoint-before-name">Checkpoint name' in edit
-    assert b'name="checkpoint_name" maxlength="120" value=""' in edit
+    assert b'for="snapshot-before-name">Snapshot name' in edit
+    assert b'name="snapshot_name" maxlength="120" value=""' in edit
     edit_fields = {
         key: re.search(fr'name="{key}" value="([0-9a-f]+)"'.encode(), edit)[1].decode()
-        for key in ("revision", "csrf", "checkpoint_before")
+        for key in ("revision", "csrf", "snapshot_before")
     }
     edit_fields.update(hostname="build.example", description="After the edit", tags="", variables="",
                        enabled="true", provisioning_state="ready", provisioning_interface="eno1",
-                       checkpoint_name="Before changing the build",
+                       snapshot_name="Before changing the build",
                        installer_id="i", kickstart_template_id="ks", boot_template_id="boot")
     host_path = Path(config.hosts_file)
     original_host = provmanager.load_catalog(config.hosts_file)[0]
     original_payload = host_path.read_bytes()
-    previous_files = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))
-    blank_edit = {**edit_fields, "checkpoint_name": ""}
+    previous_files = set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json"))
+    blank_edit = {**edit_fields, "snapshot_name": ""}
     assert request("action=host_update&id=h", "POST", urlencode(blank_edit).encode()).status == "303 See Other"
-    assert set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) == previous_files
+    assert set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json")) == previous_files
     assert provmanager.load_catalog(config.hosts_file)[0]["description"] == "After the edit"
     host_path.write_bytes(original_payload)
-    missing_choice = {key: value for key, value in edit_fields.items() if key != "checkpoint_before"}
+    missing_choice = {key: value for key, value in edit_fields.items() if key != "snapshot_before"}
     assert request("action=host_update&id=h", "POST", urlencode(missing_choice).encode()).status == "400 Bad Request"
     assert host_path.read_bytes() == original_payload
     with monkeypatch.context() as patch:
-        def fail_checkpoint(target, label, original, content, mode):
-            if label == "checkpoint":
+        def fail_snapshot(target, label, original, content, mode):
+            if label == "snapshot":
                 raise OSError(EACCES, "Permission denied", target)
             return install(target, label, original, content, mode)
-        patch.setattr(provmanager, "_install_managed_file", fail_checkpoint)
+        patch.setattr(provmanager, "_install_managed_file", fail_snapshot)
         failed = request("action=host_update&id=h", "POST", urlencode(edit_fields).encode())
     assert failed.status == "500 Internal Server Error"
     assert host_path.read_bytes() == original_payload
     saved_edit = request("action=host_update&id=h", "POST", urlencode(edit_fields).encode())
     assert saved_edit.status == "303 See Other"
-    pre_edit, = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) - previous_files
+    pre_edit, = set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json")) - previous_files
     saved_before = json.loads(pre_edit.read_bytes())
     assert saved_before["name"] == "Before changing the build"
     assert provmanager.yaml.safe_load(saved_before["settings"]) == original_host
@@ -1243,17 +1243,17 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert all(path.read_bytes() == content for path, content in before_revise.items() if path != host_path)
     host_path.write_bytes(original_payload)
     covered_edit = request("action=host_edit&id=h").body
-    assert b'name="checkpoint_name" maxlength="120" value=""' in covered_edit
-    files_after_save = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))
-    blank_name = {**missing_choice, "checkpoint_name": " "}
+    assert b'name="snapshot_name" maxlength="120" value=""' in covered_edit
+    files_after_save = set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json"))
+    blank_name = {**missing_choice, "snapshot_name": " "}
     covered_response = request("action=host_update&id=h", "POST", urlencode(blank_name).encode())
     assert covered_response.status == "303 See Other"
-    assert set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) == files_after_save
+    assert set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json")) == files_after_save
     revision = saved_before["revision"]
-    rename_query = f"action=checkpoint_rename&id=h&checkpoint={revision}"
-    detail_query = f"action=host_view&id=h&checkpoint={revision}"
-    restore_query = detail_query + "&checkpoint_restore=1"
-    assert b">Rename checkpoint</a>" in request(detail_query).body
+    rename_query = f"action=snapshot_rename&id=h&snapshot={revision}"
+    detail_query = f"action=host_view&id=h&snapshot={revision}"
+    restore_query = detail_query + "&snapshot_restore=1"
+    assert b">Rename snapshot</a>" in request(detail_query).body
     assert request(rename_query, identity=viewer).status == "403 Forbidden"
     form = request(rename_query)
     assert b'value="Before changing the build"' in form.body
@@ -1268,7 +1268,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert all(path.read_bytes() == content for path, content in before_rename.items())
     assert b"Known &lt;good&gt; build</a>" in request(detail_query).body
     assert request(rename_query, "POST", rename_form).status == "409 Conflict"
-    assert request(f"action=checkpoint_apply&id=h&checkpoint={revision}", "POST",
+    assert request(f"action=snapshot_apply&id=h&snapshot={revision}", "POST",
                    urlencode({"csrf": restore_token}).encode()).status == "303 See Other"
 
 
@@ -1492,11 +1492,11 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert provmanager._is_utc_timestamp(edited["updated_at"])
     assert edited["updated_at"] > created["updated_at"]
     assert load_catalog(config.networks_file)[1]["updated_by"] == "admin"
-    settings = provmanager._checkpoint_settings(host)
-    checkpoint = {"settings": settings, "network_keys": {"storage": network_id}}
-    remapped = provmanager.yaml.safe_load(provmanager._checkpoint_settings_with_current_networks(config, checkpoint))
+    settings = provmanager._snapshot_settings(host)
+    snapshot = {"settings": settings, "network_keys": {"storage": network_id}}
+    remapped = provmanager.yaml.safe_load(provmanager._snapshot_settings_with_current_networks(config, snapshot))
     assert remapped["network_interfaces"] == {"new_storage": "eno2np0.30"}
-    assert checkpoint["settings"] == settings
+    assert snapshot["settings"] == settings
     assert b"Storage Network" in request(f"action=network_view&id={network_id}").body
     unused = f"action=network_change&id={other_network_id}"
     delete = hidden(request(unused + "&delete=1"), "csrf", "new_id", "delete", *provmanager.NETWORK_FORM_FIELDS)
@@ -1688,7 +1688,7 @@ def test_rendered_template_preview_is_allowlisted_escaped_and_authorized(tmp_pat
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     query = "action=template_preview&host_id=host&template_id=setup"
     detail = _dispatch("action=host_view&id=host", viewer, config).body
-    assert b"Create checkpoint" in detail
+    assert b"Create snapshot" in detail
     assert b"action=template_preview" not in detail
     response = _dispatch(query, viewer, config)
     assert response.status == "200 OK"
@@ -1747,7 +1747,7 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     body = _dispatch("action=host_view&id=host", viewer, config).body
-    assert body.count(b">Create checkpoint</a>") == 1
+    assert body.count(b">Create snapshot</a>") == 1
     assert b"action=template_preview" not in body
     assert b"action=boot_kickstart_preview" not in body
     assert b"must select its template" not in body

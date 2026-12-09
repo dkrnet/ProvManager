@@ -138,9 +138,9 @@ ACTION_CAPABILITIES = {
     "template_source_edit": "catalogs_write",
     "template_source_update": "catalogs_write",
     "operations": "operations_read",
-    "checkpoint_save": "generate",
-    "checkpoint_rename": "generate",
-    "checkpoint_apply": "apply",
+    "snapshot_save": "generate",
+    "snapshot_rename": "generate",
+    "snapshot_apply": "apply",
     "preview": "preview",
     "dhcp_preview": "preview",
     "template_preview": "preview",
@@ -307,9 +307,9 @@ AUDIT_ACTIONS = {
     "template_create_submit": ("Template", "Template creation"),
     "template_update": ("Template", "Template edit"),
     "template_source_update": ("Template", "Template source edit"),
-    "checkpoint_save": ("Host", "Saved configuration checkpoint"),
-    "checkpoint_rename": ("Host", "Configuration checkpoint rename"),
-    "checkpoint_apply": ("Host", "Configuration checkpoint restore"),
+    "snapshot_save": ("Host", "Saved configuration snapshot"),
+    "snapshot_rename": ("Host", "Configuration snapshot rename"),
+    "snapshot_apply": ("Host", "Configuration snapshot restore"),
     "settings_update": ("Site configuration", "Settings edit"),
 }
 
@@ -2197,7 +2197,7 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
     elif shared_actions:
         sections.append('<h2 id="shared-configurations">Shared Configurations</h2>' + shared_actions)
     if can_apply:
-        sections.append(_operations_checkpoints(config, catalogs, attention))
+        sections.append(_operations_snapshots(config, catalogs, attention))
         publication, issues = _publication_dashboard(config, catalogs, findings, identity)
         if issues:
             attention.append(f'<a href="#published-host-files">Published host files needing attention ({issues})</a>')
@@ -4098,45 +4098,45 @@ def _inventory_status(config, catalogs, findings):
     return status, explanation
 
 
-def _operations_checkpoints(config, catalogs, attention):
-    activity = '<h2 id="checkpoint-activity">Recent checkpoint activity</h2>'
+def _operations_snapshots(config, catalogs, attention):
+    activity = '<h2 id="snapshot-activity">Recent snapshot activity</h2>'
     hosts = {host["id"]: host for host in catalogs["hosts"]}
     try:
-        root = _checkpoint_root(config)
-        pending = _checkpoint_pending(root)
-        recent = _checkpoint_activity(root)
+        root = _snapshot_root(config)
+        pending = _snapshot_pending(root)
+        recent = _snapshot_activity(root)
     except (CatalogError, OSError):
-        attention.append('<a href="#checkpoint-activity">Checkpoint restore status unavailable</a>')
-        activity += "<p>Checkpoint restore status is unavailable.</p>"
+        attention.append('<a href="#snapshot-activity">Snapshot restore status unavailable</a>')
+        activity += "<p>Snapshot restore status is unavailable.</p>"
     else:
         if pending:
-            attention.append('<a href="#checkpoint-recovery">Checkpoint restore needs recovery review</a>')
-            activity += '<details id="checkpoint-recovery" open><summary>Checkpoint recovery</summary>' + _checkpoint_recovery_notice(pending) + "</details>"
+            attention.append('<a href="#snapshot-recovery">Snapshot restore needs recovery review</a>')
+            activity += '<details id="snapshot-recovery" open><summary>Snapshot recovery</summary>' + _snapshot_recovery_notice(pending) + "</details>"
         rows = []
         for item in recent:
             host_id = item["host_id"]
             if host_id in hosts:
                 host = _record_link("hosts", hosts[host_id])
-                url = html.escape(urlencode({"action": "host_view", "id": host_id, "checkpoint": item["checkpoint"]}))
-                checkpoint = f'<a href="?{url}#configuration-checkpoints">{html.escape(item["name"])}</a>'
+                url = html.escape(urlencode({"action": "host_view", "id": host_id, "snapshot": item["snapshot"]}))
+                snapshot = f'<a href="?{url}#configuration-snapshots">{html.escape(item["name"])}</a>'
             else:
                 host = html.escape(host_id)
-                checkpoint = html.escape(item["name"])
+                snapshot = html.escape(item["name"])
             rows.append(
-                f'<tr><th scope="row">{checkpoint}</th><td>{host}</td><td>{html.escape(item["timestamp"])}</td>'
+                f'<tr><th scope="row">{snapshot}</th><td>{host}</td><td>{html.escape(item["timestamp"])}</td>'
                 f'<td>{html.escape(item["actor"])}</td></tr>'
             )
         if not rows:
-            rows.append('<tr><td colspan="4">No completed checkpoint restores recorded.</td></tr>')
+            rows.append('<tr><td colspan="4">No completed snapshot restores recorded.</td></tr>')
         activity += (
-            '<table><thead><tr><th scope="col">Checkpoint</th><th scope="col">Host</th>'
+            '<table><thead><tr><th scope="col">Snapshot</th><th scope="col">Host</th>'
             '<th scope="col">Applied (UTC)</th><th scope="col">Applied by</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table>'
         )
     return activity
 
 
-def _checkpoint_target_revision(target: str, label: str) -> dict:
+def _snapshot_target_revision(target: str, label: str) -> dict:
     with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
@@ -4151,7 +4151,7 @@ def _checkpoint_target_revision(target: str, label: str) -> dict:
 
 
 @dataclass(frozen=True)
-class CheckpointOutput:
+class SnapshotOutput:
     kind: str
     label: str
     target: Optional[str]
@@ -4163,7 +4163,7 @@ class CheckpointOutput:
     locator: Optional[str]
 
 
-def _checkpoint_output_plan(config, selected, catalogs, findings, *, saved_host_outputs) -> List[CheckpointOutput]:
+def _snapshot_output_plan(config, selected, catalogs, findings, *, saved_host_outputs) -> List[SnapshotOutput]:
     host_id = selected["id"]
     rows = []
     for kind, label, target, enabled in (
@@ -4187,7 +4187,7 @@ def _checkpoint_output_plan(config, selected, catalogs, findings, *, saved_host_
                 content = _dhcp_candidate(catalogs, findings)
             else:
                 content = _inventory_candidate(config, catalogs, findings)
-            baseline = _checkpoint_target_revision(target, label)
+            baseline = _snapshot_target_revision(target, label)
             current = baseline["sha256"] == _host_catalog_revision(content)
             if current and kind == "boot":
                 current = bool(baseline["mode"] & stat.S_IROTH)
@@ -4203,20 +4203,20 @@ def _checkpoint_output_plan(config, selected, catalogs, findings, *, saved_host_
                 status = "New file"
         except OSError:
             status, explanation = "Unable to check", "The destination could not be read."
-        rows.append(CheckpointOutput(kind, label, target, enabled, status, explanation, content, baseline, locator))
+        rows.append(SnapshotOutput(kind, label, target, enabled, status, explanation, content, baseline, locator))
 
     counts = Counter(os.path.realpath(row.target) for row in rows if row.target)
     return [
-        replace(row, status="Blocked", explanation="Multiple checkpoint outputs resolve to this destination.")
+        replace(row, status="Blocked", explanation="Multiple snapshot outputs resolve to this destination.")
         if row.target and counts[os.path.realpath(row.target)] > 1 else row
         for row in rows
     ]
 
 
-CHECKPOINT_LIMIT = 32 * 1024 * 1024
+SNAPSHOT_LIMIT = 32 * 1024 * 1024
 
 
-def _checkpoint_root(config):
+def _snapshot_root(config):
     paths = (config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
              config.dhcp_config_file, config.dhcp_hosts_file, config.inventory_output_file,
              config.site_config_file, config.audit_log_file, config.per_user_config_dir, *config.installer_roots,
@@ -4227,18 +4227,18 @@ def _checkpoint_root(config):
     return root
 
 
-def _checkpoint_prefix(host_id):
-    return "checkpoint-" + _host_catalog_revision(host_id.encode("utf-8")) + "-"
+def _snapshot_prefix(host_id):
+    return "snapshot-" + _host_catalog_revision(host_id.encode("utf-8")) + "-"
 
 
-def _checkpoint_read(path, host_id, revision):
-    payload = _read_managed_output(path, "checkpoint", CHECKPOINT_LIMIT + 1)
-    return _checkpoint_decode(payload, host_id, revision)
+def _snapshot_read(path, host_id, revision):
+    payload = _read_managed_output(path, "snapshot", SNAPSHOT_LIMIT + 1)
+    return _snapshot_decode(payload, host_id, revision)
 
 
-def _checkpoint_decode(payload, host_id, revision):
+def _snapshot_decode(payload, host_id, revision):
     try:
-        if len(payload) > CHECKPOINT_LIMIT:
+        if len(payload) > SNAPSHOT_LIMIT:
             raise ValueError
         data = json.loads(payload)
         if (
@@ -4253,11 +4253,11 @@ def _checkpoint_decode(payload, host_id, revision):
         ):
             raise ValueError
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
-        raise CatalogError("The checkpoint could not be read.") from error
+        raise CatalogError("The snapshot could not be read.") from error
     return data
 
 
-def _checkpoint_candidates(config, host, catalogs, findings):
+def _snapshot_candidates(config, host, catalogs, findings):
     outputs, errors = {}, {}
     for kind, label in (("boot", "UEFI boot"), ("kickstart", "Kickstart")):
         try:
@@ -4281,25 +4281,25 @@ def _checkpoint_candidates(config, host, catalogs, findings):
     return outputs, errors
 
 
-def _checkpoint_sensitive(value):
+def _snapshot_sensitive(value):
     if isinstance(value, dict):
-        return any((isinstance(key, str) and _sensitive_key(key)) or _checkpoint_sensitive(item)
+        return any((isinstance(key, str) and _sensitive_key(key)) or _snapshot_sensitive(item)
                    for key, item in value.items())
     if isinstance(value, (tuple, list)):
-        return any(_checkpoint_sensitive(item) for item in value)
+        return any(_snapshot_sensitive(item) for item in value)
     return False
 
 
-def _checkpoint_settings(host):
+def _snapshot_settings(host):
     try:
-        if _checkpoint_sensitive(host):
-            raise CatalogError("Remove sensitive settings before saving this checkpoint.")
+        if _snapshot_sensitive(host):
+            raise CatalogError("Remove sensitive settings before saving this snapshot.")
         return yaml.safe_dump(host, sort_keys=True, allow_unicode=True)
     except (RecursionError, yaml.YAMLError) as error:
-        raise CatalogError("The host settings cannot be saved in a checkpoint.") from error
+        raise CatalogError("The host settings cannot be saved in a snapshot.") from error
 
 
-def _checkpoint_preview(outputs, errors):
+def _snapshot_preview(outputs, errors):
     parts = []
     for label in ("UEFI boot", "Kickstart", "DHCP reservation", "Ansible inventory entry"):
         if label in outputs:
@@ -4310,12 +4310,12 @@ def _checkpoint_preview(outputs, errors):
     return "".join(parts)
 
 
-def _checkpoint_token(secret, identity, host_id, settings, outputs, *, source=""):
+def _snapshot_token(secret, identity, host_id, settings, outputs, *, source=""):
     snapshot = json.dumps([source, settings, outputs], sort_keys=True).encode("utf-8")
-    return _host_edit_token(secret, identity.username, host_id, _host_catalog_revision(snapshot), "checkpoint_save")
+    return _host_edit_token(secret, identity.username, host_id, _host_catalog_revision(snapshot), "snapshot_save")
 
 
-def _checkpoint_restore_conflicts(config, selected, hosts, networks):
+def _snapshot_restore_conflicts(config, selected, hosts, networks):
     provisioning_interface = selected.get("provisioning_interface")
     nic = _host_interface(selected, provisioning_interface)
     subnets = {}
@@ -4370,18 +4370,18 @@ def _checkpoint_restore_conflicts(config, selected, hosts, networks):
     return conflicts
 
 
-def _checkpoint_proposal(config, host_id, document, settings):
+def _snapshot_proposal(config, host_id, document, settings):
     try:
         selected = yaml.safe_load(settings)
         if not isinstance(selected, dict) or selected.get("id") != host_id:
             raise CatalogError("The host settings must keep the original host ID.")
-        _checkpoint_settings(selected)
+        _snapshot_settings(selected)
         hosts = [selected if host["id"] == host_id else host for host in document["records"]]
         proposed = yaml.safe_dump({**document, "records": hosts}, sort_keys=False, allow_unicode=True)
     except (yaml.YAMLError, RecursionError) as error:
         raise CatalogError("The saved host settings are invalid.") from error
     proposed_catalogs, findings = _validated_catalog_snapshot(config, host_payload=proposed.encode("utf-8"))
-    conflicts = _checkpoint_restore_conflicts(config, selected, hosts, proposed_catalogs.get("networks", []))
+    conflicts = _snapshot_restore_conflicts(config, selected, hosts, proposed_catalogs.get("networks", []))
     conflicts.extend(
         finding.message for finding in findings if finding.severity == "error"
         and (not finding.catalog or (finding.catalog == "hosts" and finding.record_id == host_id))
@@ -4389,7 +4389,7 @@ def _checkpoint_proposal(config, host_id, document, settings):
     return selected, proposed_catalogs, findings, list(dict.fromkeys(conflicts))
 
 
-def _checkpoint_settings_with_current_networks(config, saved):
+def _snapshot_settings_with_current_networks(config, saved):
     saved_networks = saved.get("network_keys", {})
     if not saved_networks:
         return saved["settings"]
@@ -4397,43 +4397,43 @@ def _checkpoint_settings_with_current_networks(config, saved):
     try:
         settings = yaml.safe_load(saved["settings"])
     except (yaml.YAMLError, RecursionError) as error:
-        raise CatalogError("The checkpoint has invalid host settings.") from error
+        raise CatalogError("The snapshot has invalid host settings.") from error
     if not isinstance(settings, dict):
-        raise CatalogError("The checkpoint has invalid host settings.")
+        raise CatalogError("The snapshot has invalid host settings.")
     aliases = settings.get("network_interfaces", {})
     if not isinstance(aliases, dict):
-        raise CatalogError("The checkpoint has invalid network mappings.")
+        raise CatalogError("The snapshot has invalid network mappings.")
     remapped = {}
     for key, nic in aliases.items():
         if key in saved_networks:
             current = networks.get(saved_networks[key])
             if not isinstance(current, str) or not VARIABLE_NAME_PATTERN.fullmatch(current):
-                raise CatalogError(f"The checkpoint references a missing managed network ({key}).")
+                raise CatalogError(f"The snapshot references a missing managed network ({key}).")
         else:
             current = key
         if current in remapped:
-            raise CatalogError("Two checkpoint network mappings resolve to the same key.")
+            raise CatalogError("Two snapshot network mappings resolve to the same key.")
         remapped[current] = nic
     settings["network_interfaces"] = remapped
     return yaml.safe_dump(settings, sort_keys=True, allow_unicode=True)
 
 
-def _checkpoint_restore_plan(config, current, document, saved):
-    selected, proposed_catalogs, findings, conflicts = _checkpoint_proposal(
-        config, current["id"], document, _checkpoint_settings_with_current_networks(config, saved)
+def _snapshot_restore_plan(config, current, document, saved):
+    selected, proposed_catalogs, findings, conflicts = _snapshot_proposal(
+        config, current["id"], document, _snapshot_settings_with_current_networks(config, saved)
     )
     for catalog, references in saved.get("references", {}).items():
         current_records = {record["id"]: record for record in proposed_catalogs[catalog]}
         for record_id in references:
             record = current_records.get(record_id)
             if record is None:
-                conflicts.append(f'The checkpoint references a missing {catalog[:-1]} ({record_id}).')
+                conflicts.append(f'The snapshot references a missing {catalog[:-1]} ({record_id}).')
             elif record.get("retired") is True:
-                conflicts.append(f'The checkpoint references retired {catalog[:-1]} {record.get("name") or record_id}.')
+                conflicts.append(f'The snapshot references retired {catalog[:-1]} {record.get("name") or record_id}.')
     if conflicts:
         return selected, [], conflicts
     outputs = saved["outputs"]
-    plan = _checkpoint_output_plan(config, selected, proposed_catalogs, findings, saved_host_outputs={
+    plan = _snapshot_output_plan(config, selected, proposed_catalogs, findings, saved_host_outputs={
         "boot": outputs["UEFI boot"].encode("utf-8"),
         "kickstart": outputs["Kickstart"].encode("utf-8"),
     })
@@ -4441,7 +4441,7 @@ def _checkpoint_restore_plan(config, current, document, saved):
 
 
 
-def _checkpoint_restore_state(config, host_id, saved):
+def _snapshot_restore_state(config, host_id, saved):
     if not os.path.isabs(config.hosts_file):
         raise CatalogError("HOSTS_FILE must be absolute.")
     metadata, payload = _managed_file_snapshot(config.hosts_file, "host catalog", create=True)
@@ -4451,33 +4451,33 @@ def _checkpoint_restore_state(config, host_id, saved):
     current = next((host for host in document["records"] if host["id"] == host_id), None)
     if current is None:
         raise CatalogError("The host is no longer in the catalog.")
-    selected, plan, conflicts = _checkpoint_restore_plan(config, current, document, saved)
+    selected, plan, conflicts = _snapshot_restore_plan(config, current, document, saved)
     if not conflicts:
         document["records"] = [selected if host["id"] == host_id else host for host in document["records"]]
         content = payload if current == selected else yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
-        baseline = _checkpoint_target_snapshot(metadata, payload)
+        baseline = _managed_file_state(metadata, payload)
         status = "Current" if content == payload else "Needs update"
-        plan.append(CheckpointOutput("hosts", "Host catalog", config.hosts_file, True, status, "", content, baseline, None))
+        plan.append(SnapshotOutput("hosts", "Host catalog", config.hosts_file, True, status, "", content, baseline, None))
     return current, selected, plan, conflicts
 
 
-def _checkpoint_apply_token(secret, identity, saved, plan):
+def _snapshot_apply_token(secret, identity, saved, plan):
     reviewed = [[row.kind, row.target, row.locator, row.status, row.baseline,
                  _host_catalog_revision(row.content)] for row in plan]
     configuration = {key: value for key, value in saved.items() if key != "name"}
     payload = json.dumps([configuration, reviewed], sort_keys=True, ensure_ascii=False).encode("utf-8")
     return _host_edit_token(secret, identity.username, saved["host_id"],
-                            _host_catalog_revision(payload), "checkpoint_apply")
+                            _host_catalog_revision(payload), "snapshot_apply")
 
 
-def _checkpoint_apply_eligible(plan):
+def _snapshot_apply_eligible(plan):
     return all(row.status == "Current" or (row.enabled and row.status in ("Needs update", "New file")) for row in plan)
 
 
-def _checkpoint_restore_preview(config, host_id, saved, identity, secret):
+def _snapshot_restore_preview(config, host_id, saved, identity, secret):
     title = "<h3>Restore preview</h3>"
     try:
-        current, selected, plan, conflicts = _checkpoint_restore_state(config, host_id, saved)
+        current, selected, plan, conflicts = _snapshot_restore_state(config, host_id, saved)
     except CatalogError as error:
         return title + f'<p role="alert">{html.escape(str(error))}</p>'
     except OSError:
@@ -4487,12 +4487,12 @@ def _checkpoint_restore_preview(config, host_id, saved, identity, secret):
         return (
             title + '<p role="alert">Restore is blocked. Resolve these conflicts before applying.</p>'
             f"<ul>{rows}</ul>"
-            "<p>If the host settings need to change, preview the revised configuration and save it as a new checkpoint.</p>"
+            "<p>If the host settings need to change, preview the revised configuration and save it as a new snapshot.</p>"
         )
     changed_fields = sorted(str(key) for key in set(current) | set(selected) if current.get(key) != selected.get(key))
     settings = (
         f'<p>Host settings that would change: {html.escape(", ".join(changed_fields))}.</p>'
-        if changed_fields else "<p>The host settings already match this checkpoint.</p>"
+        if changed_fields else "<p>The host settings already match this snapshot.</p>"
     )
     rows = []
     details = []
@@ -4517,26 +4517,26 @@ def _checkpoint_restore_preview(config, host_id, saved, identity, secret):
             paths.append(f"<li>{label} destination changes from <code>{html.escape(old)}</code> to <code>{html.escape(new)}</code>.</li>")
     path_notice = (f'<ul>{"".join(paths)}</ul><p>Files at the previous destinations are left in place.</p>' if paths else "")
     confirmation = ""
-    if _checkpoint_apply_eligible(plan):
+    if _snapshot_apply_eligible(plan):
         if all(row.status == "Current" for row in plan):
             confirmation = (
-                "<p>The host and all outputs already match this checkpoint. "
+                "<p>The host and all outputs already match this snapshot. "
                 "Operations checks what ProvManager would publish from current settings and templates.</p>"
             )
         elif "hosts_write" in identity.capabilities and len(secret) >= 32:
             try:
-                pending = _checkpoint_pending(_checkpoint_root(config))
+                pending = _snapshot_pending(_snapshot_root(config))
             except (OSError, CatalogError):
-                confirmation = '<p role="alert">Checkpoint recovery status is unavailable.</p>'
+                confirmation = '<p role="alert">Snapshot recovery status is unavailable.</p>'
             else:
                 if pending:
-                    confirmation = _checkpoint_recovery_notice(pending)
+                    confirmation = _snapshot_recovery_notice(pending)
                 else:
-                    query = html.escape(urlencode({"action": "checkpoint_apply", "id": host_id, "checkpoint": saved["revision"]}))
-                    token = _checkpoint_apply_token(secret, identity, saved, plan)
+                    query = html.escape(urlencode({"action": "snapshot_apply", "id": host_id, "snapshot": saved["revision"]}))
+                    token = _snapshot_apply_token(secret, identity, saved, plan)
                     confirmation = (
                         f'<form method="post" action="?{query}"><input type="hidden" name="csrf" value="{token}">'
-                        '<p><button type="submit">Apply checkpoint</button></p></form>'
+                        '<p><button type="submit">Apply snapshot</button></p></form>'
                     )
     return (
         title + settings + path_notice
@@ -4546,85 +4546,85 @@ def _checkpoint_restore_preview(config, host_id, saved, identity, secret):
     )
 
 
-def _checkpoint_clone_cancel(host_id, source):
-    query = html.escape(urlencode({"action": "host_view", "id": host_id, "checkpoint": source}))
-    return f'<a href="?{query}#configuration-checkpoints">Cancel</a>'
+def _snapshot_clone_cancel(host_id, source):
+    query = html.escape(urlencode({"action": "host_view", "id": host_id, "snapshot": source}))
+    return f'<a href="?{query}#configuration-snapshots">Cancel</a>'
 
 
-def _checkpoint_draft_form(host_id, source, token, settings, name="", description=""):
-    action = html.escape(urlencode({"action": "checkpoint_save", "id": host_id, "source": source}))
+def _snapshot_draft_form(host_id, source, token, settings, name="", description=""):
+    action = html.escape(urlencode({"action": "snapshot_save", "id": host_id, "source": source}))
     return (
         f'<form method="post" action="?{action}"><input type="hidden" name="csrf" value="{token}">'
-        '<label for="draft-name">New checkpoint name (required)</label>'
+        '<label for="draft-name">New snapshot name (required)</label>'
         f'<input id="draft-name" name="name" maxlength="120" required value="{html.escape(name)}">'
         '<label for="draft-description">Description</label>'
         f'<textarea id="draft-description" name="description" maxlength="2000">{html.escape(description)}</textarea>'
         '<label for="draft-settings">Host settings (YAML)</label>'
         f'<textarea id="draft-settings" name="settings" rows="24" cols="80" required>{html.escape(settings)}</textarea>'
         '<p><button name="intent" value="preview" type="submit">Preview cloned configuration</button>'
-        f' {_checkpoint_clone_cancel(host_id, source)}</p></form>'
+        f' {_snapshot_clone_cancel(host_id, source)}</p></form>'
     )
 
 
-def _checkpoint_draft_token(secret, identity, host_id, source):
-    return _host_edit_token(secret, identity.username, host_id, source, "checkpoint_revise")
+def _snapshot_draft_token(secret, identity, host_id, source):
+    return _host_edit_token(secret, identity.username, host_id, source, "snapshot_revise")
 
 
-def _checkpoint_draft_preview(identity, secret, host, source, settings, name, description, outputs, errors):
+def _snapshot_draft_preview(identity, secret, host, source, settings, name, description, outputs, errors):
     host_id = host["id"]
-    draft = _checkpoint_draft_form(
-        host_id, source, _checkpoint_draft_token(secret, identity, host_id, source), settings, name, description
+    draft = _snapshot_draft_form(
+        host_id, source, _snapshot_draft_token(secret, identity, host_id, source), settings, name, description
     )
     if errors:
         return '<p role="alert">Resolve the findings before saving.</p>' + "".join(
             f"<p>{html.escape(label)} · {html.escape(message)}</p>" for label, message in errors.items()
         ) + draft
-    action = html.escape(urlencode({"action": "checkpoint_save", "id": host_id, "source": source}))
-    token = _checkpoint_token(secret, identity, host_id, settings, outputs, source=source)
+    action = html.escape(urlencode({"action": "snapshot_save", "id": host_id, "source": source}))
+    token = _snapshot_token(secret, identity, host_id, settings, outputs, source=source)
     fields = {"csrf": token, "name": name, "description": description, "settings": settings, "intent": "save"}
     hidden = "".join(f'<textarea hidden name="{key}">{html.escape(value)}</textarea>' for key, value in fields.items())
     return (
-        _checkpoint_preview(outputs, {})
-        + f'<form method="post" action="?{action}">{hidden}<p><button type="submit">Save as new checkpoint</button>'
-        + f' {_checkpoint_clone_cancel(host_id, source)}</p></form>'
+        _snapshot_preview(outputs, {})
+        + f'<form method="post" action="?{action}">{hidden}<p><button type="submit">Save as new snapshot</button>'
+        + f' {_snapshot_clone_cancel(host_id, source)}</p></form>'
         + f"<details><summary>Edit the draft</summary>{draft}</details>"
     )
 
 
-def _host_checkpoints(config, host, catalogs, findings, identity, secret, params):
+def _host_snapshots(config, host, catalogs, findings, identity, secret, params):
     host_id = host["id"]
     base = urlencode({"action": "host_view", "id": host_id})
-    content = '<h2 id="configuration-checkpoints">Configuration checkpoints</h2>'
-    if _query_value(params, "result") == "checkpoint_saved":
-        content += '<p role="status">Checkpoint saved.</p>'
-    creating = _query_value(params, "checkpoint_preview") == "1"
+    content = '<h2 id="configuration-snapshots">Configuration snapshots</h2>'
+    if _query_value(params, "result") == "snapshot_saved":
+        content += '<p role="status">Snapshot saved.</p>'
+    creating = _query_value(params, "snapshot_preview") == "1"
     if not creating:
-        content += f'<p><a href="?{html.escape(base + "&checkpoint_preview=1")}#configuration-checkpoints">Create checkpoint</a></p>'
-    revision = _query_value(params, "checkpoint")
+        content += f'<p><a href="?{html.escape(base + "&snapshot_preview=1")}#configuration-snapshots">Create snapshot</a></p>'
+    revision = _query_value(params, "snapshot")
     try:
-        root = _checkpoint_root(config)
+        root = _snapshot_root(config)
         storage_error = ""
     except CatalogError as error:
         storage_error = str(error)
     if creating:
         cancel = f'<a href="?{html.escape(base)}">Cancel</a>'
-        outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
-        content += _checkpoint_preview(outputs, errors)
+        outputs, errors = _snapshot_candidates(config, host, catalogs, findings)
+        content += _snapshot_preview(outputs, errors)
         if "generate" in identity.capabilities and not errors and len(secret) >= 32 and not storage_error:
             try:
-                settings = _checkpoint_settings(host)
+                settings = _snapshot_settings(host)
             except CatalogError as error:
                 content += f"<p>{html.escape(str(error))}</p>"
             else:
-                submit = html.escape(urlencode({"action": "checkpoint_save", "id": host_id}))
-                token = _checkpoint_token(secret, identity, host_id, settings, outputs)
+                submit = html.escape(urlencode({"action": "snapshot_save", "id": host_id}))
+                token = _snapshot_token(secret, identity, host_id, settings, outputs)
                 content += (
                     f'<form method="post" action="?{submit}"><input type="hidden" name="csrf" value="{token}">'
-                    '<label for="checkpoint-name">Checkpoint name (required)</label>'
-                    '<input id="checkpoint-name" name="name" maxlength="120" required>'
-                    '<label for="checkpoint-description">Description</label>'
-                    '<textarea id="checkpoint-description" name="description" maxlength="2000"></textarea>'
-                    f'<p><button type="submit">Save checkpoint</button> {cancel}</p></form>'
+                    '<label for="snapshot-name">Snapshot name (required)</label>'
+                    '<input id="snapshot-name" name="name" maxlength="120" required>'
+                    '<label for="snapshot-description">Description</label>'
+                    '<textarea id="snapshot-description" name="description" maxlength="2000"></textarea>'
+                    f'<p><button type="submit">Save snapshot</button> {cancel}</p></form>'
 
                 )
                 cancel = ""
@@ -4632,49 +4632,49 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
             content += f"<p>{cancel}</p>"
     if storage_error:
         return content + f"<p>{html.escape(storage_error)}</p>"
-    prefix = _checkpoint_prefix(host_id)
+    prefix = _snapshot_prefix(host_id)
     if revision:
         try:
             if not re.fullmatch(r"[0-9a-f]{32}", revision):
-                raise CatalogError("Choose a valid checkpoint ID.")
-            saved = _checkpoint_read(os.path.join(root, prefix + revision + ".json"), host_id, revision)
+                raise CatalogError("Choose a valid snapshot ID.")
+            saved = _snapshot_read(os.path.join(root, prefix + revision + ".json"), host_id, revision)
         except (CatalogError, OSError) as error:
-            message = str(error) if isinstance(error, CatalogError) else "The checkpoint is unavailable."
+            message = str(error) if isinstance(error, CatalogError) else "The snapshot is unavailable."
             content += f'<p role="alert">{html.escape(message)}</p>'
         else:
             result = _query_value(params, "result")
-            if result == "checkpoint_renamed":
-                content += '<p role="status">Checkpoint renamed.</p>'
-            elif result == "checkpoint_applied":
-                content += '<p role="status">Checkpoint applied. Reload DHCP manually if reservations changed.</p>'
+            if result == "snapshot_renamed":
+                content += '<p role="status">Snapshot renamed.</p>'
+            elif result == "snapshot_applied":
+                content += '<p role="status">Snapshot applied. Reload DHCP manually if reservations changed.</p>'
             content += f'<h3>{html.escape(saved["name"])}</h3>'
             content += f'<p>{html.escape(saved["description"])}</p>' if saved["description"] else ""
             content += '<details><summary>Saved host settings</summary>'
             content += f'<pre>{html.escape(saved["settings"])}</pre></details>'
-            content += _checkpoint_preview(saved["outputs"], {})
+            content += _snapshot_preview(saved["outputs"], {})
             if "apply" in identity.capabilities:
-                if _query_value(params, "checkpoint_restore") == "1":
-                    content += _checkpoint_restore_preview(config, host_id, saved, identity, secret)
+                if _query_value(params, "snapshot_restore") == "1":
+                    content += _snapshot_restore_preview(config, host_id, saved, identity, secret)
                 else:
-                    query = html.escape(base + "&checkpoint=" + revision + "&checkpoint_restore=1")
-                    content += f'<p><a href="?{query}#configuration-checkpoints">Preview restore</a></p>'
+                    query = html.escape(base + "&snapshot=" + revision + "&snapshot_restore=1")
+                    content += f'<p><a href="?{query}#configuration-snapshots">Preview restore</a></p>'
             if {"generate", "hosts_write"}.issubset(identity.capabilities) and len(secret) >= 32:
-                rename = html.escape(urlencode({"action": "checkpoint_rename", "id": host_id, "checkpoint": revision}))
-                content += f'<p><a href="?{rename}">Rename checkpoint</a></p>'
-                if _query_value(params, "checkpoint_revise") == "1":
-                    token = _checkpoint_draft_token(secret, identity, host_id, revision)
+                rename = html.escape(urlencode({"action": "snapshot_rename", "id": host_id, "snapshot": revision}))
+                content += f'<p><a href="?{rename}">Rename snapshot</a></p>'
+                if _query_value(params, "snapshot_revise") == "1":
+                    token = _snapshot_draft_token(secret, identity, host_id, revision)
                     try:
-                        draft_settings = _checkpoint_settings_with_current_networks(config, saved)
+                        draft_settings = _snapshot_settings_with_current_networks(config, saved)
                     except CatalogError as error:
                         content += f"<p>{html.escape(str(error))}</p>"
                         draft_settings = saved["settings"]
-                    content += '<h3>Clone checkpoint</h3>' + _checkpoint_draft_form(host_id, revision, token, draft_settings)
+                    content += '<h3>Clone snapshot</h3>' + _snapshot_draft_form(host_id, revision, token, draft_settings)
                 else:
-                    query = html.escape(base + "&checkpoint=" + revision + "&checkpoint_revise=1")
-                    content += f'<p><a href="?{query}#configuration-checkpoints">Clone checkpoint</a></p>'
+                    query = html.escape(base + "&snapshot=" + revision + "&snapshot_revise=1")
+                    content += f'<p><a href="?{query}#configuration-snapshots">Clone snapshot</a></p>'
             if isinstance(parent := saved.get("source"), str) and re.fullmatch(r"[0-9a-f]{32}", parent):
-                query = html.escape(base + "&checkpoint=" + parent)
-                content += f'<p><a href="?{query}#configuration-checkpoints">Source checkpoint</a></p>'
+                query = html.escape(base + "&snapshot=" + parent)
+                content += f'<p><a href="?{query}#configuration-snapshots">Source snapshot</a></p>'
     history = []
     unreadable = False
     try:
@@ -4683,7 +4683,7 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
                 match = re.fullmatch(re.escape(prefix) + r"([0-9a-f]{32})\.json", entry.name)
                 if match:
                     try:
-                        saved = _checkpoint_read(entry.path, host_id, match[1])
+                        saved = _snapshot_read(entry.path, host_id, match[1])
                         history.append({key: saved[key] for key in ("revision", "name", "created_at", "actor")})
                     except (CatalogError, OSError):
                         unreadable = True
@@ -4691,27 +4691,27 @@ def _host_checkpoints(config, host, catalogs, findings, identity, secret, params
         pass
     except OSError:
         unreadable = True
-    content += "<h3>Checkpoint history</h3>"
+    content += "<h3>Snapshot history</h3>"
     if unreadable:
-        content += "<p>Some checkpoints could not be read.</p>"
+        content += "<p>Some snapshots could not be read.</p>"
     if not history:
-        return content + "<p>No saved checkpoints.</p>"
+        return content + "<p>No saved snapshots.</p>"
     rows = []
     for saved in sorted(history, key=lambda item: (item["created_at"], item["revision"]), reverse=True):
-        query = html.escape(base + "&checkpoint=" + saved["revision"])
+        query = html.escape(base + "&snapshot=" + saved["revision"])
         rows.append(
-            f'<tr><th scope="row"><a href="?{query}#configuration-checkpoints">{html.escape(saved["name"])}</a></th>'
+            f'<tr><th scope="row"><a href="?{query}#configuration-snapshots">{html.escape(saved["name"])}</a></th>'
             f'<td>{html.escape(saved["created_at"])}</td><td>{html.escape(saved["actor"])}</td></tr>'
         )
     return (content + '<table><thead><tr><th scope="col">Name</th><th scope="col">Saved (UTC)</th>'
             f'<th scope="col">Saved by</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
-def _rename_checkpoint(config, host_id, revision, environ, body, identity):
-    action = "checkpoint_rename"
+def _rename_snapshot(config, host_id, revision, environ, body, identity):
+    action = "snapshot_rename"
 
     def page(content, status="200 OK"):
-        return _html_response("Rename checkpoint", content, status, public=False, identity=identity, config=config)
+        return _html_response("Rename snapshot", content, status, public=False, identity=identity, config=config)
 
     if not {"hosts_read", "hosts_write", "catalogs_read", "preview"}.issubset(identity.capabilities):
         return page("<p>Host write and catalog preview access are required.</p>", "403 Forbidden")
@@ -4723,7 +4723,7 @@ def _rename_checkpoint(config, host_id, revision, environ, body, identity):
     if len(secret) < 32:
         return page("<p>Renaming requires a configured CSRF secret.</p>", "503 Service Unavailable")
     if not host_id or not re.fullmatch(r"[0-9a-f]{32}", revision):
-        return page("<p>Select a valid checkpoint.</p>", "400 Bad Request")
+        return page("<p>Select a valid snapshot.</p>", "400 Bad Request")
     if len(body) > HOST_FORM_LIMIT:
         return page("<p>The rename form is too large.</p>", "413 Payload Too Large")
     if method == "POST":
@@ -4737,53 +4737,53 @@ def _rename_checkpoint(config, host_id, revision, environ, body, identity):
             if not name or len(name) > 120 or not name.isprintable() or not re.fullmatch(r"[0-9a-f]{64}", token):
                 raise ValueError
         except (ValueError, UnicodeError):
-            return page("<p>Enter a valid checkpoint name.</p>", "400 Bad Request")
+            return page("<p>Enter a valid snapshot name.</p>", "400 Bad Request")
 
-    query = {"id": host_id, "checkpoint": revision}
-    detail = "?" + urlencode({"action": "host_view", **query}) + "#configuration-checkpoints"
+    query = {"id": host_id, "snapshot": revision}
+    detail = "?" + urlencode({"action": "host_view", **query}) + "#configuration-snapshots"
     submit = "?" + urlencode({"action": action, **query})
     try:
-        root = _checkpoint_root(config)
-        path = os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json")
+        root = _snapshot_root(config)
+        path = os.path.join(root, _snapshot_prefix(host_id) + revision + ".json")
         with ExitStack() as stack:
             if method == "POST":
-                stack.enter_context(_managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"))
-            metadata, payload = _managed_file_snapshot(path, "checkpoint", create=True, max_bytes=CHECKPOINT_LIMIT)
+                stack.enter_context(_managed_file_lock(config.lock_dir, "snapshots.lock", "Configuration snapshots"))
+            metadata, payload = _managed_file_snapshot(path, "snapshot", create=True, max_bytes=SNAPSHOT_LIMIT)
             if metadata is None:
-                return page("<p>The checkpoint was not found.</p>", "404 Not Found")
-            saved = _checkpoint_decode(payload, host_id, revision)
+                return page("<p>The snapshot was not found.</p>", "404 Not Found")
+            saved = _snapshot_decode(payload, host_id, revision)
             expected = _host_edit_token(secret, identity.username, revision, _host_catalog_revision(payload), action)
             if method == "GET":
                 return page(
                     f'<form method="post" action="{html.escape(submit)}">'
                     f'<input type="hidden" name="csrf" value="{expected}">'
-                    '<label for="checkpoint-name">Checkpoint name</label>'
-                    f'<input id="checkpoint-name" name="name" value="{html.escape(saved["name"])}" maxlength="120" required autofocus>'
-                    f'<p><button type="submit">Rename checkpoint</button> <a href="{html.escape(detail)}">Cancel</a></p></form>'
+                    '<label for="snapshot-name">Snapshot name</label>'
+                    f'<input id="snapshot-name" name="name" value="{html.escape(saved["name"])}" maxlength="120" required autofocus>'
+                    f'<p><button type="submit">Rename snapshot</button> <a href="{html.escape(detail)}">Cancel</a></p></form>'
                 )
             if not hmac.compare_digest(token, expected):
-                raise HostCatalogConflict("The checkpoint rename could not be verified. Open Rename checkpoint again.")
+                raise HostCatalogConflict("The snapshot rename could not be verified. Open Rename snapshot again.")
             if saved["name"] != name:
                 updated = json.dumps({**saved, "name": name}, ensure_ascii=False).encode("utf-8")
-                if len(updated) > CHECKPOINT_LIMIT:
-                    raise CatalogError("The checkpoint exceeds the storage size limit.")
+                if len(updated) > SNAPSHOT_LIMIT:
+                    raise CatalogError("The snapshot exceeds the storage size limit.")
                 event_id = str(uuid.uuid4())
                 with _open_host_audit(config) as audit:
                     _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
-                    _install_managed_file(path, "checkpoint", metadata, updated, stat.S_IMODE(metadata.st_mode))
+                    _install_managed_file(path, "snapshot", metadata, updated, stat.S_IMODE(metadata.st_mode))
                     _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))}</p><p><a href="{html.escape(submit)}">Reload rename form</a></p>', "409 Conflict")
     except CatalogError as error:
         return page(f"<p>{html.escape(str(error))}</p>", "400 Bad Request")
     except OSError:
-        return page("<p>The rename could not be confirmed. Check checkpoint history and the audit log before retrying.</p>",
+        return page("<p>The rename could not be confirmed. Check snapshot history and the audit log before retrying.</p>",
                     "500 Internal Server Error")
-    location = "?" + urlencode({"action": "host_view", **query, "result": "checkpoint_renamed"}) + "#configuration-checkpoints"
+    location = "?" + urlencode({"action": "host_view", **query, "result": "snapshot_renamed"}) + "#configuration-snapshots"
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
-def _write_checkpoint(root, audit, identity, host, catalogs, name, description, settings, outputs, source=""):
+def _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source=""):
     revision = uuid.uuid4().hex
     host_id = host["id"]
     event_id = str(uuid.uuid4())
@@ -4800,34 +4800,34 @@ def _write_checkpoint(root, audit, identity, host, catalogs, name, description, 
     if source:
         data["source"] = source
     payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
-    if len(payload) > CHECKPOINT_LIMIT:
-        raise CatalogError("The checkpoint exceeds the storage size limit.")
-    path = os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json")
-    _host_edit_audit(audit, identity, event_id, host_id, "prepared", "checkpoint_save")
-    _install_managed_file(path, "checkpoint", None, payload, 0o600)
-    _host_edit_audit(audit, identity, event_id, host_id, "saved", "checkpoint_save")
+    if len(payload) > SNAPSHOT_LIMIT:
+        raise CatalogError("The snapshot exceeds the storage size limit.")
+    path = os.path.join(root, _snapshot_prefix(host_id) + revision + ".json")
+    _host_edit_audit(audit, identity, event_id, host_id, "prepared", "snapshot_save")
+    _install_managed_file(path, "snapshot", None, payload, 0o600)
+    _host_edit_audit(audit, identity, event_id, host_id, "saved", "snapshot_save")
 
 
-def _checkpoint_for_host_edit(config, host, catalogs, findings):
+def _snapshot_for_host_edit(config, host, catalogs, findings):
     if not host:
         raise CatalogError("The current host settings could not be read.")
-    root = _checkpoint_root(config)
-    settings = _checkpoint_settings(host)
-    outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
+    root = _snapshot_root(config)
+    settings = _snapshot_settings(host)
+    outputs, errors = _snapshot_candidates(config, host, catalogs, findings)
     if errors:
-        raise CatalogError("The original configuration is not ready to checkpoint. " + " ".join(errors.values()))
+        raise CatalogError("The original configuration is not ready to snapshot. " + " ".join(errors.values()))
     return root, settings, outputs
 
 
-def _save_checkpoint(config, host_id, source, environ, body, identity):
+def _save_snapshot(config, host_id, source, environ, body, identity):
     def page(message, status):
-        return _html_response("Save checkpoint", f"<p>{html.escape(message)}</p>", status,
+        return _html_response("Save snapshot", f"<p>{html.escape(message)}</p>", status,
                               public=False, identity=identity, config=config)
 
     if not {"hosts_read", "catalogs_read", "preview"}.issubset(identity.capabilities):
         return page("Host and catalog preview access is required.", "403 Forbidden")
     if source and "hosts_write" not in identity.capabilities:
-        return page("Host write access is required to revise a checkpoint.", "403 Forbidden")
+        return page("Host write access is required to revise a snapshot.", "403 Forbidden")
     if environ.get("REQUEST_METHOD", "GET") != "POST":
         response = page("This action requires POST.", "405 Method Not Allowed")
         return replace(response, headers=response.headers + (("Allow", "POST"),))
@@ -4835,9 +4835,9 @@ def _save_checkpoint(config, host_id, source, environ, body, identity):
     if len(secret) < 32:
         return page("Saving requires a configured CSRF secret.", "503 Service Unavailable")
     if len(body) > HOST_FORM_LIMIT:
-        return page("The checkpoint form is too large.", "413 Payload Too Large")
+        return page("The snapshot form is too large.", "413 Payload Too Large")
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
-        return page("Submit the URL-encoded checkpoint form.", "415 Unsupported Media Type")
+        return page("Submit the URL-encoded snapshot form.", "415 Unsupported Media Type")
     try:
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=5)
         expected = {"csrf", "name", "description"}
@@ -4850,83 +4850,83 @@ def _save_checkpoint(config, host_id, source, environ, body, identity):
             or len(description) > 2000 or any(not char.isprintable() and char not in "\r\n\t" for char in description)):
             raise ValueError
     except (ValueError, UnicodeError):
-        return page("The checkpoint form is invalid.", "400 Bad Request")
-    action = "checkpoint_save"
+        return page("The snapshot form is invalid.", "400 Bad Request")
+    action = "snapshot_save"
     try:
-        root = _checkpoint_root(config)
+        root = _snapshot_root(config)
         if source:
             if not re.fullmatch(r"[0-9a-f]{32}", source) or fields["intent"][0] not in ("preview", "save"):
-                return page("The checkpoint draft form is invalid.", "400 Bad Request")
+                return page("The snapshot draft form is invalid.", "400 Bad Request")
             preview = fields["intent"][0] == "preview"
-            if preview and not hmac.compare_digest(token, _checkpoint_draft_token(secret, identity, host_id, source)):
-                return page("The checkpoint draft could not be verified.", "403 Forbidden")
+            if preview and not hmac.compare_digest(token, _snapshot_draft_token(secret, identity, host_id, source)):
+                return page("The snapshot draft could not be verified.", "403 Forbidden")
             try:
-                _checkpoint_read(os.path.join(root, _checkpoint_prefix(host_id) + source + ".json"), host_id, source)
+                _snapshot_read(os.path.join(root, _snapshot_prefix(host_id) + source + ".json"), host_id, source)
             except FileNotFoundError:
-                return page("The source checkpoint was not found.", "404 Not Found")
+                return page("The source snapshot was not found.", "404 Not Found")
             document = _parse_catalog_document(_read_managed_output(config.hosts_file, "host catalog"))
             if not any(record["id"] == host_id for record in document["records"]):
                 return page("The host was not found.", "404 Not Found")
             settings = fields["settings"][0]
             try:
-                host, catalogs, findings, conflicts = _checkpoint_proposal(config, host_id, document, settings)
-                settings = _checkpoint_settings(host)
+                host, catalogs, findings, conflicts = _snapshot_proposal(config, host_id, document, settings)
+                settings = _snapshot_settings(host)
             except CatalogError as error:
                 if not preview:
                     raise
-                content = f'<p role="alert">{html.escape(str(error))}</p>' + _checkpoint_draft_form(
+                content = f'<p role="alert">{html.escape(str(error))}</p>' + _snapshot_draft_form(
                     host_id, source, token, settings, name, description
                 )
-                return _html_response("Clone checkpoint", content, "400 Bad Request", public=False, identity=identity, config=config)
+                return _html_response("Clone snapshot", content, "400 Bad Request", public=False, identity=identity, config=config)
             if conflicts:
                 outputs = {}
                 errors = {f"Finding {number}": message for number, message in enumerate(conflicts, 1)}
             else:
-                outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
+                outputs, errors = _snapshot_candidates(config, host, catalogs, findings)
             if preview:
-                content = _checkpoint_draft_preview(identity, secret, host, source, settings, name, description, outputs, errors)
-                return _html_response("Clone checkpoint", content, public=False, identity=identity, config=config)
+                content = _snapshot_draft_preview(identity, secret, host, source, settings, name, description, outputs, errors)
+                return _html_response("Clone snapshot", content, public=False, identity=identity, config=config)
         else:
             catalogs, findings = _validated_catalog_snapshot(config)
             host = next((record for record in catalogs["hosts"] if record["id"] == host_id), None)
             if host is None:
                 return page("The host was not found.", "404 Not Found")
-            outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
-            settings = _checkpoint_settings(host)
-        if errors or not hmac.compare_digest(token, _checkpoint_token(secret, identity, host_id, settings, outputs, source=source)):
+            outputs, errors = _snapshot_candidates(config, host, catalogs, findings)
+            settings = _snapshot_settings(host)
+        if errors or not hmac.compare_digest(token, _snapshot_token(secret, identity, host_id, settings, outputs, source=source)):
             return page("The configuration could not be verified. Preview it again before saving.", "409 Conflict")
-        with _managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"):
+        with _managed_file_lock(config.lock_dir, "snapshots.lock", "Configuration snapshots"):
             with _open_host_audit(config) as audit:
-                _write_checkpoint(root, audit, identity, host, catalogs, name, description, settings, outputs, source)
+                _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source)
     except HostCatalogConflict as error:
         return page(str(error), "409 Conflict")
     except CatalogError as error:
         return page(str(error), "400 Bad Request")
     except OSError:
-        return page("Checkpoint save could not be confirmed. Check the generated-output directory and audit log.", "500 Internal Server Error")
-    query = urlencode({"action": "host_view", "id": host_id, "result": "checkpoint_saved"})
-    return Response("303 See Other", (("Location", f"?{query}#configuration-checkpoints"), ("Cache-Control", "no-store")), b"")
+        return page("Snapshot save could not be confirmed. Check the generated-output directory and audit log.", "500 Internal Server Error")
+    query = urlencode({"action": "host_view", "id": host_id, "result": "snapshot_saved"})
+    return Response("303 See Other", (("Location", f"?{query}#configuration-snapshots"), ("Cache-Control", "no-store")), b"")
 
 
-def _checkpoint_target_snapshot(metadata, content):
+def _managed_file_state(metadata, content):
     if metadata is None:
         return None
     return {"sha256": _host_catalog_revision(content), "mode": stat.S_IMODE(metadata.st_mode),
             "uid": metadata.st_uid, "gid": metadata.st_gid}
 
 
-def _rollback_checkpoint(attempted):
+def _rollback_snapshot(attempted):
     failed = []
     for row, original, previous, mode in reversed(attempted):
         try:
             metadata, current = _managed_file_snapshot(row.target, row.label, create=True)
-            if _checkpoint_target_snapshot(metadata, current) == row.baseline:
+            if _managed_file_state(metadata, current) == row.baseline:
                 continue
             if (
                 metadata is None or current != row.content or stat.S_IMODE(metadata.st_mode) != mode
                 or (original is not None and (metadata.st_uid, metadata.st_gid) != (original.st_uid, original.st_gid))
             ):
-                raise HostCatalogConflict("The destination changed during checkpoint restore.")
+                raise HostCatalogConflict("The destination changed during snapshot restore.")
             if original is None:
                 latest = os.stat(row.target, follow_symlinks=False)
                 if (latest.st_dev, latest.st_ino, latest.st_ctime_ns) != (
@@ -4946,9 +4946,9 @@ def _rollback_checkpoint(attempted):
     return failed
 
 
-def _checkpoint_pending(root):
+def _snapshot_pending(root):
     try:
-        payload = _read_managed_output(os.path.join(root, CHECKPOINT_PENDING), "checkpoint recovery record", 65537)
+        payload = _read_managed_output(os.path.join(root, SNAPSHOT_PENDING), "snapshot recovery record", 65537)
     except FileNotFoundError:
         return None
     try:
@@ -4956,7 +4956,7 @@ def _checkpoint_pending(root):
         if (
             len(payload) > 65536 or not isinstance(record, dict)
             or not isinstance(record.get("host_id"), str) or not record["host_id"].isprintable()
-            or not isinstance(record.get("checkpoint"), str) or not re.fullmatch(r"[0-9a-f]{32}", record["checkpoint"])
+            or not isinstance(record.get("snapshot"), str) or not re.fullmatch(r"[0-9a-f]{32}", record["snapshot"])
             or not isinstance(record.get("files"), list) or not 1 <= len(record["files"]) <= 5
         ):
             raise ValueError
@@ -4972,10 +4972,10 @@ def _checkpoint_pending(root):
                 raise ValueError
         return record
     except (ValueError, RecursionError) as error:
-        raise CatalogError("The checkpoint recovery record is invalid. Inspect the generated-output directory before retrying.") from error
+        raise CatalogError("The snapshot recovery record is invalid. Inspect the generated-output directory before retrying.") from error
 
 
-def _checkpoint_recovery_notice(record):
+def _snapshot_recovery_notice(record):
     rows = []
     for item in record["files"]:
         backup = f'<code>{html.escape(item["backup"])}</code>' if item.get("backup") else "Destination did not exist"
@@ -4988,7 +4988,7 @@ def _checkpoint_recovery_notice(record):
     )
 
 
-def _clear_checkpoint_recovery(path):
+def _clear_snapshot_recovery(path):
     os.unlink(path)
     directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -4997,13 +4997,13 @@ def _clear_checkpoint_recovery(path):
         os.close(directory)
 
 
-CHECKPOINT_PENDING = "checkpoint-restore-pending.json"
-CHECKPOINT_LATEST = "checkpoint-restore-activity.json"
+SNAPSHOT_PENDING = "snapshot-restore-pending.json"
+SNAPSHOT_LATEST = "snapshot-restore-activity.json"
 
 
-def _checkpoint_activity(root):
+def _snapshot_activity(root):
     try:
-        payload = _read_managed_output(os.path.join(root, CHECKPOINT_LATEST), "checkpoint activity", 32769)
+        payload = _read_managed_output(os.path.join(root, SNAPSHOT_LATEST), "snapshot activity", 32769)
     except FileNotFoundError:
         return []
     try:
@@ -5012,18 +5012,18 @@ def _checkpoint_activity(root):
             raise ValueError
         for item in records:
             if (not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in
-                ("host_id", "checkpoint", "name", "actor", "timestamp")) or not _is_utc_timestamp(item["timestamp"])):
+                ("host_id", "snapshot", "name", "actor", "timestamp")) or not _is_utc_timestamp(item["timestamp"])):
                 raise ValueError
         return records
     except (ValueError, RecursionError) as error:
-        raise CatalogError("The checkpoint activity record is invalid.") from error
+        raise CatalogError("The snapshot activity record is invalid.") from error
 
 
-def _apply_checkpoint(config, host_id, revision, environ, body, identity):
-    action = "checkpoint_apply"
+def _apply_snapshot(config, host_id, revision, environ, body, identity):
+    action = "snapshot_apply"
 
     def page(content, status):
-        return _html_response("Apply checkpoint", content, status, public=False, identity=identity, config=config)
+        return _html_response("Apply snapshot", content, status, public=False, identity=identity, config=config)
 
     if not {"hosts_read", "hosts_write", "catalogs_read", "preview"}.issubset(identity.capabilities):
         return page("<p>Host write and catalog preview access are required.</p>", "403 Forbidden")
@@ -5038,7 +5038,7 @@ def _apply_checkpoint(config, host_id, revision, environ, body, identity):
     if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
         return page("<p>Submit the URL-encoded Apply form.</p>", "415 Unsupported Media Type")
     if not host_id or not re.fullmatch(r"[0-9a-f]{32}", revision):
-        return page("<p>Select a valid checkpoint.</p>", "400 Bad Request")
+        return page("<p>Select a valid snapshot.</p>", "400 Bad Request")
     try:
         fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=1)
         if set(fields) != {"csrf"} or not re.fullmatch(r"[0-9a-f]{64}", fields["csrf"][0]):
@@ -5046,44 +5046,44 @@ def _apply_checkpoint(config, host_id, revision, environ, body, identity):
         token = fields["csrf"][0]
     except (ValueError, UnicodeError):
         return page("<p>The Apply form is invalid.</p>", "400 Bad Request")
-    query = {"action": "host_view", "id": host_id, "checkpoint": revision}
-    review = html.escape(urlencode({**query, "checkpoint_restore": "1"}))
+    query = {"action": "host_view", "id": host_id, "snapshot": revision}
+    review = html.escape(urlencode({**query, "snapshot_restore": "1"}))
     step = "Lock restore destinations"
     try:
-        root = _checkpoint_root(config)
-        pending_path = os.path.join(root, CHECKPOINT_PENDING)
-        latest_path = os.path.join(root, CHECKPOINT_LATEST)
+        root = _snapshot_root(config)
+        pending_path = os.path.join(root, SNAPSHOT_PENDING)
+        latest_path = os.path.join(root, SNAPSHOT_LATEST)
         with ExitStack() as stack:
             for lock in ("hosts.yaml.lock", "dhcp-reservations.lock", "host-publications.lock", "inventory-publication.lock"):
-                stack.enter_context(_managed_file_lock(config.lock_dir, lock, "Checkpoint restore"))
-            pending = _checkpoint_pending(root)
+                stack.enter_context(_managed_file_lock(config.lock_dir, lock, "Snapshot restore"))
+            pending = _snapshot_pending(root)
             if pending:
-                return page(_checkpoint_recovery_notice(pending), "409 Conflict")
-            step = "Read the checkpoint and recheck the restore plan"
+                return page(_snapshot_recovery_notice(pending), "409 Conflict")
+            step = "Read the snapshot and recheck the restore plan"
             try:
-                saved = _checkpoint_read(os.path.join(root, _checkpoint_prefix(host_id) + revision + ".json"), host_id, revision)
+                saved = _snapshot_read(os.path.join(root, _snapshot_prefix(host_id) + revision + ".json"), host_id, revision)
             except FileNotFoundError:
-                return page("<p>The checkpoint was not found.</p>", "404 Not Found")
-            _, selected, plan, conflicts = _checkpoint_restore_state(config, host_id, saved)
-            if (conflicts or not _checkpoint_apply_eligible(plan)
-                or not hmac.compare_digest(token, _checkpoint_apply_token(secret, identity, saved, plan))):
+                return page("<p>The snapshot was not found.</p>", "404 Not Found")
+            _, selected, plan, conflicts = _snapshot_restore_state(config, host_id, saved)
+            if (conflicts or not _snapshot_apply_eligible(plan)
+                or not hmac.compare_digest(token, _snapshot_apply_token(secret, identity, saved, plan))):
                 raise HostCatalogConflict("The restore could not be verified. Preview it again to check current settings and destinations.")
             references = saved.get("references")
             if references is None:
                 references = _host_catalog_references(selected, load_catalog(config.templates_file))
-            recent = _checkpoint_activity(root)
-            latest, _ = _managed_file_snapshot(latest_path, "checkpoint activity", create=True, max_bytes=32768)
+            recent = _snapshot_activity(root)
+            latest, _ = _managed_file_snapshot(latest_path, "snapshot activity", create=True, max_bytes=32768)
             changes = []
             for row in plan:
                 if row.status == "Current":
                     continue
                 original, previous = _managed_file_snapshot(row.target, row.label, create=True)
-                if _checkpoint_target_snapshot(original, previous) != row.baseline:
+                if _managed_file_state(original, previous) != row.baseline:
                     raise HostCatalogConflict("A restore destination changed. Preview the restore again.")
                 mode = stat.S_IMODE(original.st_mode) if original is not None else 0o640
                 changes.append((row, original, previous, mode | (stat.S_IROTH if row.kind == "boot" else 0)))
             if not changes:
-                raise HostCatalogConflict("The host and all outputs already match this checkpoint.")
+                raise HostCatalogConflict("The host and all outputs already match this snapshot.")
             for row, _, _, _ in changes:
                 if row.kind == "dhcp":
                     step = "Validate the proposed DHCP configuration"
@@ -5099,10 +5099,10 @@ def _apply_checkpoint(config, host_id, revision, environ, body, identity):
                     recovery_files.append({"target": row.target, "backup": backup, "previous": row.baseline,
                                            "proposed_sha256": _host_catalog_revision(row.content), "proposed_mode": mode})
                 _host_edit_audit(audit, identity, event_id, host_id, "prepared", action)
-                record = {"host_id": host_id, "checkpoint": revision, "actor": identity.username,
+                record = {"host_id": host_id, "snapshot": revision, "actor": identity.username,
                           "audit_event_id": event_id, "started_at": datetime.now(timezone.utc).isoformat(),
                           "files": recovery_files}
-                _install_managed_file(pending_path, "checkpoint recovery record", None, json.dumps(record).encode(), 0o600)
+                _install_managed_file(pending_path, "snapshot recovery record", None, json.dumps(record).encode(), 0o600)
                 attempted = []
                 try:
                     for row, original, previous, mode in changes:
@@ -5110,23 +5110,23 @@ def _apply_checkpoint(config, host_id, revision, environ, body, identity):
                         attempted.append((row, original, previous, mode))
                         _install_managed_file(row.target, row.label, original, row.content, mode)
                 except (OSError, CatalogError, HostCatalogConflict) as error:
-                    failed = _rollback_checkpoint(attempted)
+                    failed = _rollback_snapshot(attempted)
                     _host_edit_audit(audit, identity, event_id, host_id, "rollback_incomplete" if failed else "rolled_back", action)
                     if failed:
-                        return page("<p>Rollback incomplete. Check the recovery files.</p>" + _checkpoint_recovery_notice(record), "500 Internal Server Error")
-                    _clear_checkpoint_recovery(pending_path)
+                        return page("<p>Rollback incomplete. Check the recovery files.</p>" + _snapshot_recovery_notice(record), "500 Internal Server Error")
+                    _clear_snapshot_recovery(pending_path)
                     detail = _file_error_detail(config, step, error) if isinstance(error, OSError) else ""
                     return page("<p>Restore failed. All attempted file changes were rolled back.</p>" + detail, "500 Internal Server Error")
-                step = "Record the completed checkpoint restore"
+                step = "Record the completed snapshot restore"
                 for row in plan:
                     if row.kind in ("boot", "kickstart"):
                         _record_publication(config, row.kind, host_id, identity.username, row.target, row.locator, row.content, references)
-                result = {"host_id": host_id, "checkpoint": revision, "actor": identity.username, "name": saved["name"],
+                result = {"host_id": host_id, "snapshot": revision, "actor": identity.username, "name": saved["name"],
                           "timestamp": datetime.now(timezone.utc).isoformat(), "audit_event_id": event_id}
                 history = json.dumps([result, *recent[:4]], ensure_ascii=False).encode("utf-8")
-                _install_managed_file(latest_path, "checkpoint activity", latest, history, 0o600)
+                _install_managed_file(latest_path, "snapshot activity", latest, history, 0o600)
                 _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
-                _clear_checkpoint_recovery(pending_path)
+                _clear_snapshot_recovery(pending_path)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))}</p><p><a href="?{review}">Preview restore</a></p>', "409 Conflict")
     except CatalogError as error:
@@ -5137,8 +5137,8 @@ def _apply_checkpoint(config, host_id, revision, environ, body, identity):
     except OSError as error:
         return page("<p>Restore could not be confirmed. Check Operations, the live files, and the audit log.</p>"
                     + _file_error_detail(config, step, error), "500 Internal Server Error")
-    query["result"] = "checkpoint_applied"
-    return Response("303 See Other", (("Location", f"?{urlencode(query)}#configuration-checkpoints"),
+    query["result"] = "snapshot_applied"
+    return Response("303 See Other", (("Location", f"?{urlencode(query)}#configuration-snapshots"),
                                      ("Cache-Control", "no-store")), b"")
 
 
@@ -5631,8 +5631,8 @@ def _catalog_retirement_blockers(config, catalog, record_id, catalogs):
         name = (item.get("hostname") if source == "hosts" else item.get("name")) or item["id"]
         label = "Host" if source == "hosts" else "Template"
         blockers.append(f"{label} {name} references this record.")
-    if os.path.isabs(config.generated_output_dir) and _checkpoint_pending(config.generated_output_dir):
-        blockers.append("Resolve the interrupted checkpoint apply before retiring records.")
+    if os.path.isabs(config.generated_output_dir) and _snapshot_pending(config.generated_output_dir):
+        blockers.append("Resolve the interrupted snapshot apply before retiring records.")
     return blockers + _published_catalog_references(config, catalog, record_id, catalogs["hosts"])
 
 
@@ -5650,7 +5650,7 @@ def _published_catalog_references(config, catalog, record_id, hosts):
             if not _inside(record["target"], root):
                 raise CatalogError("A published configuration target is outside its configured root.")
             try:
-                revision = _checkpoint_target_revision(record["target"], label)
+                revision = _snapshot_target_revision(record["target"], label)
             except FileNotFoundError:
                 continue
             if revision["sha256"] == record.get("sha256"):
@@ -6003,7 +6003,7 @@ def _network_editor(config, identity, environ, params, body):
                         lock = f"template-source-{_host_catalog_revision(os.fsencode(path))}.lock"
                         locks.enter_context(_managed_file_lock(config.lock_dir, lock, "Template source"))
                 plan = _network_plan(config, network_id, fields)
-            signature = json.dumps([fields["delete"], [(path, _checkpoint_target_snapshot(metadata, old),
+            signature = json.dumps([fields["delete"], [(path, _managed_file_state(metadata, old),
                          _host_catalog_revision(new)) for path, metadata, old, new in plan]], sort_keys=True)
             token = _host_edit_token(secret, identity.username, network_id or fields["new_id"], signature, action)
             if fields["intent"] == "preview":
@@ -6059,27 +6059,27 @@ def _network_editor(config, identity, environ, params, body):
                 if len(plan) > 1:
                     for path, metadata, old, new in plan:
                         backup = _backup_published_file(config, "network-change", path, old, new, target_id, identity.username) if old is not None else None
-                        recovery.append({"target": path, "backup": backup, "previous": _checkpoint_target_snapshot(metadata, old),
+                        recovery.append({"target": path, "backup": backup, "previous": _managed_file_state(metadata, old),
                                          "proposed_sha256": _host_catalog_revision(new)})
                     _install_managed_file(pending, "network recovery record", None, json.dumps(recovery).encode(), 0o600)
                 try:
                     for path, metadata, old, new in plan:
                         mode = stat.S_IMODE(metadata.st_mode) if metadata is not None else 0o640
-                        row = CheckpointOutput("network", "network configuration", path, True, "", "", new,
-                                               _checkpoint_target_snapshot(metadata, old), None)
+                        row = SnapshotOutput("network", "network configuration", path, True, "", "", new,
+                                               _managed_file_state(metadata, old), None)
                         attempted.append((row, metadata, old, mode))
                         _install_managed_file(path, row.label, metadata, new, mode)
                 except (OSError, CatalogError, HostCatalogConflict):
-                    failed = _rollback_checkpoint(attempted)
+                    failed = _rollback_snapshot(attempted)
                     _host_edit_audit(audit, identity, event, target_id, "rollback_incomplete" if failed else "rolled_back", action)
                     if failed:
                         return page("<p>Rollback was incomplete. Review network-change-pending.json in LOCK_DIR.</p>", "500 Internal Server Error")
                     if recovery:
-                        _clear_checkpoint_recovery(pending)
+                        _clear_snapshot_recovery(pending)
                     raise
                 _host_edit_audit(audit, identity, event, target_id, "saved", action)
                 if recovery:
-                    _clear_checkpoint_recovery(pending)
+                    _clear_snapshot_recovery(pending)
     except HostCatalogConflict as error:
         return page(f"<p>{html.escape(str(error))}</p>", "409 Conflict")
     except CatalogError as error:
@@ -6721,7 +6721,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         cancel_url = "?action=hosts" if creating else detail_url
     update_url = "?" + urlencode({"action": submit_action, "id": record_id})
 
-    checkpoint_name = ""
+    snapshot_name = ""
 
     def form(hostname, description, tags, roles, references, revision, error="",
              interface_edits=None, new_nics=None, removed_nics=(), variables_text=None):
@@ -7066,23 +7066,23 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             })();
             </script>"""
         )
-        checkpoint_controls = ""
+        snapshot_controls = ""
         if not creating and "generate" in identity.capabilities:
-            checkpoint_token = ""
+            snapshot_token = ""
             availability = ""
             try:
-                _, settings, outputs = _checkpoint_for_host_edit(config, current_host, catalogs, findings)
+                _, settings, outputs = _snapshot_for_host_edit(config, current_host, catalogs, findings)
             except (CatalogError, OSError):
-                availability = "<p>The current configuration is unavailable for checkpointing.</p>"
+                availability = "<p>The current configuration is unavailable for snapshoting.</p>"
             else:
-                checkpoint_token = _checkpoint_token(secret, identity, record_id, settings, outputs)
-            checkpoint_controls = (
+                snapshot_token = _snapshot_token(secret, identity, record_id, settings, outputs)
+            snapshot_controls = (
                 '<fieldset><legend>Before saving</legend>'
-                '<label for="checkpoint-before-name">Checkpoint name '
-                '<small>(optional, leave blank to save without a checkpoint)</small></label>'
-                f'<input id="checkpoint-before-name" name="checkpoint_name" maxlength="120" '
-                f'value="{html.escape(checkpoint_name, quote=True)}">'
-                f'<input type="hidden" name="checkpoint_before" value="{checkpoint_token}">'
+                '<label for="snapshot-before-name">Snapshot name '
+                '<small>(optional, leave blank to save without a snapshot)</small></label>'
+                f'<input id="snapshot-before-name" name="snapshot_name" maxlength="120" '
+                f'value="{html.escape(snapshot_name, quote=True)}">'
+                f'<input type="hidden" name="snapshot_before" value="{snapshot_token}">'
                 f'{availability}</fieldset>'
             )
         return message + (
@@ -7099,7 +7099,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             '<p><button type="submit">Save</button> <a href="{}">Cancel</a></p></form>'
         ).format(
             *(html.escape(value, quote=True) for value in (update_url, revision, token, hostname, description, tags, variables_text)),
-            variable_help, _host_role_picker(roles, role_options) + "".join(selectors), checkpoint_controls, html.escape(cancel_url, quote=True),
+            variable_help, _host_role_picker(roles, role_options) + "".join(selectors), snapshot_controls, html.escape(cancel_url, quote=True),
         )
 
     if required_method == "GET":
@@ -7134,13 +7134,13 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         expected_fields = {"hostname", "description", "tags", "variables", "enabled", "provisioning_state", "provisioning_interface", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
-        checkpoint_before = []
+        snapshot_before = []
         if not creating:
-            checkpoint_before = fields.pop("checkpoint_before", [])
-            names = fields.pop("checkpoint_name", [""])
-            if len(checkpoint_before) > 1 or len(names) != 1:
+            snapshot_before = fields.pop("snapshot_before", [])
+            names = fields.pop("snapshot_name", [""])
+            if len(snapshot_before) > 1 or len(names) != 1:
                 raise ValueError
-            checkpoint_name = names[0].strip()
+            snapshot_name = names[0].strip()
         removed_nics = tuple(fields.pop("remove_nic", []))
         if any(not INTERFACE_NAME_PATTERN.fullmatch(name) for name in removed_nics) or len(set(removed_nics)) != len(removed_nics):
             raise ValueError
@@ -7199,11 +7199,11 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     variables_text = fields["variables"][0]
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
-    if checkpoint_name and "generate" not in identity.capabilities:
-        return page("<p>Generate permission is required to save a checkpoint.</p>", "403 Forbidden")
-    if checkpoint_name and (len(checkpoint_name) > 120 or not checkpoint_name.isprintable()):
+    if snapshot_name and "generate" not in identity.capabilities:
+        return page("<p>Generate permission is required to save a snapshot.</p>", "403 Forbidden")
+    if snapshot_name and (len(snapshot_name) > 120 or not snapshot_name.isprintable()):
         return page(form(hostname, description, tags, roles, references, revision,
-                         "Enter a printable checkpoint name of up to 120 characters.",
+                         "Enter a printable snapshot name of up to 120 characters.",
                          interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     try:
         template_variables = _parse_template_variables(variables_text)
@@ -7363,19 +7363,19 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     tuple(new_interfaces), removed_nics, create=creating,
                     template_variables=template_variables,
                 )
-                if checkpoint_name or (not creating and config.enable_dhcp_apply):
+                if snapshot_name or (not creating and config.enable_dhcp_apply):
                     previous_catalogs, previous_findings = _validated_catalog_snapshot(config, payload)
-                if checkpoint_name:
+                if snapshot_name:
                     original = next((item for item in previous_catalogs["hosts"] if item["id"] == record_id), None)
-                    with _managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"):
-                        root, settings, outputs = _checkpoint_for_host_edit(
+                    with _managed_file_lock(config.lock_dir, "snapshots.lock", "Configuration snapshots"):
+                        root, settings, outputs = _snapshot_for_host_edit(
                             config, original, previous_catalogs, previous_findings,
                         )
-                        expected = _checkpoint_token(secret, identity, record_id, settings, outputs)
-                        if not checkpoint_before or not hmac.compare_digest(checkpoint_before[0], expected):
-                            raise CatalogError("The checkpoint could not be verified. Review the edit form and save again.")
-                        step = "Save a checkpoint of the current host configuration"
-                        _write_checkpoint(root, audit, identity, original, previous_catalogs, checkpoint_name,
+                        expected = _snapshot_token(secret, identity, record_id, settings, outputs)
+                        if not snapshot_before or not hmac.compare_digest(snapshot_before[0], expected):
+                            raise CatalogError("The snapshot could not be verified. Review the edit form and save again.")
+                        step = "Save a snapshot of the current host configuration"
+                        _write_snapshot(root, audit, identity, original, previous_catalogs, snapshot_name,
                                           "", settings, outputs)
                 if config.enable_dhcp_apply and action == "host_update":
                     current_catalogs, current_findings = _validated_catalog_snapshot(config, updated)
@@ -7503,14 +7503,14 @@ def dispatch(
         return _html_response("Settings", content, public=False, identity=identity, config=active)
     if action in ("settings_edit", "settings_update"):
         return _edit_settings(action, environ, body, active, identity, site_config_path)
-    if action == "checkpoint_apply":
-        return _apply_checkpoint(active, _query_value(params, "id"), _query_value(params, "checkpoint"),
+    if action == "snapshot_apply":
+        return _apply_snapshot(active, _query_value(params, "id"), _query_value(params, "snapshot"),
                                  environ, body, identity)
-    if action == "checkpoint_rename":
-        return _rename_checkpoint(active, _query_value(params, "id"), _query_value(params, "checkpoint"),
+    if action == "snapshot_rename":
+        return _rename_snapshot(active, _query_value(params, "id"), _query_value(params, "snapshot"),
                                   environ, body, identity)
-    if action == "checkpoint_save":
-        return _save_checkpoint(active, _query_value(params, "id"), _query_value(params, "source"), environ, body, identity)
+    if action == "snapshot_save":
+        return _save_snapshot(active, _query_value(params, "id"), _query_value(params, "source"), environ, body, identity)
     if action in ("save_catalog_view", "record_catalog_search"):
         return _save_catalog_view(active, identity, environ, body, action)
     if action in ("search_history", "search_history_update"):
@@ -7694,7 +7694,7 @@ def dispatch(
         if can_validate:
             if catalog_action == "hosts":
                 if "catalogs_read" in identity.capabilities:
-                    detail += _host_checkpoints(
+                    detail += _host_snapshots(
                         active, record, catalogs, findings, identity,
                         environ.get("PROVMANAGER_CSRF_SECRET", ""), params,
                     )

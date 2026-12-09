@@ -4,7 +4,7 @@
 from dataclasses import replace
 from pathlib import Path
 
-from provmanager import Config, Identity, _checkpoint_restore_conflicts, dispatch, validate_catalogs, yaml
+from provmanager import Config, Identity, _snapshot_restore_conflicts, dispatch, validate_catalogs, yaml
 
 
 def _catalog(path: Path, records: str) -> None:
@@ -477,12 +477,12 @@ def test_private_ipv4_subnets_are_scoped_by_network_and_cannot_overlap_per_host(
         return [finding for finding in validate_catalogs(config) if finding.severity == "error"]
 
     assert not errors()
-    assert not _checkpoint_restore_conflicts(config, first, [first, second], networks)
+    assert not _snapshot_restore_conflicts(config, first, [first, second], networks)
     second["network_interfaces"] = {"lab": "eth0"}
     second["interfaces"]["eth0"]["ipv4_netmask"] = "255.255.255.0"
     duplicate, = errors()
     assert "reuses an IPv4 address" in duplicate.message
-    assert _checkpoint_restore_conflicts(config, first, [first, second], networks)
+    assert _snapshot_restore_conflicts(config, first, [first, second], networks)
     second["interfaces"]["eth0"]["ipv4_address"] = "192.168.20.11"
     second["network_interfaces"]["storage"] = "eth1"
     second["interfaces"]["eth1"] = {"mac_address": "02:00:00:00:00:03"}
