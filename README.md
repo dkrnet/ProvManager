@@ -11,7 +11,7 @@ ProvManager is designed to make host provisioning easier to administer without r
 - A straightforward browser interface deployed as a Python CGI application.
 - Canonical, human-inspectable YAML records.
 - Operating-system group–based permissions.
-- Clear separation between editing records, previewing changes, saving checkpoints, and applying configuration.
+- Clear separation between editing records, previewing changes, saving snapshots, and applying configuration.
 - Auditable changes, safe file updates, and recovery from failed operations.
 - Compatibility with controlled or air-gapped environments.
 
@@ -39,8 +39,8 @@ Provisioning is organized into separate stages:
 
 1. **Validate** host and catalog data, references, boot sources, and template inputs.
 2. **Preview** the proposed inventory, DHCP, boot, and Kickstart content without applying changes.
-3. **Save a checkpoint** for the host's validated settings and outputs.
-4. **Apply** a saved checkpoint after confirmation, backups, and revalidation.
+3. **Save a snapshot** for the host's validated settings and outputs.
+4. **Apply** a saved snapshot after confirmation, backups, and revalidation.
 5. **Run Ansible manually** using the published inventory. In-app job submission, execution, and tracking are planned for a future release.
 
 Apply requires explicit permission and confirmation. DHCP service reload is manual.
@@ -53,7 +53,7 @@ Authentication is delegated to the HTTP authentication layer, which passes the a
 | --- | --- | --- |
 | `pm_admins` | Application Admin | Full record and operational settings management; authorized provisioning operations; audit access |
 | `pm_auditors` | Application Auditor | Read-only access to records, operational settings, and audit data |
-| `pm_prvadmins` | Provisioning Admin | Manage records, save checkpoints, and apply configuration; read settings |
+| `pm_prvadmins` | Provisioning Admin | Manage records, save snapshots, and apply configuration; read settings |
 | `pm_prvusers` | Provisioning User | Manage hosts; view catalogs; preview configurations and inventory |
 | `pm_viewers` | Provisioning Viewer | Read-only access to provisioning records and permitted non-sensitive previews |
 
@@ -85,7 +85,7 @@ Python 3.13 is not part of the initial supported runtime range because the stand
 | Published Kickstart files | `/data/provisioning/kickstart/` |
 | Ansible content | `/data/provisioning/ansible/` |
 | Generated inventory | `/data/provisioning/ansible/inventory/hosts.yml` |
-| Private configuration checkpoints | `/data/provisioning/generated/` |
+| Private configuration snapshots | `/data/provisioning/generated/` |
 | Lock files | `/data/provisioning/locks/` |
 | Backups | `/data/provisioning/backups/` |
 | Per-user preferences | `/data/provisioning/user-config/` |
@@ -266,42 +266,41 @@ what was published. The detail page shows these in **Published references**.
 enable it. Retire and Restore preserve the record's ID and source files and
 are recorded in the audit log.
 
-### Save a host configuration checkpoint
+### Save a host configuration snapshot
 
-Open a host's details and select **Create checkpoint** under
-**Configuration checkpoints**. The preview shows the rendered UEFI boot and
+Open a host's details and select **Create snapshot** under
+**Configuration snapshots**. The preview shows the rendered UEFI boot and
 Kickstart files, the host's DHCP reservation, and its Ansible inventory entry
 with group memberships. If all four outputs are available, users with
 Generate permission can enter a name and optional description and select
-**Save checkpoint**.
+**Save snapshot**.
 
-When editing a host without a checkpoint that matches its current configuration,
-**Save** first creates a **Before host edit** checkpoint if the original
-configuration is ready and you have Generate permission. To proceed without
-one, explicitly select **Save without checkpointing the current configuration**.
-If a required checkpoint cannot be saved, the host edit is blocked.
+When editing a host, users with Generate permission can enter a **Snapshot name**
+to save the current configuration as a snapshot before the edit. Leave the
+name blank to save the host edit without a snapshot. If a requested snapshot
+cannot be saved, the host edit is blocked.
 
-Open any saved set from **Checkpoint history** on the host. Use **Rename checkpoint**
+Open any saved set from **Snapshot history** on the host. Use **Rename snapshot**
 to change its display name. Its ID, saved settings, and outputs are preserved.
-The checkpoint page shows the
+The snapshot page shows the
 saved outputs and host settings even after the current settings change. The
 CGI account needs write access to the private `GENERATED_OUTPUT_DIR`, the
-configured lock directory, and the audit log. Saving a checkpoint leaves the
+configured lock directory, and the audit log. Saving a snapshot leaves the
 host catalog and published files untouched.
 
-Users with Apply and host write permissions can apply a saved checkpoint.
+Users with Apply and host write permissions can apply a saved snapshot.
 Select **Preview restore** first. The preview lists host fields and file destinations that would
 change. It shows the full proposed DHCP reservations and Ansible inventory
 using the saved settings for this host and the current settings for every
 other host. Conflicts identify the value and the host that uses it. If
 resolving a conflict requires different host settings, open the saved set
-and select **Clone checkpoint**. Edit the saved host settings in YAML, enter
+and select **Clone snapshot**. Edit the saved host settings in YAML, enter
 a new name, and select **Preview cloned configuration**. Once the checks pass, select
-**Save as new checkpoint**. The new checkpoint links back to its source.
-The draft and save leave the original checkpoint, host catalog, and
+**Save as new snapshot**. The new snapshot links back to its source.
+The draft and save leave the original snapshot, host catalog, and
 published files untouched. Restore preview is read-only.
 
-Select **Apply checkpoint** to restore the saved host settings and publish
+Select **Apply snapshot** to restore the saved host settings and publish
 the affected outputs. Enable publishing for each output that will change.
 The CGI account needs permission to replace the host catalog and changed
 outputs, and to write to `BACKUP_DIR`, `LOCK_DIR`, the generated-output
@@ -314,8 +313,8 @@ available for an administrator to review.
 
 If an apply is interrupted, **Operations** shows the destinations and backup
 paths. Verify and reconcile the host catalog and published files before
-removing `checkpoint-restore-pending.json` from `GENERATED_OUTPUT_DIR`.
-ProvManager blocks another checkpoint apply while that record exists.
+removing `snapshot-restore-pending.json` from `GENERATED_OUTPUT_DIR`.
+ProvManager blocks another snapshot apply while that record exists.
 
 
 ### Check provisioning status
@@ -333,8 +332,8 @@ full Ansible inventory on disk with the output ProvManager would publish.
 Each reports **Current**, **Update required**, or **Unable to check**. Reload
 the DHCP service manually after changing reservations.
 
-**Recent checkpoint activity** shows the last five successful restores and
-flags interrupted checkpoint applies.
+**Recent snapshot activity** shows the last five successful restores and
+flags interrupted snapshot applies.
 
 Administrators with Apply permission can view **Published host files** on the
 **Operations** page. The table shows the most recent recorded Kickstart and
@@ -342,8 +341,8 @@ UEFI boot publication per host, including its path, status, and timestamp.
 ProvManager compares the recorded revision with the currently rendered output
 and checks whether the file on disk is present and matches.
 Use the publishing review links on Operations or the host detail page to
-publish output from the current settings and templates. A checkpoint restore
-preview compares against the saved checkpoint.
+publish output from the current settings and templates. A snapshot restore
+preview compares against the saved snapshot.
 
 Publication records are private JSON files under `LOCK_DIR`. When a file
 already matches the proposed output, confirming the publishing review
@@ -365,11 +364,11 @@ variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.
 
-### Recover an interrupted checkpoint apply
+### Recover an interrupted snapshot apply
 
 Wait for any active Apply request to finish, then pause other publishing
 operations while you investigate. Compare the live files with the previous
-and proposed SHA-256 values in `checkpoint-restore-pending.json`. To roll back, restore a
+and proposed SHA-256 values in `snapshot-restore-pending.json`. To roll back, restore a
 changed destination from its listed backup. For a destination that did not
 previously exist, remove the new file only after verifying it matches the
 recorded proposed checksum. Investigate any other difference before
@@ -408,9 +407,9 @@ The design requires:
 - Safe YAML parsing, input validation, and constrained filesystem paths.
 - Stable `fcntl` lock files, atomic replacement, and stale-edit detection for shared records.
 - Read-only previews that never modify deployed service files.
-- Source-revision checks and saved configuration checkpoints.
+- Source-revision checks and saved configuration snapshots.
 - Backups before active configuration changes, with documented rollback handling.
-- Explicit confirmation and role checks for publishing and checkpoint restores.
+- Explicit confirmation and role checks for publishing and snapshot restores.
 - Allowlisted executables and argument-array subprocess invocation rather than shell-interpolated commands.
 - Persistent audit events without passwords, secrets, or unnecessary sensitive output.
 - Automated regression tests that use isolated temporary files and simulated system integrations—not production provisioning resources.
@@ -491,7 +490,7 @@ python3 -m venv .venv
    installed from RHEL 9 installation media. Verify that Apache loads the
    form, session, session-cookie, and PAM modules listed in the example.
    Apache passes `REMOTE_USER` to ProvManager.
-   For editing, checkpoint creation, or publishing, generate a site secret
+   For editing, snapshot creation, or publishing, generate a site secret
    with `openssl rand -hex 32`. Set it in the administrator-only Apache
    configuration, inside the `<Location>` for the CGI.
 
@@ -533,7 +532,7 @@ python3 -m venv .venv
    for that exact path. Verify access by saving an edit and opening
    **Audit Log** as an Application Admin.
 
-   For checkpoints, create a private writable `GENERATED_OUTPUT_DIR`
+   For snapshots, create a private writable `GENERATED_OUTPUT_DIR`
    separate from source and publishing directories. Provision private
    `BACKUP_DIR` for publishing and restores, and private
    `PER_USER_CONFIG_DIR` for saved views and search history.
@@ -686,13 +685,17 @@ networks are available to hosts using that template. In **Add host**,
 to select its networks. Each network can be assigned to one interface per
 host. If the interface has no
 connection name, ProvManager uses the first mapped network with a default.
-For example, `Storage {{ interface }}` becomes `Storage eno2` on interface
-`eno2`. An explicit interface connection name takes precedence.
+Use `{{ interface_key }}`, `{{ interface_name }}`, or `{{ device_name }}`
+in a default or explicitly entered connection name. For example,
+`Storage {{ device_name }}` becomes `Storage eno2` for device `eno2`.
+An explicit interface connection name takes precedence.
 
 To validate static IPv4 assignments, enter the network address (for example,
 `192.168.20.0`) and netmask (`255.255.255.0` or `/24`). Leave both fields
 blank for a network without a defined subnet. On a mapped interface, enter
-a usable address in the subnet and the matching netmask. Subnet changes that
+a usable address in the subnet. Leave the netmask or gateway blank to use
+the network’s netmask or optional gateway. An entered netmask must match
+the subnet, and an entered gateway must be on that subnet. Subnet changes that
 would invalidate current host assignments are blocked.
 
 RFC 1918 private subnets may overlap across managed networks. An enabled
@@ -705,8 +708,8 @@ provisioning IPs because it has no separate address spaces.
 Use **Edit network** to change the display name, template key, connection
 default, or subnet. The key change preview lists the affected host catalog, template
 catalog, and sources. Apply creates backups before updating dependent
-files. ProvManager retains published files and saved checkpoints. A saved
-checkpoint with managed networks resolves each network's current template
+files. ProvManager retains published files and saved snapshots. A saved
+snapshot with managed networks resolves each network's current template
 key when previewing a restore. **Delete network** is available once its
 host and template references have been removed.
 
@@ -796,15 +799,15 @@ Run `./build.sh` for a development version such as `1.0.0-dev.N+GITID`, or `./bu
 
 ### Backup and restore
 
-Back up the catalogs, site configuration, template sources, checkpoint
+Back up the catalogs, site configuration, template sources, snapshot
 directory, and application state using your site's backup procedures.
 Preserve ownership, permissions, and security labels. ProvManager stores
-backups of changed destinations during checkpoint Apply in `BACKUP_DIR`.
+backups of changed destinations during snapshot Apply in `BACKUP_DIR`.
 Direct publishing and source editing also back up files before replacement.
 Direct DHCP Apply stores its previous managed include under `LOCK_DIR`.
-For a host rollback, use [checkpoint restore](#save-a-host-configuration-checkpoint).
+For a host rollback, use [snapshot restore](#save-a-host-configuration-snapshot).
 For an interrupted Apply, use the
-[checkpoint recovery procedure](#recover-an-interrupted-checkpoint-apply).
+[snapshot recovery procedure](#recover-an-interrupted-snapshot-apply).
 
 ## Intended audience and scope
 

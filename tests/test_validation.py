@@ -4,7 +4,7 @@
 from dataclasses import replace
 from pathlib import Path
 
-from provmanager import Config, Identity, _checkpoint_restore_conflicts, dispatch, validate_catalogs, yaml
+from provmanager import Config, Identity, _snapshot_restore_conflicts, dispatch, validate_catalogs, yaml
 
 
 def _catalog(path: Path, records: str) -> None:
@@ -477,17 +477,43 @@ def test_private_ipv4_subnets_are_scoped_by_network_and_cannot_overlap_per_host(
         return [finding for finding in validate_catalogs(config) if finding.severity == "error"]
 
     assert not errors()
-    assert not _checkpoint_restore_conflicts(config, first, [first, second], networks)
+    assert not _snapshot_restore_conflicts(config, first, [first, second], networks)
     second["network_interfaces"] = {"lab": "eth0"}
     second["interfaces"]["eth0"]["ipv4_netmask"] = "255.255.255.0"
     duplicate, = errors()
     assert "reuses an IPv4 address" in duplicate.message
-    assert _checkpoint_restore_conflicts(config, first, [first, second], networks)
+    assert _snapshot_restore_conflicts(config, first, [first, second], networks)
     second["interfaces"]["eth0"]["ipv4_address"] = "192.168.20.11"
     second["network_interfaces"]["storage"] = "eth1"
     second["interfaces"]["eth1"] = {"mac_address": "02:00:00:00:00:03"}
     overlap, = errors()
     assert "overlapping IPv4 subnets on this host" in overlap.message
+
+
+def test_mac_can_be_shared_by_tagged_interfaces_on_the_same_parent_only(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    mac = "02:00:00:00:00:30"
+    first = {"device_name": "eno2np0.30", "mac_address": mac, "vlan_id": 30}
+    second = {"device_name": "eno2np0.40", "mac_address": mac, "vlan_id": 40}
+    tagged = {"id": "tagged", "hostname": "tagged.example", "provisioning_interface": "storage",
+              "interfaces": {"storage": first, "backup": second}}
+
+    def findings(*hosts):
+        Path(config.hosts_file).write_text(yaml.safe_dump({"schema_version": 1, "records": list(hosts)}))
+        return [item for item in validate_catalogs(config) if item.severity == "error"]
+
+    assert not findings(tagged)
+    second["device_name"] = "eno2np0"
+    assert not findings(tagged)
+    second["device_name"] = "eno3.40"
+    assert "same parent device" in findings(tagged)[0].message
+    second["device_name"] = "eno2np0.40"
+    del first["vlan_id"]
+    assert "must have a VLAN ID" in findings(tagged)[0].message
+    first["vlan_id"] = 30
+    another = {"id": "other", "hostname": "other.example", "provisioning_interface": "storage",
+               "interfaces": {"storage": first}}
+    assert "another enabled host" in findings(tagged, another)[0].message
 
 
 def test_disabled_host_does_not_reserve_network_identifiers(tmp_path: Path) -> None:

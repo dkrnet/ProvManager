@@ -139,8 +139,8 @@ def test_settings_edit_only_updates_allowlisted_values(tmp_path: Path) -> None:
 def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     log = tmp_path / "audit.log"
     events = [
-        {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "checkpoint_apply",
-         "target_ids": ["checkpoint-host"], "outcome": "rolled_back", "summary": "secret details"},
+        {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "snapshot_apply",
+         "target_ids": ["snapshot-host"], "outcome": "rolled_back", "summary": "secret details"},
         {"timestamp": "2026-11-28T12:00:00+00:00", "actor": "old-admin", "action": "host_update",
          "target_ids": ["host-a"], "outcome": "saved", "summary": "ignored"},
         {"timestamp": "2026-11-30T15:30:00Z", "actor": "<editor>", "action": "role_update",
@@ -168,15 +168,15 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert b'<div class="list-summary"><span>3 matching audit event(s)</span><form class="pagination"' in result.body
     assert b'</form></div><table>' in result.body
     page_two = _dispatch("action=audit&page=2", auditor, config)
-    assert b"checkpoint-host" in page_two.body and b"secret details" not in page_two.body
+    assert b"snapshot-host" in page_two.body and b"secret details" not in page_two.body
     assert page_two.body.count(b'<option value="2" selected>2</option>') == 2
     assert b"Host host-a" in _dispatch("action=audit&page=3", auditor, config).body
     filtered = _dispatch(
-        "action=audit&from=2026-11-30&actor=admin&resource=checkpoint-host&event=checkpoint_apply&outcome=any_failure",
+        "action=audit&from=2026-11-30&actor=admin&resource=snapshot-host&event=snapshot_apply&outcome=any_failure",
         auditor, config,
     )
     assert b"1 matching audit event" in filtered.body and b"Rolled back" in filtered.body
-    assert filtered.body.count(b'<input type="hidden" name="resource" value="checkpoint-host">') == 2
+    assert filtered.body.count(b'<input type="hidden" name="resource" value="snapshot-host">') == 2
     assert _dispatch("action=audit&from=2026-12-01&to=2026-11-30", auditor, config).status.startswith("400")
     assert log.read_bytes() == original
 
@@ -542,7 +542,7 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
     assert validation.status == "200 OK" and b"Invalid address" in validation.body
     user_page = _dispatch("action=operations", user, config)
     assert user_page.status == "200 OK" and b"DHCP reservations" in user_page.body
-    assert b'id="checkpoint-activity"' not in user_page.body
+    assert b'id="snapshot-activity"' not in user_page.body
     assert _dispatch("action=operations", viewer, config).status == "403 Forbidden"
     post = dispatch({"QUERY_STRING": "action=operations", "REMOTE_USER": admin.username, "REQUEST_METHOD": "POST"},
                     config=config, identity_resolver=lambda username, active: admin)
@@ -917,7 +917,7 @@ def test_publish_uefi_boot_configuration_uses_provisioning_mac(tmp_path: Path, m
     assert b"without traversal or symlink redirection" in request("boot_publish").body
 
 
-def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeypatch) -> None:
+def test_host_snapshots_save_clone_apply_and_roll_back(tmp_path: Path, monkeypatch) -> None:
     directories = {name: tmp_path / name for name in ("efi", "kickstart", "ansible", "locks", "backups", "generated", "template-sources")}
     for directory in directories.values():
         directory.mkdir()
@@ -949,13 +949,13 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
             {"id": "ks", "template_type": "kickstart", "content_path": str(kickstart)},
         ],
     }
-    def snapshot(active, host_payload=None):
+    def catalog_snapshot(active, host_payload=None):
         if host_payload is None:
             return catalogs, []
         host_records = provmanager._parse_catalog_document(host_payload)["records"]
         return {**catalogs, "hosts": host_records}, []
 
-    monkeypatch.setattr("provmanager._validated_catalog_snapshot", snapshot)
+    monkeypatch.setattr("provmanager._validated_catalog_snapshot", catalog_snapshot)
     admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
 
     def request(action, method="GET", body=b"", identity=admin):
@@ -995,56 +995,56 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     other = {"id": "other", "hostname": "other.example", "provisioning_state": "ready", "provisioning_interface": "eno1",
              "interfaces": {"eno1": {"mac_address": "02:00:00:00:00:02", "ipv4_address": "192.0.2.11"}}}
     catalogs["hosts"].append(other)
-    preview_action = "action=host_view&id=h&checkpoint_preview=1"
-    checkpoint_action = "action=checkpoint_save&id=h"
+    preview_action = "action=host_view&id=h&snapshot_preview=1"
+    snapshot_action = "action=snapshot_save&id=h"
     live = {path: path.read_bytes() for path in (boot_target, kickstart_target, dhcp, inventory)}
     protected = {Path(config.hosts_file): Path(config.hosts_file).read_bytes(), **live}
     audit_before = audit.read_bytes()
     preview = request(preview_action)
     assert b"host build.example {" in preview.body and b"builders:" in preview.body
     assert b'<a href="?action=host_view&amp;id=h">Cancel</a>' in preview.body
-    assert b">Create checkpoint</a>" in request("action=host_view&id=h").body
+    assert b">Create snapshot</a>" in request("action=host_view&id=h").body
     assert b"other.example" not in preview.body
     assert re.search('Retire host</a> · <a href="[^"]+">Validate host</a></p>'.encode(), preview.body)
     viewer_preview = request(preview_action, identity=viewer).body
     assert b">Validate host</a>" in viewer_preview
     assert b">Retire host</a>" not in viewer_preview
-    assert b"Save checkpoint" not in viewer_preview
+    assert b"Save snapshot" not in viewer_preview
     assert audit.read_bytes() == audit_before
 
-    def checkpoint_form(page, name):
+    def snapshot_form(page, name):
         token = re.search(rb'name="csrf" value="([0-9a-f]+)"', page.body)[1].decode()
         return urlencode({"csrf": token, "name": name, "description": "Known <good> settings"}).encode()
 
-    form = checkpoint_form(preview, "Baseline")
-    assert request(checkpoint_action).status == "405 Method Not Allowed"
-    assert request(checkpoint_action, "POST", form, viewer).status == "403 Forbidden"
+    form = snapshot_form(preview, "Baseline")
+    assert request(snapshot_action).status == "405 Method Not Allowed"
+    assert request(snapshot_action, "POST", form, viewer).status == "403 Forbidden"
     host["inventory_groups"] = ["changed"]
-    assert request(checkpoint_action, "POST", form).status == "409 Conflict"
-    assert not list(directories["generated"].glob("checkpoint-*"))
+    assert request(snapshot_action, "POST", form).status == "409 Conflict"
+    assert not list(directories["generated"].glob("snapshot-*"))
     host["inventory_groups"] = ["builders"]
-    saved = request(checkpoint_action, "POST", form)
+    saved = request(snapshot_action, "POST", form)
     assert saved.status == "303 See Other"
     assert all(path.read_bytes() == content for path, content in protected.items())
-    checkpoint, = directories["generated"].glob("checkpoint-*.json")
-    assert checkpoint.stat().st_mode & 0o777 == 0o600
-    assert audit.read_bytes().count(b'"action": "checkpoint_save"') == 2
+    snapshot, = directories["generated"].glob("snapshot-*.json")
+    assert snapshot.stat().st_mode & 0o777 == 0o600
+    assert audit.read_bytes().count(b'"action": "snapshot_save"') == 2
 
     host["inventory_groups"] = ["changed"]
     destination = dict(saved.headers)["Location"]
-    assert destination == "?action=host_view&id=h&result=checkpoint_saved#configuration-checkpoints"
+    assert destination == "?action=host_view&id=h&result=snapshot_saved#configuration-snapshots"
     host_detail = request(destination[1:].split("#")[0]).body
-    assert b"Checkpoint saved." in host_detail and b"Checkpoint history" in host_detail
+    assert b"Snapshot saved." in host_detail and b"Snapshot history" in host_detail
     assert b">Baseline</a>" in host_detail and b"Saved host settings" not in host_detail
-    revision = json.loads(checkpoint.read_bytes())["revision"]
-    location = f"action=host_view&id=h&checkpoint={revision}"
-    reviewed_checkpoint = request(location)
-    assert b"Known &lt;good&gt; settings" in reviewed_checkpoint.body
-    assert b"builders:" in reviewed_checkpoint.body and b"changed:" not in reviewed_checkpoint.body
-    assert b"The checkpoint is unavailable." in request(location.replace("id=h&", "id=other&")).body
-    assert b">Preview restore</a>" in reviewed_checkpoint.body
-    restore_query = location + "&checkpoint_restore=1"
-    checkpoint_before = checkpoint.read_bytes()
+    revision = json.loads(snapshot.read_bytes())["revision"]
+    location = f"action=host_view&id=h&snapshot={revision}"
+    reviewed_snapshot = request(location)
+    assert b"Known &lt;good&gt; settings" in reviewed_snapshot.body
+    assert b"builders:" in reviewed_snapshot.body and b"changed:" not in reviewed_snapshot.body
+    assert b"The snapshot is unavailable." in request(location.replace("id=h&", "id=other&")).body
+    assert b">Preview restore</a>" in reviewed_snapshot.body
+    restore_query = location + "&snapshot_restore=1"
+    snapshot_before = snapshot.read_bytes()
     audit_after_save = audit.read_bytes()
     other["inventory_groups"] = ["other_group"]
     def write_hosts():
@@ -1067,7 +1067,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert b"Provisioning IPV4 address 192.0.2.10 is used by other.example (other)." in conflict
     assert b"Provisioning MAC address 02:00:00:00:00:01 is used by other.example (other)." in conflict
     assert b"Proposed DHCP reservations" not in conflict
-    assert checkpoint.read_bytes() == checkpoint_before
+    assert snapshot.read_bytes() == snapshot_before
     assert audit.read_bytes() == audit_after_save
     assert all(path.read_bytes() == content for path, content in protected.items())
 
@@ -1077,11 +1077,11 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     boot_target.write_bytes(b"# newer live boot configuration\n")
     backup_inputs = {path: path.read_bytes() for path in protected}
     boot.write_text("# A newer template\n", encoding="utf-8")
-    restore_submit = location.replace("action=host_view", "action=checkpoint_apply", 1)
+    restore_submit = location.replace("action=host_view", "action=snapshot_apply", 1)
 
     def restore_form():
         preview = request(restore_query).body
-        assert b">Apply checkpoint</button>" in preview
+        assert b">Apply snapshot</button>" in preview
         token = re.search(rb'name="csrf" value="([0-9a-f]+)"', preview)[1].decode()
         return urlencode({"csrf": token}).encode()
 
@@ -1097,7 +1097,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
         assert request(restore_submit, "POST", restore_form()).status == "400 Bad Request"
     assert all(path.read_bytes() == data for path, data in backup_inputs.items())
 
-    restore_pending = directories["generated"] / provmanager.CHECKPOINT_PENDING
+    restore_pending = directories["generated"] / provmanager.SNAPSHOT_PENDING
     with monkeypatch.context() as patch:
         def interrupt_host_catalog(target, label, original, content, mode):
             if target == config.hosts_file:
@@ -1109,7 +1109,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
             request(restore_submit, "POST", restore_form())
     marker = json.loads(restore_pending.read_bytes())
     assert any(item["target"] == config.hosts_file for item in marker["files"])
-    assert b"Checkpoint restore needs recovery review" in request("action=operations").body
+    assert b"Snapshot restore needs recovery review" in request("action=operations").body
     for path, data in backup_inputs.items():
         path.write_bytes(data)
     restore_pending.unlink()
@@ -1129,39 +1129,39 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     result = request(restore_submit, "POST", restore_form())
     assert result.status == "303 See Other"
     applied_location = dict(result.headers)["Location"].split("#")[0][1:]
-    assert b"Checkpoint applied." in request(applied_location).body
+    assert b"Snapshot applied." in request(applied_location).body
     restored_hosts = provmanager.load_catalog(config.hosts_file)
     assert restored_hosts[0]["inventory_groups"] == ["builders"]
     assert restored_hosts[1] == other
     assert b"other_group:" in inventory.read_bytes() and b"builders:" in inventory.read_bytes()
     assert b"host other.example {" in dhcp.read_bytes()
     assert boot_target.read_bytes() == expected_boot
-    assert b"The host and all outputs already match this checkpoint." in request(restore_query).body
+    assert b"The host and all outputs already match this snapshot." in request(restore_query).body
     operations = request("action=operations").body
     assert b"Needs publishing" in operations and b"Review UEFI boot publishing" in operations
 
-    assert checkpoint.read_bytes() == checkpoint_before
+    assert snapshot.read_bytes() == snapshot_before
     assert not restore_pending.exists()
     operations = request("action=operations").body
-    assert b"Recent checkpoint activity" in operations and b">Baseline</a>" in operations
+    assert b"Recent snapshot activity" in operations and b">Baseline</a>" in operations
     assert b"Start a deployment" not in operations
     assert b"Deployment history" not in operations
 
     write_hosts()
     assert request(restore_submit, "POST", restore_form()).status == "303 See Other"
-    assert checkpoint.read_bytes() == checkpoint_before
+    assert snapshot.read_bytes() == snapshot_before
 
-    assert b">Clone checkpoint</a>" in request(applied_location).body
-    revise_link = applied_location + "&checkpoint_revise=1"
+    assert b">Clone snapshot</a>" in request(applied_location).body
+    revise_link = applied_location + "&snapshot_revise=1"
     editor = request(revise_link).body
     assert b">Preview cloned configuration</button>" in editor
     draft_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', editor)[1].decode()
-    original = json.loads(checkpoint_before)
+    original = json.loads(snapshot_before)
     source = original["revision"]
-    cancel_query = f"action=host_view&id=h&checkpoint={source}"
-    cancel_link = f'href="?{cancel_query.replace("&", "&amp;")}#configuration-checkpoints">Cancel</a>'.encode()
+    cancel_query = f"action=host_view&id=h&snapshot={source}"
+    cancel_link = f'href="?{cancel_query.replace("&", "&amp;")}#configuration-snapshots">Cancel</a>'.encode()
     assert cancel_link in editor
-    revise_submit = checkpoint_action + "&source=" + source
+    revise_submit = snapshot_action + "&source=" + source
     settings = provmanager.yaml.safe_load(original["settings"])
     settings["interfaces"]["eno1"]["ipv4_address"] = "192.0.2.11"
     fields = {"csrf": draft_token, "settings": provmanager.yaml.safe_dump(settings),
@@ -1171,18 +1171,18 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert denied.status == "403 Forbidden"
     conflicting = request(revise_submit, "POST", urlencode(fields).encode()).body
     assert b"Provisioning IPV4 address 192.0.2.11 is used by other.example" in conflicting
-    assert b">Save as new checkpoint</button>" not in conflicting
+    assert b">Save as new snapshot</button>" not in conflicting
     settings["interfaces"]["eno1"]["ipv4_address"] = "192.0.2.12"
     fields["settings"] = provmanager.yaml.safe_dump(settings)
     preview = request(revise_submit, "POST", urlencode(fields).encode()).body
     assert b"fixed-address 192.0.2.12;" in preview
-    assert b">Save as new checkpoint</button> " + b"<a " + cancel_link in preview
+    assert b">Save as new snapshot</button> " + b"<a " + cancel_link in preview
     cancelled = request(cancel_query).body
-    assert b">Clone checkpoint</a>" in cancelled
+    assert b">Clone snapshot</a>" in cancelled
     assert b">Preview cloned configuration</button>" not in cancelled
     fields["intent"] = "save"
     fields["csrf"] = re.search(rb'<textarea hidden name="csrf">([0-9a-f]+)</textarea>', preview)[1].decode()
-    assert len(list(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))) == 1
+    assert len(list(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json"))) == 1
     previous_template = boot.read_bytes()
     boot.write_bytes(b"# Source changed since draft preview\n")
     assert request(revise_submit, "POST", urlencode(fields).encode()).status == "409 Conflict"
@@ -1191,64 +1191,72 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert revised.status == "303 See Other"
     assert dict(revised.headers)["Location"] == destination
     revised_history = request(destination[1:].split("#")[0]).body
-    revised_query = re.search(rb'href="\?([^"]+#configuration-checkpoints)">Alternate address</a>', revised_history)[1]
+    revised_query = re.search(rb'href="\?([^"]+#configuration-snapshots)">Alternate address</a>', revised_history)[1]
     revised_page = request(revised_query.decode().replace("&amp;", "&").split("#")[0]).body
-    assert b"Source checkpoint" in revised_page and b"fixed-address 192.0.2.12;" in revised_page
-    assert checkpoint.read_bytes() == checkpoint_before
+    assert b"Source snapshot" in revised_page and b"fixed-address 192.0.2.12;" in revised_page
+    assert snapshot.read_bytes() == snapshot_before
     assert all(path.read_bytes() == content for path, content in before_revise.items())
 
     def snapshot_current(active, host_payload=None):
-        return snapshot(active, host_payload if host_payload is not None else Path(config.hosts_file).read_bytes())
+        return catalog_snapshot(active, host_payload if host_payload is not None else Path(config.hosts_file).read_bytes())
 
     monkeypatch.setattr(provmanager, "_validated_catalog_snapshot", snapshot_current)
     edit = request("action=host_edit&id=h").body
-    assert b'name="skip_checkpoint" value="yes"' in edit
+    assert b'for="snapshot-before-name">Snapshot name' in edit
+    assert b'name="snapshot_name" maxlength="120" value=""' in edit
     edit_fields = {
         key: re.search(fr'name="{key}" value="([0-9a-f]+)"'.encode(), edit)[1].decode()
-        for key in ("revision", "csrf", "checkpoint_before")
+        for key in ("revision", "csrf", "snapshot_before")
     }
     edit_fields.update(hostname="build.example", description="After the edit", tags="", variables="",
                        enabled="true", provisioning_state="ready", provisioning_interface="eno1",
+                       snapshot_name="Before changing the build",
                        installer_id="i", kickstart_template_id="ks", boot_template_id="boot")
     host_path = Path(config.hosts_file)
     original_host = provmanager.load_catalog(config.hosts_file)[0]
     original_payload = host_path.read_bytes()
-    previous_files = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))
-    missing_choice = {key: value for key, value in edit_fields.items() if key != "checkpoint_before"}
+    previous_files = set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json"))
+    blank_edit = {**edit_fields, "snapshot_name": ""}
+    assert request("action=host_update&id=h", "POST", urlencode(blank_edit).encode()).status == "303 See Other"
+    assert set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json")) == previous_files
+    assert provmanager.load_catalog(config.hosts_file)[0]["description"] == "After the edit"
+    host_path.write_bytes(original_payload)
+    missing_choice = {key: value for key, value in edit_fields.items() if key != "snapshot_before"}
     assert request("action=host_update&id=h", "POST", urlencode(missing_choice).encode()).status == "400 Bad Request"
     assert host_path.read_bytes() == original_payload
     with monkeypatch.context() as patch:
-        def fail_checkpoint(target, label, original, content, mode):
-            if label == "checkpoint":
+        def fail_snapshot(target, label, original, content, mode):
+            if label == "snapshot":
                 raise OSError(EACCES, "Permission denied", target)
             return install(target, label, original, content, mode)
-        patch.setattr(provmanager, "_install_managed_file", fail_checkpoint)
+        patch.setattr(provmanager, "_install_managed_file", fail_snapshot)
         failed = request("action=host_update&id=h", "POST", urlencode(edit_fields).encode())
     assert failed.status == "500 Internal Server Error"
     assert host_path.read_bytes() == original_payload
     saved_edit = request("action=host_update&id=h", "POST", urlencode(edit_fields).encode())
     assert saved_edit.status == "303 See Other"
-    pre_edit, = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) - previous_files
+    pre_edit, = set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json")) - previous_files
     saved_before = json.loads(pre_edit.read_bytes())
-    assert saved_before["name"] == "Before host edit"
+    assert saved_before["name"] == "Before changing the build"
     assert provmanager.yaml.safe_load(saved_before["settings"]) == original_host
     assert provmanager.load_catalog(config.hosts_file)[0]["description"] == "After the edit"
     assert all(path.read_bytes() == content for path, content in before_revise.items() if path != host_path)
     host_path.write_bytes(original_payload)
     covered_edit = request("action=host_edit&id=h").body
-    assert b'name="skip_checkpoint"' not in covered_edit
-    files_after_save = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))
-    covered_response = request("action=host_update&id=h", "POST", urlencode(missing_choice).encode())
+    assert b'name="snapshot_name" maxlength="120" value=""' in covered_edit
+    files_after_save = set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json"))
+    blank_name = {**missing_choice, "snapshot_name": " "}
+    covered_response = request("action=host_update&id=h", "POST", urlencode(blank_name).encode())
     assert covered_response.status == "303 See Other"
-    assert set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) == files_after_save
+    assert set(directories["generated"].glob(provmanager._snapshot_prefix("h") + "*.json")) == files_after_save
     revision = saved_before["revision"]
-    rename_query = f"action=checkpoint_rename&id=h&checkpoint={revision}"
-    detail_query = f"action=host_view&id=h&checkpoint={revision}"
-    restore_query = detail_query + "&checkpoint_restore=1"
-    assert b">Rename checkpoint</a>" in request(detail_query).body
+    rename_query = f"action=snapshot_rename&id=h&snapshot={revision}"
+    detail_query = f"action=host_view&id=h&snapshot={revision}"
+    restore_query = detail_query + "&snapshot_restore=1"
+    assert b">Rename snapshot</a>" in request(detail_query).body
     assert request(rename_query, identity=viewer).status == "403 Forbidden"
     form = request(rename_query)
-    assert b'value="Before host edit"' in form.body
+    assert b'value="Before changing the build"' in form.body
     rename_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     restore_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', request(restore_query).body)[1].decode()
     rename_form = urlencode({"csrf": rename_token, "name": "Known <good> build"}).encode()
@@ -1260,7 +1268,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert all(path.read_bytes() == content for path, content in before_rename.items())
     assert b"Known &lt;good&gt; build</a>" in request(detail_query).body
     assert request(rename_query, "POST", rename_form).status == "409 Conflict"
-    assert request(f"action=checkpoint_apply&id=h&checkpoint={revision}", "POST",
+    assert request(f"action=snapshot_apply&id=h&snapshot={revision}", "POST",
                    urlencode({"csrf": restore_token}).encode()).status == "303 See Other"
 
 
@@ -1292,14 +1300,15 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     def confirm(query, response, fields, identity=admin):
         return request(query, {**fields, **hidden(response, "csrf"), "intent": "save"}, identity)
 
-    def add(name, key, connection="", address="", mask=""):
+    def add(name, key, connection="", address="", mask="", gateway=""):
         query = "action=network_change"
         fields = hidden(request(query), "csrf", "new_id", "delete")
-        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask)
+        fields.update(name=name, key=key, connection_name=connection, ipv4_network=address, ipv4_netmask=mask, ipv4_gateway=gateway, vlan_id="120" if key == "storage" else "",
+                      firewall_zone="internal" if key == "storage" else "")
         assert confirm(query, preview(query, fields), fields).status == "303 See Other"
         return fields["new_id"]
 
-    network_id = add("Storage Fabric", "storage", "Storage {{ interface }}", "192.168.20.0", "/24")
+    network_id = add("Storage Fabric", "storage", "Storage {{ interface_key }} {{ device_name }}", "192.168.20.0", "/24", "192.168.20.1")
     other_network_id = add("Other Fabric", "other", address="192.168.20.0", mask="255.255.255.128")
     created = load_catalog(config.networks_file)[0]
     assert created["ipv4_netmask"] == "255.255.255.0"
@@ -1309,10 +1318,14 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     network_query = "action=network_change"
     overlap = hidden(request(network_query), "csrf", "new_id", "delete")
     overlap.update(name="Overlapping", key="overlapping", connection_name="",
-                   ipv4_network="192.0.2.128", ipv4_netmask="/25")
+                   ipv4_network="192.0.2.128", ipv4_netmask="/25", ipv4_gateway="", vlan_id="", firewall_zone="")
     assert b"overlaps network" in preview(network_query, overlap).body
     overlap["ipv4_network"] = "192.0.2.129"
     assert b"zero host bits" in preview(network_query, overlap).body
+    overlap.update(ipv4_network="192.0.3.0", ipv4_gateway="192.0.4.1")
+    assert b"IPv4 gateway must be usable" in preview(network_query, overlap).body
+    overlap.update(ipv4_gateway="", firewall_zone="bad zone")
+    assert b"Enter a firewall zone" in preview(network_query, overlap).body
     listing = request("action=networks")
     assert b">Storage Fabric</a>" in listing.body
     assert request(f"action=network_view&id={network_id}").status == "200 OK"
@@ -1320,24 +1333,41 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert request("action=network_change", identity=viewer).status == "403 Forbidden"
 
     source = Path(config.templates_root) / "installer.ks"
-    source.write_text("# {{ networks.storage.interface }}\n", encoding="utf-8")
+    source.write_text("# {{ networks.storage.interface_key }}\n", encoding="utf-8")
     template = {"id": "ks", "name": "Setup", "template_type": "kickstart", "content_path": str(source),
-                "optional_variables": ["networks.storage.interface"], "network_ids": [network_id]}
+                "optional_variables": ["networks.storage.interface_key"], "network_ids": [network_id]}
     Path(config.templates_file).write_text(provmanager.yaml.safe_dump({"schema_version": 1, "records": [template]}))
     assert b'network_ids" value="' + network_id.encode() + b'" checked' in request("action=template_edit&id=ks").body
     form = request("action=host_create")
     assert b'<input type="checkbox" name="new_nic.network_keys" value="storage" data-templates="[&quot;ks&quot;]"' in form.body
     assert b'Storage Fabric <small>(192.168.20.0/24)</small>' in form.body
     assert b'name="new_nic.network_names"' not in form.body
+    assert b'name="new_nic.device_name"' in form.body
+    assert re.search(rb'name="new_nic.vlan_id"[^>]*><label><input type="checkbox" name="new_nic.use_network_vlan"', form.body)
+    network_form = request("action=network_change").body
+    assert b'name="device_name"' not in network_form
+    assert b'Network name <small>(shown in the app)</small>' in network_form
+    assert b'Network key <small>(used in template references)</small>' in network_form
     assert b"Other Fabric" not in form.body
     host_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', form.body)[1].decode()
     host_form = {**hidden(form, "csrf", "revision"), "hostname": "build.example", "description": "", "tags": "",
                  "variables": "", "enabled": "true", "provisioning_state": "", "provisioning_interface": "",
                  "installer_id": "", "kickstart_template_id": "ks", "boot_template_id": "",
-                 "new_nic.name": "eno2", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
+                 "new_nic.interface_key": "", "new_nic.device_name": "eno2np0.30", "new_nic.mac_address": "02:00:00:00:00:02", "new_nic.network_keys": ["", "other"]}
     submit = f"action=host_create_submit&id={host_id}"
     assert b"Network other is not allowed" in request(submit, host_form).body
     host_form["new_nic.network_keys"] = ["", "storage"]
+    assert b"Enter a valid device name" in request(submit, {**host_form, "new_nic.device_name": ""}).body
+    host_form["new_nic.device_name"] = "bad device"
+    assert b"Enter a valid device name" in request(submit, host_form).body
+    host_form["new_nic.device_name"] = "eno2np0.30"
+    for invalid_vlan in ("0", "4095", "1.5"):
+        host_form["new_nic.vlan_id"] = invalid_vlan
+        assert b"VLAN ID from 1 to 4094" in request(submit, host_form).body
+    host_form["new_nic.vlan_id"] = "121"
+    assert b"must use VLAN ID 120" in request(submit, host_form).body
+    host_form["new_nic.vlan_id"] = ""
+    host_form["new_nic.use_network_vlan"] = "yes"
     host_form["new_nic.ipv4_netmask"] = "255.255.255.0"
     for invalid_address in ("192.168.21.2", "192.168.20.0", "192.168.20.255"):
         host_form["new_nic.ipv4_address"] = invalid_address
@@ -1345,15 +1375,72 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     host_form["new_nic.ipv4_address"] = "192.168.20.2"
     host_form["new_nic.ipv4_netmask"] = "255.255.255.128"
     assert b"netmask must match network storage" in request(submit, host_form).body
-    host_form["new_nic.ipv4_netmask"] = "255.255.255.0"
+    host_form["new_nic.ipv4_netmask"] = ""
     assert request(submit, host_form).status == "303 See Other"
     host, = load_catalog(config.hosts_file)
-    assert host["interfaces"]["eno2"]["connection_name"] == "Storage eno2"
-    assert host["network_interfaces"] == {"storage": "eno2"}
+    assert host["interfaces"]["eno2np0.30"]["connection_name"] == "Storage eno2np0.30 eno2np0.30"
+    assert host["interfaces"]["eno2np0.30"]["device_name"] == "eno2np0.30"
+    assert host["interfaces"]["eno2np0.30"]["vlan_id"] == "120"
+    assert host["interfaces"]["eno2np0.30"]["firewall_zone"] == "internal"
+    zone_template = {"optional_variables": ["interfaces", "networks", "provisioning_firewall_zone"]}
+    zone_source = "{{ interfaces.eno2np0.30.firewall_zone }}:{{ networks.storage.firewall_zone }}:{{ provisioning_firewall_zone }}"
+    assert provmanager._render_template_preview(zone_source, host, zone_template, 1024) == "internal:internal:internal"
+    no_zone = {**host, "interfaces": {"eno2np0.30": {"device_name": "eno2np0.30"}}}
+    assert provmanager._render_template_preview(zone_source, no_zone, zone_template, 1024) == "::"
+    vlan_template = {"optional_variables": ["interfaces", "networks", "provisioning_vlan_id"]}
+    vlan_source = "{{ interfaces.eno2np0.30.vlan_id }}:{{ networks.storage.vlan_id }}:{{ provisioning_vlan_id }}"
+    assert provmanager._render_template_preview(vlan_source, host, vlan_template, 1024) == "120:120:120"
+    untagged = {**host, "interfaces": {"eno2np0.30": {"device_name": "eno2np0.30"}}}
+    assert provmanager._render_template_preview(vlan_source, untagged, vlan_template, 1024) == "::"
+    device_template = {"optional_variables": ["networks", "interfaces", "provisioning_device_name"]}
+    device_source = "{{ networks.storage.device_name }} {{ interfaces.eno2np0.30.device_name }} {{ provisioning_device_name }}"
+    assert provmanager._render_template_preview(device_source, host, device_template, 1024) == "eno2np0.30 eno2np0.30 eno2np0.30"
+    assert provmanager._render_template_preview(
+        device_source, {**host, "interfaces": {"eno2np0.30": {"connection_name": "Storage eno2np0.30"}}}, device_template, 1024
+    ) == "eno2np0.30 eno2np0.30 eno2np0.30"
+    clone = request(f"action=host_clone&id={host_id}")
+    assert b'name="new_nic.device_name" value="eno2np0.30"' in clone.body
+    assert b'name="new_nic.vlan_id" value="120"' in clone.body
+    assert host["interfaces"]["eno2np0.30"]["ipv4_netmask"] == "255.255.255.0"
+    assert host["interfaces"]["eno2np0.30"]["ipv4_gateway"] == "192.168.20.1"
+    assert form.body.count("Leave blank to use the selected network’s default".encode()) == 4
+    for connection, expected in (("{{ interface_name }} on {{ device_name }}", "Storage uplink on install1"), ("", "Storage eno2np0.30 install1")):
+        editor_form = request(f"action=host_edit&id={host_id}")
+        prefix = rb"nic\.eno2np0\.30\."
+        assert re.search(rb'name="' + prefix + rb'vlan_id"[^>]*><label><input type="checkbox" name="' +
+                         prefix + rb'use_network_vlan"', editor_form.body)
+        edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
+        edit_fields.update(hidden(editor_form, "csrf", "revision"),
+                           provisioning_interface="eno2np0.30")
+        gateway = "192.168.20.254" if connection else ""
+        vlan_id = "120" if connection else ""
+        zone = "trusted" if connection else ""
+        if connection:
+            edit_fields["nic.eno2np0.30.use_network_vlan"] = "yes"
+        edit_fields.update({"nic.eno2np0.30.device_name": "install1", "nic.eno2np0.30.interface_name": "Storage uplink", "nic.eno2np0.30.network_keys": ["", "storage"], "nic.eno2np0.30.connection_name": connection,
+                            "nic.eno2np0.30.ipv4_netmask": "", "nic.eno2np0.30.ipv4_gateway": gateway, "nic.eno2np0.30.vlan_id": "", "nic.eno2np0.30.firewall_zone": zone})
+        assert request(f"action=host_update&id={host_id}", edit_fields).status == "303 See Other"
+        interface = load_catalog(config.hosts_file)[0]["interfaces"]["eno2np0.30"]
+        assert interface["device_name"] == "install1"
+        assert interface["interface_name"] == "Storage uplink"
+        label_source = "{{ networks.storage.interface_key }}:{{ networks.storage.interface_name }}:{{ interfaces.eno2np0.30.interface_name }}"
+        assert provmanager._render_template_preview(
+            label_source, load_catalog(config.hosts_file)[0], device_template, 1024
+        ) == "eno2np0.30:Storage uplink:Storage uplink"
+        assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"storage": "eno2np0.30"}
+        assert interface["connection_name"] == expected
+        assert interface["ipv4_netmask"] == "255.255.255.0"
+        assert interface["ipv4_gateway"] == (gateway or "192.168.20.1")
+        assert interface.get("vlan_id", "") == vlan_id
+        assert interface["firewall_zone"] == (zone or "internal")
+    assert host["network_interfaces"] == {"storage": "eno2np0.30"}
+    network_details = request(f"action=network_view&id={network_id}").body.split(b"<h2>Referenced by</h2>", 1)[1]
+    assert b'>build.example</a>' in network_details
+    assert b'>Setup</a>' in network_details
 
     edit_form = request(f"action=host_edit&id={host_id}")
     clone_form = request(f"action=host_clone&id={host_id}")
-    for response, field in ((edit_form, b"nic.eno2.network_keys"), (clone_form, b"new_nic.network_keys")):
+    for response, field in ((edit_form, b"nic.eno2np0.30.network_keys"), (clone_form, b"new_nic.network_keys")):
         assert re.search(rb'name="' + re.escape(field) + rb'" value="storage"[^>]* checked>', response.body)
     templates_path = Path(config.templates_file)
     original_template = templates_path.read_bytes()
@@ -1363,7 +1450,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     overlap_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', overlap_page.body)[1].decode()
     overlap_form = {**host_form, **hidden(overlap_page, "csrf", "revision"), "hostname": "overlap.example",
                     "new_nic.mac_address": "02:00:00:00:00:03", "new_nic.ipv4_address": "192.168.20.3",
-                    "new_nic.1.name": "eno3", "new_nic.1.mac_address": "02:00:00:00:00:04",
+                    "new_nic.1.device_name": "eno3", "new_nic.1.mac_address": "02:00:00:00:00:04",
                     "new_nic.1.network_keys": ["", "other"]}
     rejected = request(f"action=host_create_submit&id={overlap_id}", overlap_form)
     assert b"have overlapping IPv4 subnets on this host" in rejected.body
@@ -1375,15 +1462,15 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
     assert b"A host still uses this network" in preview(rename, delete).body
     editor = replace(admin, username="editor")
     fields = hidden(request(rename, identity=editor), "csrf", "new_id", "delete")
-    fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface }}",
-                  ipv4_network="192.168.21.0", ipv4_netmask="/24")
+    fields.update(name="Storage Network", key="storage", connection_name="Storage {{ interface_key }} {{ device_name }}",
+                  ipv4_network="192.168.21.0", ipv4_netmask="/24", ipv4_gateway="", vlan_id="120", firewall_zone="internal")
     before = Path(config.networks_file).read_bytes()
     assert b"is not usable on network storage" in preview(rename, fields, editor).body
     assert Path(config.networks_file).read_bytes() == before
-    fields.update(key="new_storage", ipv4_network="192.168.20.0")
+    fields.update(key="new_storage", ipv4_network="192.168.20.0", ipv4_gateway="192.168.20.1")
     reviewed = preview(rename, fields, editor)
     assert b"Review network change" in reviewed.body and str(source).encode() in reviewed.body
-    assert b"networks.storage.interface" in source.read_bytes()
+    assert b"networks.storage.interface_key" in source.read_bytes()
     protected = {path: path.read_bytes() for path in (Path(config.networks_file), Path(config.hosts_file),
                                                        Path(config.templates_file), source)}
     install = provmanager._install_managed_file
@@ -1396,20 +1483,20 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert confirm(rename, reviewed, fields, editor).status == "500 Internal Server Error"
     assert all(path.read_bytes() == old for path, old in protected.items())
     assert confirm(rename, reviewed, fields, editor).status == "303 See Other"
-    assert b"networks.new_storage.interface" in source.read_bytes()
-    assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface"]
-    assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"new_storage": "eno2"}
+    assert b"networks.new_storage.interface_key" in source.read_bytes()
+    assert load_catalog(config.templates_file)[0]["optional_variables"] == ["networks.new_storage.interface_key"]
+    assert load_catalog(config.hosts_file)[0]["network_interfaces"] == {"new_storage": "eno2np0.30"}
     edited = load_catalog(config.networks_file)[0]
     assert edited["id"] == network_id
     assert edited["updated_by"] == "editor"
     assert provmanager._is_utc_timestamp(edited["updated_at"])
     assert edited["updated_at"] > created["updated_at"]
     assert load_catalog(config.networks_file)[1]["updated_by"] == "admin"
-    settings = provmanager._checkpoint_settings(host)
-    checkpoint = {"settings": settings, "network_keys": {"storage": network_id}}
-    remapped = provmanager.yaml.safe_load(provmanager._checkpoint_settings_with_current_networks(config, checkpoint))
-    assert remapped["network_interfaces"] == {"new_storage": "eno2"}
-    assert checkpoint["settings"] == settings
+    settings = provmanager._snapshot_settings(host)
+    snapshot = {"settings": settings, "network_keys": {"storage": network_id}}
+    remapped = provmanager.yaml.safe_load(provmanager._snapshot_settings_with_current_networks(config, snapshot))
+    assert remapped["network_interfaces"] == {"new_storage": "eno2np0.30"}
+    assert snapshot["settings"] == settings
     assert b"Storage Network" in request(f"action=network_view&id={network_id}").body
     unused = f"action=network_change&id={other_network_id}"
     delete = hidden(request(unused + "&delete=1"), "csrf", "new_id", "delete", *provmanager.NETWORK_FORM_FIELDS)
@@ -1601,7 +1688,7 @@ def test_rendered_template_preview_is_allowlisted_escaped_and_authorized(tmp_pat
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     query = "action=template_preview&host_id=host&template_id=setup"
     detail = _dispatch("action=host_view&id=host", viewer, config).body
-    assert b"Create checkpoint" in detail
+    assert b"Create snapshot" in detail
     assert b"action=template_preview" not in detail
     response = _dispatch(query, viewer, config)
     assert response.status == "200 OK"
@@ -1660,7 +1747,7 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
     body = _dispatch("action=host_view&id=host", viewer, config).body
-    assert body.count(b">Create checkpoint</a>") == 1
+    assert body.count(b">Create snapshot</a>") == 1
     assert b"action=template_preview" not in body
     assert b"action=boot_kickstart_preview" not in body
     assert b"must select its template" not in body
@@ -1728,7 +1815,7 @@ def test_host_can_preview_both_typed_templates(tmp_path: Path, hostname: str) ->
 def test_template_preview_resolves_individual_and_provisioning_interface_fields(tmp_path: Path, interface_allowlist: str) -> None:
     config = _config(tmp_path)
     source = Path(config.templates_root) / "setup.ks"
-    source.write_text("{{ provisioning_interface }} {{ ipv4_address }} {{ interfaces.eno2.ipv4_address }} {{ interfaces.eno2.ipv4_netmask }}", encoding="utf-8")
+    source.write_text("{{ provisioning_interface_key }} {{ ipv4_address }} {{ interfaces.eno2.ipv4_address }} {{ interfaces.eno2.ipv4_netmask }}", encoding="utf-8")
     Path(config.hosts_file).write_text(
         "schema_version: 1\nrecords:\n"
         "  - id: host\n    hostname: host.example\n    provisioning_interface: eno1\n    interfaces:\n"
@@ -1738,7 +1825,7 @@ def test_template_preview_resolves_individual_and_provisioning_interface_fields(
     )
     Path(config.templates_file).write_text(
         f"schema_version: 1\nrecords: [{{id: ks, name: Setup, template_type: kickstart, content_path: '{source}', "
-        f"optional_variables: [provisioning_interface, ipv4_address, {interface_allowlist}], "
+        f"optional_variables: [provisioning_interface_key, ipv4_address, {interface_allowlist}], "
         "required_variables: [interfaces.eno2.ipv4_address]}]\n",
         encoding="utf-8",
     )
@@ -1769,12 +1856,12 @@ def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
     )
     hosts.write_text(host_yaml, encoding="utf-8")
     source = Path(config.templates_root) / "network.txt"
-    source.write_text("{{ networks.storage.interface }} {{ networks.storage.ipv4_address }}{{ networks.storage.ipv4_prefix }} {{ networks.storage.connection_name }}", encoding="utf-8")
+    source.write_text("{{ networks.storage.interface_key }} {{ networks.storage.ipv4_address }}{{ networks.storage.ipv4_prefix }} {{ networks.storage.connection_name }}", encoding="utf-8")
     Path(config.templates_file).write_text(
         "schema_version: 1\nrecords:\n"
         f"  - {{id: ks, name: Kickstart, template_type: kickstart, content_path: '{source}', optional_variables: [networks]}}\n"
         f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}', "
-        "optional_variables: [networks.storage.interface, networks.storage.ipv4_address, networks.storage.ipv4_prefix, networks.storage.connection_name]}\n",
+        "optional_variables: [networks.storage.interface_key, networks.storage.ipv4_address, networks.storage.ipv4_prefix, networks.storage.connection_name]}\n",
         encoding="utf-8",
     )
     viewer = Identity("viewer", "Viewer", frozenset(), frozenset({"hosts_read", "catalogs_read", "preview"}))
@@ -1789,7 +1876,7 @@ def test_template_resolves_network_aliases_per_host(tmp_path: Path) -> None:
     assert b"Network storage must reference an interface defined on this host." in _dispatch(
         "action=validate&host_id=one", viewer, config,
     ).body
-    assert b"Template variable networks.storage.interface has no value." in _dispatch(
+    assert b"Template variable networks.storage.interface_key has no value." in _dispatch(
         "action=template_preview&host_id=one&template_id=ks", viewer, config,
     ).body
 

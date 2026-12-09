@@ -47,6 +47,33 @@ The selected NIC supplies the `ipv4_address` and `mac_address` template
 variables. Define NIC addresses in the `interfaces` mapping.
 Each NIC requires a MAC. Static IPV4 settings require an address and netmask.
 
+Enter a device name such as `install0` or the VLAN device `eno2np0.30` when adding a host interface.
+If you leave **Interface key** blank, the device name becomes its key
+in the `interfaces` mapping. The key stays fixed when you edit the device
+name. The optional **Interface name** is an editable label and defaults to
+the key. For example, use `{{ interfaces.eno2.device_name }}`,
+`{{ networks.storage.device_name }}`, or `{{ provisioning_device_name }}`.
+Existing records without a `device_name` use their interface key as the device name.
+
+Set `vlan_id: 120` to tag a host interface. Valid VLAN IDs are 1 through
+4094. Leave the field blank for an untagged interface. Templates can use
+`{{ interfaces.eno2.vlan_id }}`, `{{ networks.storage.vlan_id }}`, or
+`{{ provisioning_vlan_id }}`. These render empty text for an untagged
+interface. A managed network can also define a default `vlan_id`. For a
+tagged interface, check **Use the selected network’s VLAN ID on save** to
+copy that default into the host interface. Leave the checkbox unchecked
+and the VLAN ID blank for an untagged interface.
+
+Tagged interfaces on the same host can share a MAC when they use the
+same parent device. For example, `eno2np0.30` with VLAN ID `30` and
+`eno2np0.40` with VLAN ID `40` both use parent `eno2np0`.
+
+A managed network can define a default `firewall_zone`, such as `internal`.
+On a host interface, leave **Firewall zone** blank to use that default,
+or enter a zone to override it. Templates can use
+`{{ interfaces.eno2.firewall_zone }}`, `{{ networks.storage.firewall_zone }}`,
+or `{{ provisioning_firewall_zone }}`. An interface without a zone renders empty text.
+
 Set an optional `connection_name: "Storage connection"` on a NIC to name its
 connection profile. It must be nonblank printable text. Templates can use
 `{{ interfaces.eno2.connection_name }}`, `{{ networks.storage.connection_name }}`,
@@ -58,15 +85,15 @@ notation. For example, `{{ networks.storage.ipv4_prefix }}` renders
 no additional YAML field.
 
 Managed network entries in `NETWORKS_FILE` use a stable `id`, display
-`name`, template `key`, and optional `connection_name`. Declare the allowed
+`name`, network `key`, and optional `connection_name`. Declare the allowed
 networks on a Kickstart template in `network_ids`, using network IDs.
-A connection name may use `{{ interface }}` to insert the host's NIC name
-when a new interface has no explicit connection name.
+A default or explicitly entered connection name may use
+`{{ interface_key }}`, `{{ interface_name }}`, or `{{ device_name }}`.
 
 To reuse a template when NIC names vary, map logical network names to NICs in
 each host record. For example, `network_interfaces: {provisioning: eno1, storage: eno2}`
 maps storage to `eno2`. With `networks` in the template's allowlist,
-`{{ networks.storage.interface }}` renders `eno2` and
+`{{ networks.storage.interface_key }}` renders `eno2` and
 `{{ networks.storage.ipv4_address }}` reads that NIC's IPV4 address.
 The same template works on another host whose `storage` alias points to
 `enp5s0`. Individual dotted references can also be allowlisted.
@@ -74,7 +101,7 @@ The same template works on another host whose `storage` alias points to
 To assign both a Kickstart and a boot template to a host, use
 `kickstart_template_id: rocky-ks` and `boot_template_id: rocky-boot`.
 Each ID must refer to a template with the matching `template_type`.
-Select **Create checkpoint** on the host details page to preview both.
+Select **Create snapshot** on the host details page to preview both.
 
 Hosts may declare `inventory_groups: [web, linux]` to join Ansible groups in the
 inventory preview. Use unique, case-sensitive identifiers made of ASCII letters,

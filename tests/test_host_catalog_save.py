@@ -155,7 +155,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'name="network_interfaces"' not in form.body
     assert b'name="nic.eno2.mac_address" value="02:00:00:00:00:02"' in form.body
     assert b'<summary>Add interface</summary>' in form.body
-    assert b'Interface name <small>(required)</small></label>' in form.body
+    assert b'Interface key <small>(used in mappings and templates, defaults to device name)</small></label>' in form.body
+    assert b'Device name <small>(required)</small></label>' in form.body
+    assert b'name="nic.eno2.device_name" value="eno2"' in form.body
     assert b'MAC address <small>(required)</small></label>' in form.body
     assert b'Enabled for provisioning <small>(Affects future DHCP and Ansible inventory previews)</small></label>' in form.body
     assert b"Enter an interface name and MAC address to add a NIC." not in form.body
@@ -163,10 +165,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     detail = request("host_view").body
     assert b'Provisioning Interface</th><td>eno1 (provisioning)</td>' in detail
     assert (
-        b'<thead><tr><th scope="col">Interface</th><th scope="col">Network names</th>'
-        b'<th scope="col">MAC Address</th></tr></thead><tbody>'
-        b'<tr><th scope="row">eno1</th><td>provisioning</td><td>02:00:00:00:00:01</td></tr>'
-        b'<tr><th scope="row">eno2</th><td>\xe2\x80\x94</td><td>02:00:00:00:00:02</td></tr></tbody>'
+        b'<thead><tr><th scope="col">Interface key</th><th scope="col">Network keys</th>'
+        b'<th scope="col">Interface Name</th><th scope="col">MAC Address</th></tr></thead><tbody>'
+        b'<tr><th scope="row">eno1</th><td>provisioning</td><td>eno1</td><td>02:00:00:00:00:01</td></tr>'
+        b'<tr><th scope="row">eno2</th><td>\xe2\x80\x94</td><td>eno2</td><td>02:00:00:00:00:02</td></tr></tbody>'
     ) in detail
     assert b"Network Interfaces</th>" not in detail
     assert (
@@ -183,7 +185,6 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'value="boot"' in boot_options and b'value="ks"' not in boot_options
     token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     fields = {"revision": _host_catalog_revision(original), "csrf": token, "hostname": "new.example",
-              "skip_checkpoint": "yes",
               "description": "Updated", "tags": " lab \r\n\r\nstorage", "installer_id": "image", "enabled": "false",
               "kickstart_template_id": "ks", "boot_template_id": "boot", "role_ids": ["updates", "base"],
               "provisioning_interface": "eno2", "provisioning_state": "ready",
@@ -271,7 +272,7 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     blocked = request("host_update", "POST", urlencode(nic_fields, doseq=True).encode())
     assert b"Choose another provisioning interface" in blocked.body
     assert hosts.read_bytes() == before_nic_edit
-    nic_fields.update({"new_nic.name": "eno3", "new_nic.mac_address": "02:00:00:00:00:03", "new_nic.provisioning": "yes"})
+    nic_fields.update({"new_nic.device_name": "eno3", "new_nic.mac_address": "02:00:00:00:00:03", "new_nic.provisioning": "yes"})
     blocked = request("host_update", "POST", urlencode(nic_fields, doseq=True).encode())
     assert b"Reassign or remove network aliases" in blocked.body
     assert hosts.read_bytes() == before_nic_edit
@@ -289,17 +290,22 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     hosts_list = request("hosts").body
     assert b'</table><div class="list-summary"><a href="?action=host_create">Add host</a><form class="pagination"' in hosts_list
     assert b'id="add-nic-row"' in create_form.body
+    assert b'class="remove-nic-row" hidden>Remove interface</button>' in create_form.body
     new_id = re.search(rb'action=host_create_submit&amp;id=([0-9a-f-]+)', create_form.body)[1].decode()
     create_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', create_form.body)[1].decode()
     create_fields = {
         "revision": _host_catalog_revision(hosts.read_bytes()), "csrf": create_token,
         "hostname": "new-host.example", "description": "", "tags": "", "installer_id": "", "enabled": "true", "variables": "",
         "kickstart_template_id": "", "boot_template_id": "", "provisioning_interface": "", "provisioning_state": "",
-        "new_nic.network_names": "provisioning, backup, monitoring", "new_nic.name": "eno1",
+        "new_nic.network_names": "provisioning, backup, monitoring", "new_nic.device_name": "eno1",
         "new_nic.mac_address": "02:00:00:00:00:04",
-        "new_nic.1.name": "eno2", "new_nic.1.mac_address": "02:00:00:00:00:05",
+        "new_nic.1.device_name": "eno2", "new_nic.1.mac_address": "02:00:00:00:00:05",
         "new_nic.1.provisioning": "yes",
     }
+    no_interfaces = {key: value for key, value in create_fields.items() if not key.startswith("new_nic.")}
+    rejected = request("host_create_submit", "POST", urlencode(no_interfaces).encode(), record_id=new_id)
+    assert rejected.status.startswith("400")
+    assert b"Add at least one interface" in rejected.body
     create_body = urlencode(create_fields).encode()
     assert request("host_update", "POST", create_body, record_id=new_id).status.startswith("403")
     result = request("host_create_submit", "POST", create_body, record_id=new_id)
@@ -320,8 +326,9 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
     assert b'<select class="network-name-picker">' not in clone_form.body
     assert b'action=host_clone_submit&amp;id=h' in clone_form.body
     assert b'name="hostname" value=""' in clone_form.body
-    assert b'name="new_nic.name" value="eno1"' in clone_form.body
-    assert b'name="new_nic.1.name" value="eno3"' in clone_form.body
+    assert b'name="new_nic.interface_key" value="eno1"' in clone_form.body
+    assert b'name="new_nic.device_name" value="eno1" required' in clone_form.body
+    assert b'name="new_nic.1.interface_key" value="eno3"' in clone_form.body
     assert b'name="new_nic.1.mac_address" value=""' in clone_form.body
     assert b'name="new_nic.1.ipv4_address" value=""' in clone_form.body
     assert b'name="new_nic.1.ipv4_netmask" value="255.255.255.0"' in clone_form.body
@@ -346,7 +353,8 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         "new_nic.mac_address": "02:00:00:00:00:01",
         "new_nic.1.mac_address": "02:00:00:00:00:07",
         "new_nic.network_names": "provisioning, management",
-        "new_nic.1.name": "eno3", "new_nic.1.network_names": "storage",
+        "new_nic.device_name": "eno1", "new_nic.1.interface_key": "eno3",
+        "new_nic.1.device_name": "eno3", "new_nic.1.network_names": "storage",
         "new_nic.1.connection_name": "Storage connection", "new_nic.1.ipv4_address": "192.0.2.31",
         "new_nic.1.ipv4_netmask": "255.255.255.0", "new_nic.1.ipv4_gateway": "192.0.2.1",
     }
