@@ -5320,16 +5320,22 @@ def _publication_dashboard(config, catalogs, findings, identity):
     for host in catalogs["hosts"]:
         for kind, label in (("kickstart", "Kickstart"), ("boot", "UEFI boot")):
             record = None
+            target = None
             try:
                 record = _read_publication(config, kind, host["id"])
             except (CatalogError, OSError):
                 status = "Publication record unavailable"
             else:
                 if record is None:
-                    continue
+                    if not host.get(f"{kind}_template_id"):
+                        continue
+                    target = _boot_publish_target(host, config) if kind == "boot" else _kickstart_publish_target(host, config)
+                    # Existing files can predate their publication records.
+                    if not target or not os.path.isabs(target) or not os.path.lexists(target):
+                        continue
                 try:
                     target, locator, content = _host_file_candidate(config, kind, host["id"], catalogs, findings)
-                    if record["revision"] != _publication_revision(target, locator, content):
+                    if record is not None and record["revision"] != _publication_revision(target, locator, content):
                         status = "Needs publishing"
                     else:
                         metadata, actual = _managed_file_snapshot(
@@ -5338,7 +5344,7 @@ def _publication_dashboard(config, catalogs, findings, identity):
                         if actual is None:
                             status = "Published file missing"
                         elif actual != content or (kind == "boot" and not metadata.st_mode & stat.S_IROTH):
-                            status = "Published file changed"
+                            status = "Published file changed" if record is not None else "Needs publishing"
                         else:
                             status = "Current"
                 except CatalogError:
@@ -5346,7 +5352,7 @@ def _publication_dashboard(config, catalogs, findings, identity):
                 except OSError:
                     status = "Published file unavailable"
             issues += status != "Current"
-            target_text = html.escape(record["target"]) if record else "—"
+            target_text = html.escape(record["target"] if record else target or "—")
             timestamp = html.escape(record["published_at"]) if record else "—"
             review = ""
             if status in ("Needs publishing", "Published file missing", "Published file changed") and {
@@ -5360,7 +5366,7 @@ def _publication_dashboard(config, catalogs, findings, identity):
                 f"<td><code>{target_text}</code></td><td>{status}{review}</td><td>{timestamp}</td></tr>"
             )
     if not rows:
-        return heading + "<p>No host publications have been recorded.</p>", 0
+        return heading + "<p>No published host files were found.</p>", 0
     return (
         heading + f'<details{" open" if issues else ""}><summary>{len(rows) - issues} current · {issues} needing attention</summary>'
         + "<p>File status compares the published files with the output from current host settings and templates.</p>"

@@ -812,8 +812,12 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     assert b"Needs publishing" in operations and publish_link in operations
     assert publish_link in request("host_view").body
     assert publish_link not in request("host_view", identity=viewer).body
-    source.write_text("# replacement\n", encoding="utf-8")
     saved_record.unlink()
+    unrecorded = request("operations").body
+    assert b"Needs publishing" in unrecorded and publish_link in unrecorded
+    assert not saved_record.exists() and target.read_bytes() == b"# replacement\n"
+    source.write_text("# replacement\n", encoding="utf-8")
+    assert b"<td>Current</td>" in request("operations").body
     review = request("kickstart_publish")
     assert b"The existing file matches this output" in review.body
     inode = target.stat().st_ino

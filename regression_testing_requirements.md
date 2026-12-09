@@ -304,6 +304,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 ## 15.1 Operations and validation
 
 - `operations` shall show the documented readiness, staged/stale, last generation/apply, and job summaries to appropriately authorized users.
+- Verify Operations detects changed rendered host output after a template edit, including when a published file exists without a publication record.
 - Verify `Validate`, `Preview`, `Generate`, `Apply`, and `Execute` remain clearly distinct operations with separate authorizations.
 - `validate` shall render scope selection without modification; `validate_submit` may persist permitted validation/audit summaries but shall not install boot, DHCP, Kickstart, or inventory output.
 - Validate host, selected-host and catalog scopes against YAML/schema, references, duplicates, boot-path availability, allowed roots, template variables, renderer errors, and dependencies.

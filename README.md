@@ -336,10 +336,10 @@ the DHCP service manually after changing reservations.
 flags interrupted snapshot applies.
 
 Administrators with Apply permission can view **Published host files** on the
-**Operations** page. The table shows the most recent recorded Kickstart and
-UEFI boot publication per host, including its path, status, and timestamp.
-ProvManager compares the recorded revision with the currently rendered output
-and checks whether the file on disk is present and matches.
+**Operations** page. The table shows Kickstart and UEFI boot files with a
+publication record or an existing file at the expected output path. ProvManager
+compares each file with the output rendered from the current host settings and
+templates. The last-published timestamp is shown when a publication record exists.
 Use the publishing review links on Operations or the host detail page to
 publish output from the current settings and templates. A snapshot restore
 preview compares against the saved snapshot.
