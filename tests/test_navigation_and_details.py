@@ -1202,18 +1202,24 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(provmanager, "_validated_catalog_snapshot", snapshot_current)
     edit = request("action=host_edit&id=h").body
-    assert b'name="skip_checkpoint" value="yes"' in edit
+    assert b'name="checkpoint_name" maxlength="120" value=""' in edit
     edit_fields = {
         key: re.search(fr'name="{key}" value="([0-9a-f]+)"'.encode(), edit)[1].decode()
         for key in ("revision", "csrf", "checkpoint_before")
     }
     edit_fields.update(hostname="build.example", description="After the edit", tags="", variables="",
                        enabled="true", provisioning_state="ready", provisioning_interface="eno1",
+                       checkpoint_name="Before changing the build",
                        installer_id="i", kickstart_template_id="ks", boot_template_id="boot")
     host_path = Path(config.hosts_file)
     original_host = provmanager.load_catalog(config.hosts_file)[0]
     original_payload = host_path.read_bytes()
     previous_files = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))
+    blank_edit = {**edit_fields, "checkpoint_name": ""}
+    assert request("action=host_update&id=h", "POST", urlencode(blank_edit).encode()).status == "303 See Other"
+    assert set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) == previous_files
+    assert provmanager.load_catalog(config.hosts_file)[0]["description"] == "After the edit"
+    host_path.write_bytes(original_payload)
     missing_choice = {key: value for key, value in edit_fields.items() if key != "checkpoint_before"}
     assert request("action=host_update&id=h", "POST", urlencode(missing_choice).encode()).status == "400 Bad Request"
     assert host_path.read_bytes() == original_payload
@@ -1230,15 +1236,16 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert saved_edit.status == "303 See Other"
     pre_edit, = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) - previous_files
     saved_before = json.loads(pre_edit.read_bytes())
-    assert saved_before["name"] == "Before host edit"
+    assert saved_before["name"] == "Before changing the build"
     assert provmanager.yaml.safe_load(saved_before["settings"]) == original_host
     assert provmanager.load_catalog(config.hosts_file)[0]["description"] == "After the edit"
     assert all(path.read_bytes() == content for path, content in before_revise.items() if path != host_path)
     host_path.write_bytes(original_payload)
     covered_edit = request("action=host_edit&id=h").body
-    assert b'name="skip_checkpoint"' not in covered_edit
+    assert b'name="checkpoint_name" maxlength="120" value=""' in covered_edit
     files_after_save = set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json"))
-    covered_response = request("action=host_update&id=h", "POST", urlencode(missing_choice).encode())
+    blank_name = {**missing_choice, "checkpoint_name": " "}
+    covered_response = request("action=host_update&id=h", "POST", urlencode(blank_name).encode())
     assert covered_response.status == "303 See Other"
     assert set(directories["generated"].glob(provmanager._checkpoint_prefix("h") + "*.json")) == files_after_save
     revision = saved_before["revision"]
@@ -1248,7 +1255,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
     assert b">Rename checkpoint</a>" in request(detail_query).body
     assert request(rename_query, identity=viewer).status == "403 Forbidden"
     form = request(rename_query)
-    assert b'value="Before host edit"' in form.body
+    assert b'value="Before changing the build"' in form.body
     rename_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', form.body)[1].decode()
     restore_token = re.search(rb'name="csrf" value="([0-9a-f]+)"', request(restore_query).body)[1].decode()
     rename_form = urlencode({"csrf": rename_token, "name": "Known <good> build"}).encode()
@@ -1402,7 +1409,7 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert re.search(rb'name="' + prefix + rb'vlan_id"[^>]*><label><input type="checkbox" name="' +
                          prefix + rb'use_network_vlan"', editor_form.body)
         edit_fields = {key: value for key, value in host_form.items() if not key.startswith("new_nic.")}
-        edit_fields.update(hidden(editor_form, "csrf", "revision"), skip_checkpoint="yes",
+        edit_fields.update(hidden(editor_form, "csrf", "revision"),
                            provisioning_interface="eno2np0.30")
         gateway = "192.168.20.254" if connection else ""
         vlan_id = "120" if connection else ""
@@ -1426,6 +1433,9 @@ def test_managed_networks_drive_host_choices_and_rename_references(tmp_path, mon
         assert interface.get("vlan_id", "") == vlan_id
         assert interface["firewall_zone"] == (zone or "internal")
     assert host["network_interfaces"] == {"storage": "eno2np0.30"}
+    network_details = request(f"action=network_view&id={network_id}").body.split(b"<h2>Referenced by</h2>", 1)[1]
+    assert b'>build.example</a>' in network_details
+    assert b'>Setup</a>' in network_details
 
     edit_form = request(f"action=host_edit&id={host_id}")
     clone_form = request(f"action=host_clone&id={host_id}")

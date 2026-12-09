@@ -275,11 +275,10 @@ with group memberships. If all four outputs are available, users with
 Generate permission can enter a name and optional description and select
 **Save checkpoint**.
 
-When editing a host without a checkpoint that matches its current configuration,
-**Save** first creates a **Before host edit** checkpoint if the original
-configuration is ready and you have Generate permission. To proceed without
-one, explicitly select **Save without checkpointing the current configuration**.
-If a required checkpoint cannot be saved, the host edit is blocked.
+When editing a host, users with Generate permission can enter a **Snapshot name**
+to save the current configuration as a checkpoint before the edit. Leave the
+name blank to save the host edit without a checkpoint. If a requested snapshot
+cannot be saved, the host edit is blocked.
 
 Open any saved set from **Checkpoint history** on the host. Use **Rename checkpoint**
 to change its display name. Its ID, saved settings, and outputs are preserved.

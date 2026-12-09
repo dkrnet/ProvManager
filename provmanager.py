@@ -3422,7 +3422,11 @@ def _reference_value(key: str, value: Any, catalogs: Mapping[str, List[Dict[str,
     return None
 
 
-def _catalog_dependents(catalog_action, record_id, catalogs):
+def _network_template_pattern(prefix):
+    return re.compile(r"(\{\{[ \t]*)" + re.escape(prefix) + r"(?=[A-Za-z_][A-Za-z0-9_]*[ \t]*\}\})")
+
+
+def _catalog_dependents(catalog_action, record_id, catalogs, *, config=None):
     dependencies = []
     if catalog_action == "installers":
         dependencies.extend(("hosts", item) for item in catalogs["hosts"] if item.get("installer_id") == record_id)
@@ -3435,11 +3439,29 @@ def _catalog_dependents(catalog_action, record_id, catalogs):
             )
     elif catalog_action == "templates":
         dependencies.extend(("hosts", item) for item in catalogs["hosts"] if any(item.get(field) == record_id for field in HOST_TEMPLATE_TYPES))
+    elif catalog_action == "networks":
+        network = next((item for item in catalogs.get("networks", []) if item["id"] == record_id), {})
+        key = network.get("key")
+        prefix = f"networks.{key}." if isinstance(key, str) and VARIABLE_NAME_PATTERN.fullmatch(key) else ""
+        if prefix:
+            dependencies.extend(("hosts", item) for item in catalogs.get("hosts", [])
+                                if isinstance(item.get("network_interfaces"), dict) and key in item["network_interfaces"])
+        source_pattern = _network_template_pattern(prefix) if prefix and config is not None else None
+        for template in catalogs["templates"]:
+            selected = template.get("network_ids")
+            references = _declared_template_names(template)
+            defaults = template.get("variable_defaults")
+            if isinstance(defaults, dict):
+                references.update(name for name in defaults if isinstance(name, str))
+            if (isinstance(selected, list) and record_id in selected) or (
+                prefix and any(name.startswith(prefix) for name in references)
+            ) or (source_pattern is not None and source_pattern.search(_read_template_source(template, config) or "")):
+                dependencies.append(("templates", template))
     return dependencies
 
 
-def _dependency_section(catalog_action, record, catalogs):
-    dependencies = _catalog_dependents(catalog_action, record["id"], catalogs)
+def _dependency_section(catalog_action, record, catalogs, *, config=None):
+    dependencies = _catalog_dependents(catalog_action, record["id"], catalogs, config=config)
     if catalog_action == "hosts":
         return ""
     if not dependencies:
@@ -3527,7 +3549,7 @@ CATALOG_REFERENCE_LABELS = {
 }
 
 
-def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mapping[str, List[Dict[str, Any]]]) -> str:
+def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mapping[str, List[Dict[str, Any]]], *, config=None) -> str:
     rows = []
     aliases = record.get("network_interfaces") if catalog_action == "hosts" else None
     if isinstance(aliases, dict):
@@ -3572,7 +3594,7 @@ def _record_detail(catalog_action: str, record: Dict[str, Any], catalogs: Mappin
         rows.append(
             "<tr><th scope=\"row\">{}</th><td>{}</td></tr>".format(html.escape(label), rendered_value)
         )
-    return "<table><tbody>{}</tbody></table>{}".format("".join(rows), _dependency_section(catalog_action, record, catalogs))
+    return "<table><tbody>{}</tbody></table>{}".format("".join(rows), _dependency_section(catalog_action, record, catalogs, config=config))
 
 
 def render_markdown(source: str) -> str:
@@ -4794,30 +4816,7 @@ def _checkpoint_for_host_edit(config, host, catalogs, findings):
     outputs, errors = _checkpoint_candidates(config, host, catalogs, findings)
     if errors:
         raise CatalogError("The original configuration is not ready to checkpoint. " + " ".join(errors.values()))
-    comparable = {key: value for key, value in host.items() if key not in ("updated_at", "updated_by")}
-    prefix = _checkpoint_prefix(host["id"])
-    references = _host_catalog_references(host, catalogs["templates"])
-    try:
-        with os.scandir(root) as entries:
-            for entry in entries:
-                match = re.fullmatch(re.escape(prefix) + r"([0-9a-f]{32})\.json", entry.name)
-                if not match:
-                    continue
-                try:
-                    saved = _checkpoint_read(entry.path, host["id"], match[1])
-                    if saved["outputs"] != outputs or saved.get("references", references) != references:
-                        continue
-                    old = yaml.safe_load(saved["settings"])
-                except (CatalogError, OSError, yaml.YAMLError, RecursionError):
-                    continue
-                if isinstance(old, dict):
-                    old.pop("updated_at", None)
-                    old.pop("updated_by", None)
-                    if old == comparable:
-                        return root, settings, outputs, True
-    except FileNotFoundError:
-        raise CatalogError("The checkpoint directory is unavailable.") from None
-    return root, settings, outputs, False
+    return root, settings, outputs
 
 
 def _save_checkpoint(config, host_id, source, environ, body, identity):
@@ -5802,7 +5801,7 @@ def _network_source_changes(config, record, new_key, delete):
         else:
             prefix = f"networks.{old}."
             replacement = f"networks.{new_key}."
-            pattern = re.compile(r"(\{\{[ \t]*)" + re.escape(prefix) + r"(?=[A-Za-z_][A-Za-z0-9_]*[ \t]*\}\})")
+            pattern = _network_template_pattern(prefix)
             for item in document["records"]:
                 selected = item.get("network_ids", [])
                 if not isinstance(selected, list):
@@ -6722,6 +6721,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         cancel_url = "?action=hosts" if creating else detail_url
     update_url = "?" + urlencode({"action": submit_action, "id": record_id})
 
+    checkpoint_name = ""
+
     def form(hostname, description, tags, roles, references, revision, error="",
              interface_edits=None, new_nics=None, removed_nics=(), variables_text=None):
         token = _host_edit_token(secret, identity.username, record_id, revision, submit_action)
@@ -7066,27 +7067,24 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
             </script>"""
         )
         checkpoint_controls = ""
-        if not creating:
+        if not creating and "generate" in identity.capabilities:
             checkpoint_token = ""
+            availability = ""
             try:
-                _, settings, outputs, covered = _checkpoint_for_host_edit(config, current_host, catalogs, findings)
-            except (CatalogError, OSError) as error:
-                covered = False
-                message_text = str(error) if isinstance(error, CatalogError) else "Checkpoint storage could not be checked."
+                _, settings, outputs = _checkpoint_for_host_edit(config, current_host, catalogs, findings)
+            except (CatalogError, OSError):
+                availability = "<p>The current configuration is unavailable for checkpointing.</p>"
             else:
-                if not covered:
-                    if "generate" in identity.capabilities:
-                        checkpoint_token = _checkpoint_token(secret, identity, record_id, settings, outputs)
-                        message_text = "Saving will create a checkpoint of the current configuration before applying these edits."
-                    else:
-                        message_text = "A user with Generate permission can checkpoint the current configuration."
-            if not covered:
-                checkpoint_controls = (
-                    f'<fieldset><legend>Before saving</legend><p>{html.escape(message_text)}</p>'
-                    f'<input type="hidden" name="checkpoint_before" value="{checkpoint_token}">'
-                    '<label><input type="checkbox" name="skip_checkpoint" value="yes">'
-                    ' Save without checkpointing the current configuration</label></fieldset>'
-                )
+                checkpoint_token = _checkpoint_token(secret, identity, record_id, settings, outputs)
+            checkpoint_controls = (
+                '<fieldset><legend>Before saving</legend>'
+                '<label for="checkpoint-before-name">Snapshot name '
+                '<small>(optional, leave blank to save without a snapshot)</small></label>'
+                f'<input id="checkpoint-before-name" name="checkpoint_name" maxlength="120" '
+                f'value="{html.escape(checkpoint_name, quote=True)}">'
+                f'<input type="hidden" name="checkpoint_before" value="{checkpoint_token}">'
+                f'{availability}</fieldset>'
+            )
         return message + (
             '<form method="post" action="{}">'
             '<input type="hidden" name="revision" value="{}"><input type="hidden" name="csrf" value="{}">'
@@ -7136,12 +7134,13 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
         expected_fields = {"hostname", "description", "tags", "variables", "enabled", "provisioning_state", "provisioning_interface", "revision", "csrf", *HOST_EDIT_REFERENCES}
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(expected_fields) + HOST_ROLE_LIMIT + 512)
         roles = fields.pop("role_ids", [])
-        checkpoint_before, skip_checkpoint = [], []
+        checkpoint_before = []
         if not creating:
             checkpoint_before = fields.pop("checkpoint_before", [])
-            skip_checkpoint = fields.pop("skip_checkpoint", [])
-            if len(checkpoint_before) > 1 or skip_checkpoint not in ([], ["yes"]):
+            names = fields.pop("checkpoint_name", [""])
+            if len(checkpoint_before) > 1 or len(names) != 1:
                 raise ValueError
+            checkpoint_name = names[0].strip()
         removed_nics = tuple(fields.pop("remove_nic", []))
         if any(not INTERFACE_NAME_PATTERN.fullmatch(name) for name in removed_nics) or len(set(removed_nics)) != len(removed_nics):
             raise ValueError
@@ -7200,6 +7199,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     variables_text = fields["variables"][0]
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
+    if checkpoint_name and "generate" not in identity.capabilities:
+        return page("<p>Generate permission is required to save a snapshot.</p>", "403 Forbidden")
+    if checkpoint_name and (len(checkpoint_name) > 120 or not checkpoint_name.isprintable()):
+        return page(form(hostname, description, tags, roles, references, revision,
+                         "Enter a printable snapshot name of up to 120 characters.",
+                         interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     try:
         template_variables = _parse_template_variables(variables_text)
     except CatalogError as error:
@@ -7358,28 +7363,20 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     tuple(new_interfaces), removed_nics, create=creating,
                     template_variables=template_variables,
                 )
-                if not creating and (not skip_checkpoint or config.enable_dhcp_apply):
+                if checkpoint_name or (not creating and config.enable_dhcp_apply):
                     previous_catalogs, previous_findings = _validated_catalog_snapshot(config, payload)
-                if not creating and not skip_checkpoint:
+                if checkpoint_name:
                     original = next((item for item in previous_catalogs["hosts"] if item["id"] == record_id), None)
                     with _managed_file_lock(config.lock_dir, "checkpoints.lock", "Configuration checkpoints"):
-                        try:
-                            root, settings, outputs, covered = _checkpoint_for_host_edit(
-                                config, original, previous_catalogs, previous_findings
-                            )
-                        except (CatalogError, OSError) as error:
-                            raise CatalogError(
-                                "The current configuration could not be checkpointed. Resolve the issue or explicitly choose Save without checkpointing."
-                            ) from error
-                        if not covered:
-                            expected = _checkpoint_token(secret, identity, record_id, settings, outputs)
-                            if "generate" not in identity.capabilities or not checkpoint_before or not hmac.compare_digest(checkpoint_before[0], expected):
-                                raise CatalogError(
-                                    "Checkpoint the current configuration or explicitly choose Save without checkpointing."
-                                )
-                            step = "Save a checkpoint of the current host configuration"
-                            _write_checkpoint(root, audit, identity, original, previous_catalogs, "Before host edit",
-                                              "", settings, outputs)
+                        root, settings, outputs = _checkpoint_for_host_edit(
+                            config, original, previous_catalogs, previous_findings,
+                        )
+                        expected = _checkpoint_token(secret, identity, record_id, settings, outputs)
+                        if not checkpoint_before or not hmac.compare_digest(checkpoint_before[0], expected):
+                            raise CatalogError("The snapshot could not be verified. Review the edit form and save again.")
+                        step = "Save a checkpoint of the current host configuration"
+                        _write_checkpoint(root, audit, identity, original, previous_catalogs, checkpoint_name,
+                                          "", settings, outputs)
                 if config.enable_dhcp_apply and action == "host_update":
                     current_catalogs, current_findings = _validated_catalog_snapshot(config, updated)
                     before, _, _ = _dhcp_reservations(previous_catalogs["hosts"], previous_findings)
@@ -7611,7 +7608,9 @@ def dispatch(
                 f'<p><a href="?{detail_query}">View host details</a>{dhcp_link}</p>',
                 public=False, identity=identity, config=active,
             )
-        detail = _record_detail(catalog_action, record, catalogs)
+        detail_catalogs = ({**catalogs, "hosts": []} if catalog_action == "networks" and
+                           "hosts_read" not in identity.capabilities else catalogs)
+        detail = _record_detail(catalog_action, record, detail_catalogs, config=active)
         if catalog_action not in ("hosts", "networks") and "hosts_read" in identity.capabilities:
             try:
                 published = _published_catalog_references(active, catalog_action, record_id, catalogs["hosts"])
