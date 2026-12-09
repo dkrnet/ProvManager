@@ -7078,8 +7078,8 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                 checkpoint_token = _checkpoint_token(secret, identity, record_id, settings, outputs)
             checkpoint_controls = (
                 '<fieldset><legend>Before saving</legend>'
-                '<label for="checkpoint-before-name">Snapshot name '
-                '<small>(optional, leave blank to save without a snapshot)</small></label>'
+                '<label for="checkpoint-before-name">Checkpoint name '
+                '<small>(optional, leave blank to save without a checkpoint)</small></label>'
                 f'<input id="checkpoint-before-name" name="checkpoint_name" maxlength="120" '
                 f'value="{html.escape(checkpoint_name, quote=True)}">'
                 f'<input type="hidden" name="checkpoint_before" value="{checkpoint_token}">'
@@ -7200,10 +7200,10 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
     if not re.fullmatch(r"[0-9a-f]{64}", token) or not hmac.compare_digest(token, _host_edit_token(secret, identity.username, record_id, revision, submit_action)):
         return page("<p>The form could not be verified. Reload Host Detail and try again.</p>", "403 Forbidden")
     if checkpoint_name and "generate" not in identity.capabilities:
-        return page("<p>Generate permission is required to save a snapshot.</p>", "403 Forbidden")
+        return page("<p>Generate permission is required to save a checkpoint.</p>", "403 Forbidden")
     if checkpoint_name and (len(checkpoint_name) > 120 or not checkpoint_name.isprintable()):
         return page(form(hostname, description, tags, roles, references, revision,
-                         "Enter a printable snapshot name of up to 120 characters.",
+                         "Enter a printable checkpoint name of up to 120 characters.",
                          interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     try:
         template_variables = _parse_template_variables(variables_text)
@@ -7373,7 +7373,7 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                         )
                         expected = _checkpoint_token(secret, identity, record_id, settings, outputs)
                         if not checkpoint_before or not hmac.compare_digest(checkpoint_before[0], expected):
-                            raise CatalogError("The snapshot could not be verified. Review the edit form and save again.")
+                            raise CatalogError("The checkpoint could not be verified. Review the edit form and save again.")
                         step = "Save a checkpoint of the current host configuration"
                         _write_checkpoint(root, audit, identity, original, previous_catalogs, checkpoint_name,
                                           "", settings, outputs)

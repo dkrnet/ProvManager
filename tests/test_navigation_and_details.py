@@ -1202,6 +1202,7 @@ def test_host_checkpoints_save_clone_apply_and_roll_back(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(provmanager, "_validated_catalog_snapshot", snapshot_current)
     edit = request("action=host_edit&id=h").body
+    assert b'for="checkpoint-before-name">Checkpoint name' in edit
     assert b'name="checkpoint_name" maxlength="120" value=""' in edit
     edit_fields = {
         key: re.search(fr'name="{key}" value="([0-9a-f]+)"'.encode(), edit)[1].decode()
