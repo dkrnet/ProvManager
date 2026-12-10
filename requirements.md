@@ -525,6 +525,7 @@ Controlled Ansible execution, including job review, submission, worker integrati
 - Display timestamp, actor, action, resource type/ID, outcome, and a concise sanitized description; allow filters for date, actor, action, resource, and success/failure.
 - Show newest first, with pagination and read-only detail views where appropriate.
 - The log shall be append-only under normal application operations, with timestamps in UTC and sufficient record identity to correlate a change to a user.
+- Host and snapshot clone events shall identify the source and the newly created item by name and ID. Show only the saved phase when a prepared and saved row share an event and carry identical details. Preserve distinct phases and incomplete or failed events.
 - Do not record passwords, secrets, full template contents, environment dumps, unredacted subprocess output, or unnecessary personally identifying information.
 - Unauthorized access to audit details shall return `403` even if the user guesses a URL.
 

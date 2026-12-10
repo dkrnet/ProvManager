@@ -320,6 +320,7 @@ AUDIT_ACTIONS = {
     "template_update": ("Template", "Template edit"),
     "template_source_update": ("Template", "Template source edit"),
     "snapshot_save": ("Host", "Saved configuration snapshot"),
+    "snapshot_clone": ("Host", "Configuration snapshot cloning"),
     "snapshot_rename": ("Host", "Configuration snapshot rename"),
     "snapshot_apply": ("Host", "Configuration snapshot restore"),
     "settings_update": ("Site configuration", "Settings edit"),
@@ -331,13 +332,15 @@ AUDIT_OUTCOMES = {
 }
 
 
-def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update", *, capability=None) -> None:
+def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update", *, capability=None, clone=None) -> None:
     event = {
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
         "actor": identity.username, "roles": sorted(identity.roles), "capability": capability or ACTION_CAPABILITIES[action],
         "action": action, "target_ids": [record_id], "outcome": outcome,
         "summary": AUDIT_ACTIONS[action][1],
     }
+    if clone is not None:
+        event["clone"] = clone
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         stream.write(json.dumps(event) + "\n")
@@ -2465,6 +2468,11 @@ def _pagination_controls(action, page, page_count, filters, *, page_key="page"):
     )
 
 
+def _audit_clone(source_id, source_name, created_id, created_name):
+    return {"source": {"id": source_id, "name": source_name},
+            "created": {"id": created_id, "name": created_name}}
+
+
 def _audit_record(line):
     try:
         event = json.loads(line)
@@ -2483,7 +2491,22 @@ def _audit_record(line):
         ):
             return None
         parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        return parsed, actor, action, outcome, targets
+        clone = event.get("clone")
+        if action not in ("host_clone_submit", "snapshot_clone") or not isinstance(clone, dict) or any(
+            not isinstance(clone.get(side), dict)
+            or not isinstance(clone[side].get("id"), str) or not clone[side]["id"].isprintable()
+            or not 1 <= len(clone[side]["id"]) <= 4096
+            or not isinstance(clone[side].get("name"), str) or not clone[side]["name"].isprintable()
+            or len(clone[side]["name"]) > 256
+            for side in ("source", "created")
+        ):
+            clone = None
+        correlation = None
+        event_id = event.get("event_id")
+        if isinstance(event_id, str) and event_id and len(event_id) <= 128 and outcome in ("prepared", "saved"):
+            comparable = {key: value for key, value in event.items() if key not in ("timestamp", "outcome")}
+            correlation = _host_catalog_revision(json.dumps(comparable, sort_keys=True).encode("utf-8"))
+        return parsed, actor, action, outcome, targets, clone, correlation
     except (ValueError, UnicodeError, RecursionError):
         return None
 
@@ -2505,6 +2528,7 @@ def _audit_page(config, params):
         return '<p>Choose valid audit filters and an ordered date range. <a href="?action=audit">Reset filters</a>.</p>', "400 Bad Request"
 
     matches = []
+    prepared = {}
     skipped = 0
     name_indexes = {}
     resource_catalogs = {"Network": "networks", "Host": "hosts", "Installer": "installers", "Ansible role": "roles", "Template": "templates"}
@@ -2525,7 +2549,10 @@ def _audit_page(config, params):
                 if record is None:
                     skipped += 1
                     continue
-                timestamp, actor, action, outcome, targets = record
+                timestamp, actor, action, outcome, targets, clone, correlation = record
+                if outcome == "saved" and correlation:
+                    for index in prepared.pop(correlation, ()):
+                        matches[index] = None
                 resource = AUDIT_ACTIONS[action][0]
                 selected_outcome = filters["outcome"]
                 outcome_matches = (
@@ -2556,7 +2583,19 @@ def _audit_page(config, params):
                     for target in targets
                 ]
                 resource_text = f"{resource} {', '.join(display_targets)}"
+                if clone:
+                    kind = "host" if action == "host_clone_submit" else "snapshot"
+                    labels = []
+                    for side in ("source", "created"):
+                        item = clone[side]
+                        name = names.get(item["id"], item["name"]) if kind == "host" else item["name"]
+                        display = f'{name} ({item["id"]})' if name and name != item["id"] else item["id"]
+                        labels.append(f"{side.capitalize()} {kind} {display}")
+                    clone_text = " · ".join(labels)
+                    resource_text = clone_text if kind == "host" else f"{resource_text} · {clone_text}"
                 if filters["resource"].casefold() in resource_text.casefold():
+                    if outcome == "prepared" and correlation:
+                        prepared.setdefault(correlation, []).append(len(matches))
                     matches.append((timestamp, actor, action, outcome, resource_text))
     except OSError:
         return "<p>The audit log could not be read. Check the configured path and CGI read permissions.</p>", "503 Service Unavailable"
@@ -2578,7 +2617,7 @@ def _audit_page(config, params):
         )
         controls.append(f'<label for="audit-{key}">{label}</label><select id="audit-{key}" name="{key}">{options}</select>')
     controls.append('<p><button type="submit">Filter</button> <a href="?action=audit">Clear filters</a></p></form>')
-    matches.reverse()
+    matches = [match for match in reversed(matches) if match is not None]
     matches.sort(key=lambda item: item[0], reverse=True)
     size = config.list_page_size
     pages = max(1, (len(matches) + size - 1) // size)
@@ -4819,7 +4858,7 @@ def _rename_snapshot(config, host_id, revision, environ, body, identity):
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
-def _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source=""):
+def _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source=None):
     revision = uuid.uuid4().hex
     host_id = host["id"]
     event_id = str(uuid.uuid4())
@@ -4833,15 +4872,18 @@ def _write_snapshot(root, audit, identity, host, catalogs, name, description, se
                         if isinstance(item.get("key"), str) and item["key"] in aliases}
         if network_keys:
             data["network_keys"] = network_keys
+    clone = None
     if source:
-        data["source"] = source
+        data["source"] = source["revision"]
+        clone = _audit_clone(source["revision"], source["name"], revision, name)
     payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
     if len(payload) > SNAPSHOT_LIMIT:
         raise CatalogError("The snapshot exceeds the storage size limit.")
     path = os.path.join(root, _snapshot_prefix(host_id) + revision + ".json")
-    _host_edit_audit(audit, identity, event_id, host_id, "prepared", "snapshot_save")
+    action = "snapshot_clone" if clone else "snapshot_save"
+    _host_edit_audit(audit, identity, event_id, host_id, "prepared", action, capability="generate", clone=clone)
     _install_managed_file(path, "snapshot", None, payload, 0o600)
-    _host_edit_audit(audit, identity, event_id, host_id, "saved", "snapshot_save")
+    _host_edit_audit(audit, identity, event_id, host_id, "saved", action, capability="generate", clone=clone)
 
 
 def _snapshot_for_host_edit(config, host, catalogs, findings):
@@ -4887,7 +4929,7 @@ def _save_snapshot(config, host_id, source, environ, body, identity):
             raise ValueError
     except (ValueError, UnicodeError):
         return page("The snapshot form is invalid.", "400 Bad Request")
-    action = "snapshot_save"
+    source_snapshot = None
     try:
         root = _snapshot_root(config)
         if source:
@@ -4897,7 +4939,7 @@ def _save_snapshot(config, host_id, source, environ, body, identity):
             if preview and not hmac.compare_digest(token, _snapshot_draft_token(secret, identity, host_id, source)):
                 return page("The snapshot draft could not be verified.", "403 Forbidden")
             try:
-                _snapshot_read(os.path.join(root, _snapshot_prefix(host_id) + source + ".json"), host_id, source)
+                source_snapshot = _snapshot_read(os.path.join(root, _snapshot_prefix(host_id) + source + ".json"), host_id, source)
             except FileNotFoundError:
                 return page("The source snapshot was not found.", "404 Not Found")
             document = _parse_catalog_document(_read_managed_output(config.hosts_file, "host catalog"))
@@ -4933,7 +4975,7 @@ def _save_snapshot(config, host_id, source, environ, body, identity):
             return page("The configuration could not be verified. Preview it again before saving.", "409 Conflict")
         with _managed_file_lock(config.lock_dir, "snapshots.lock", "Configuration snapshots"):
             with _open_host_audit(config) as audit:
-                _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source)
+                _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source_snapshot)
     except HostCatalogConflict as error:
         return page(str(error), "409 Conflict")
     except CatalogError as error:
@@ -7731,11 +7773,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                          interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     event_id = str(uuid.uuid4())
     dhcp_changed = False
+    clone_audit = None
     step = f"Open the audit log at {config.audit_log_file}"
     try:
         with _open_host_audit(config) as audit:
             def prepare(payload):
-                nonlocal dhcp_changed, step
+                nonlocal dhcp_changed, clone_audit, step
                 step = "Validate the updated host catalog"
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
                 changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
@@ -7834,6 +7877,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     source = next((item for item in _parse_catalog_document(payload)["records"] if item["id"] == record_id), None)
                     if source is None:
                         raise CatalogError("The source host no longer exists.")
+                    source_name = source.get("hostname")
+                    clone_audit = _audit_clone(record_id, source_name if _valid_hostname(source_name) else record_id,
+                                              target_id, hostname.strip())
                     legacy_macs = source.get("mac_addresses", [])
                     source_macs = {_normalize_mac(mac) for mac in legacy_macs} if isinstance(legacy_macs, list) else set()
                     source_interfaces = source.get("interfaces", {})
@@ -7898,14 +7944,14 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     after, _, _ = _dhcp_reservations(current_catalogs["hosts"], current_findings)
                     dhcp_changed = before != after
                 step = "Write the host audit record"
-                _host_edit_audit(audit, identity, event_id, target_id, "prepared", submit_action)
+                _host_edit_audit(audit, identity, event_id, target_id, "prepared", submit_action, clone=clone_audit)
                 step = f"Replace the host catalog at {config.hosts_file}"
                 return updated
 
             step = f"Lock and read the host catalog at {config.hosts_file}"
             _save_host_catalog(config, revision, prepare)
             try:
-                _host_edit_audit(audit, identity, event_id, target_id, "saved", submit_action)
+                _host_edit_audit(audit, identity, event_id, target_id, "saved", submit_action, clone=clone_audit)
             except OSError as error:
                 return page("<p>The host was saved, but its audit completion could not be recorded.</p>"
                             + _file_error_detail(config, "Record the completed host save", error),

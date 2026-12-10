@@ -378,6 +378,10 @@ def test_host_editor_authorizes_verifies_audits_and_saves(tmp_path):
         ("host_clone_submit", "prepared", [clone["id"]]),
         ("host_clone_submit", "saved", [clone["id"]]),
     ]
+    assert all(event["clone"] == {
+        "source": {"id": "h", "name": records[0]["hostname"]},
+        "created": {"id": clone["id"], "name": "clone.example"},
+    } for event in clone_events)
     admin = replace(editor, capabilities=editor.capabilities | {"apply", "preview"})
     edit = request("host_edit", identity=admin).body
     ready_fields = {

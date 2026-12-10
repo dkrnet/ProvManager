@@ -184,6 +184,32 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert log.read_bytes() == original
 
 
+def test_audit_collapses_only_equivalent_prepared_and_saved_records(tmp_path):
+    config = _config(tmp_path)
+    base = {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "host_update",
+            "target_ids": ["h"], "summary": "Host update"}
+    events = [
+        {**base, "event_id": "routine", "outcome": "prepared"},
+        {**base, "event_id": "failed", "outcome": "prepared"},
+        {**base, "event_id": "distinct", "outcome": "prepared"},
+        {**base, "event_id": "routine", "outcome": "saved"},
+        {**base, "event_id": "failed", "outcome": "rolled_back"},
+        {**base, "event_id": "distinct", "outcome": "saved", "summary": "Additional information"},
+    ]
+    log = tmp_path / "audit.jsonl"
+    original = "".join(json.dumps(item) + "\n" for item in events).encode()
+    log.write_bytes(original)
+    config = replace(config, audit_log_file=str(log))
+    auditor = Identity("auditor", "Auditor", frozenset(), ROLE_CAPABILITIES["application_auditor"])
+    all_events = _dispatch("action=audit", auditor, config).body
+    assert b"5 matching audit event(s)" in all_events
+    assert all_events.count(b"<td>Prepared</td>") == 2
+    assert b"<td>Rolled back</td>" in all_events
+    prepared = _dispatch("action=audit&outcome=prepared", auditor, config).body
+    assert b"2 matching audit event(s)" in prepared
+    assert log.read_bytes() == original
+
+
 def test_installer_editor_validates_audits_and_preserves_identity(tmp_path: Path) -> None:
     tftp = tmp_path / "tftp"
     tftp.mkdir()
@@ -1203,6 +1229,18 @@ def test_host_snapshots_save_clone_apply_and_roll_back(tmp_path: Path, monkeypat
     revised_query = re.search(rb'href="\?([^"]+#configuration-snapshots)">Alternate address</a>', revised_history)[1]
     revised_page = request(revised_query.decode().replace("&amp;", "&").split("#")[0]).body
     assert b"Source snapshot" in revised_page and b"fixed-address 192.0.2.12;" in revised_page
+    clone_events = [event for line in audit.read_bytes().splitlines()
+                    if (event := json.loads(line))["action"] == "snapshot_clone"]
+    assert len(clone_events) == 2
+    for event in clone_events:
+        assert event["clone"]["source"] == {"id": source, "name": "Baseline"}
+        created_snapshot = event["clone"]["created"]
+        assert created_snapshot["name"] == "Alternate address"
+        assert created_snapshot["id"].encode() in revised_query
+    auditor = replace(admin, capabilities=ROLE_CAPABILITIES["application_auditor"])
+    clone_audit = request("action=audit&event=snapshot_clone&resource=Baseline", identity=auditor).body
+    assert b"1 matching audit event(s)" in clone_audit
+    assert b"Source snapshot Baseline" in clone_audit and b"Created snapshot Alternate address" in clone_audit
     assert snapshot.read_bytes() == snapshot_before
     assert all(path.read_bytes() == content for path, content in before_revise.items())
 
