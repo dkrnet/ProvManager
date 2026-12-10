@@ -338,6 +338,15 @@ named differently from `dhcpd.service`. Operations shows **DHCP restart
 needed** when the include file is newer than the running service. This check
 reads service state and leaves restarts manual.
 
+With SELinux enforcing, install or reinstall the DHCP include example module
+using the commands in the DHCP Apply setup above. The example grants the CGI
+domain read-only status access to the DHCP service unit:
+
+```selinux
+allow httpd_sys_script_t dhcpd_unit_file_t:service status;
+```
+
+
 **Recent snapshot activity** shows the last five successful restores and
 flags interrupted snapshot applies.
 
