@@ -324,25 +324,52 @@ Other users land on **Hosts**.
 
 **Operations** puts items that need attention at the top. **Catalog validation**
 shows each catalog's status and links to its findings. **Host readiness**
-counts hosts by provisioning state, with separate counts for disabled hosts
-and hosts with validation errors.
+shows counts for Unconfigured, Ready, Disabled, Retired, and Has errors.
+Enabled hosts recorded as Staged count as Ready when they pass validation.
+Hosts recorded in execution states appear in a separate note when present.
 
 With Apply permission, **Shared Configurations** compares DHCP reservations and the
 full Ansible inventory on disk with the output ProvManager would publish.
 Each reports **Current**, **Update required**, or **Unable to check**. Reload
-the DHCP service manually after changing reservations.
+the DHCP service manually after changing reservations. To enable restart
+detection on a systemd host, set `DHCP_SYSTEMCTL_FILE=/usr/bin/systemctl`
+(adjust to the local absolute path). Set `DHCP_SERVICE_UNIT` if the unit is
+named differently from `dhcpd.service`. Operations shows **DHCP restart
+needed** when the include file is newer than the running service. This check
+reads service state and leaves restarts manual.
+
+With SELinux enforcing, install or reinstall the DHCP include example module
+using the commands in the DHCP Apply setup above. The example grants the CGI
+domain read-only status access to the DHCP service unit:
+
+```selinux
+allow httpd_sys_script_t dhcpd_unit_file_t:service status;
+```
+
 
 **Recent snapshot activity** shows the last five successful restores and
 flags interrupted snapshot applies.
 
 Administrators with Apply permission can view **Published host files** on the
-**Operations** page. The table shows the most recent recorded Kickstart and
-UEFI boot publication per host, including its path, status, and timestamp.
-ProvManager compares the recorded revision with the currently rendered output
-and checks whether the file on disk is present and matches.
+**Operations** page. The table shows Kickstart and UEFI boot files with a
+publication record or an existing file at the expected output path. ProvManager
+compares each file with the output rendered from the current host settings and
+templates. The last-published timestamp is shown when a publication record exists.
 Use the publishing review links on Operations or the host detail page to
 publish output from the current settings and templates. A snapshot restore
 preview compares against the saved snapshot.
+
+To update several hosts after editing a Kickstart or UEFI boot template,
+open its details and select **Republish host files**. Review the affected
+hosts and use **Preview host** to inspect one rendered file. Confirm to
+update all existing publications that need changes. Disabled hosts and
+hosts outside Ready or Staged are skipped. Use the host’s publishing
+review for a first publication.
+
+If a template republish is interrupted, Operations links to the recovery
+notice. Review `template-republish-pending.json` in `LOCK_DIR` to identify
+the affected files and backups. Reconcile them before archiving the
+recovery record and retrying.
 
 Publication records are private JSON files under `LOCK_DIR`. When a file
 already matches the proposed output, confirming the publishing review
@@ -363,6 +390,21 @@ do not affect what is published. Publishing blocks sensitive inventory
 variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.
+
+### Manage backups
+
+Open **Operations → Backups** to see the full paths of managed backups,
+grouped by target. The section opens automatically when a target is full,
+and **Needs attention** links to each full target. Check the backups you
+want to remove and select
+**Delete selected backups**. You need the permission used to create those
+backups. Deleting a backup removes its saved copy and manifest. The
+operation can be retried after freeing space.
+
+Set `MAX_BACKUPS` in the site configuration or **Settings → Edit settings**
+to change the per-target limit. The default is 10. When an operation reaches
+the limit, it also shows the backups for the affected target. Direct DHCP apply backups under `LOCK_DIR` are
+separate from this list.
 
 ### Recover an interrupted snapshot apply
 

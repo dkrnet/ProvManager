@@ -131,6 +131,8 @@ ACTION_CAPABILITIES = {
     "network_view": "catalogs_read",
     "network_change": "catalogs_write",
     "template_view": "catalogs_read",
+    "template_republish": "apply",
+    "template_republish_submit": "apply",
     "template_create": "catalogs_write",
     "template_create_submit": "catalogs_write",
     "template_edit": "catalogs_write",
@@ -213,6 +215,8 @@ class Config:
     dhcp_config_file: str = "/etc/dhcp/dhcpd.conf"
     dhcp_hosts_file: str = "/etc/dhcp/provmanager-hosts.conf"
     dhcp_validator_file: str = ""
+    dhcp_systemctl_file: str = ""
+    dhcp_service_unit: str = "dhcpd.service"
     publish_verbose: bool = False
     kickstart_root: str = "/data/provisioning/kickstart/"
     templates_root: str = "/data/provisioning/templates/"
@@ -221,6 +225,7 @@ class Config:
     generated_output_dir: str = "/data/provisioning/generated/"
     lock_dir: str = "/data/provisioning/locks/"
     backup_dir: str = "/data/provisioning/backups/"
+    max_backups: int = 10
     per_user_config_dir: str = "/data/provisioning/user-config/"
     pm_admins_group: str = "pm_admins"
     pm_auditors_group: str = "pm_auditors"
@@ -258,6 +263,13 @@ class Identity:
 
 class CatalogError(Exception):
     """A safe, browser-displayable catalog loading failure."""
+
+
+class BackupLimit(CatalogError):
+    def __init__(self, kind, target, limit):
+        super().__init__(f"This target has reached its backup limit ({limit}). Delete older backups to continue.")
+        self.kind = kind
+        self.target = target
 
 
 class HostCatalogConflict(Exception):
@@ -300,6 +312,8 @@ AUDIT_ACTIONS = {
     "kickstart_publish_submit": ("Host", "Kickstart publish"),
     "boot_publish_submit": ("Host", "UEFI boot configuration publish"),
     "inventory_publish_submit": ("Ansible inventory", "Ansible inventory publish"),
+    "template_republish_submit": ("Template", "Republish template host files"),
+    "backup_delete": ("Backup", "Managed backup deletion"),
     "installer_create_submit": ("Installer", "Installer creation"),
     "installer_update": ("Installer", "Installer edit"),
     "role_create_submit": ("Ansible role", "Ansible role creation"),
@@ -308,6 +322,7 @@ AUDIT_ACTIONS = {
     "template_update": ("Template", "Template edit"),
     "template_source_update": ("Template", "Template source edit"),
     "snapshot_save": ("Host", "Saved configuration snapshot"),
+    "snapshot_clone": ("Host", "Configuration snapshot cloning"),
     "snapshot_rename": ("Host", "Configuration snapshot rename"),
     "snapshot_apply": ("Host", "Configuration snapshot restore"),
     "settings_update": ("Site configuration", "Settings edit"),
@@ -319,13 +334,15 @@ AUDIT_OUTCOMES = {
 }
 
 
-def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update") -> None:
+def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update", *, capability=None, clone=None) -> None:
     event = {
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
-        "actor": identity.username, "roles": sorted(identity.roles), "capability": ACTION_CAPABILITIES[action],
+        "actor": identity.username, "roles": sorted(identity.roles), "capability": capability or ACTION_CAPABILITIES[action],
         "action": action, "target_ids": [record_id], "outcome": outcome,
         "summary": AUDIT_ACTIONS[action][1],
     }
+    if clone is not None:
+        event["clone"] = clone
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         stream.write(json.dumps(event) + "\n")
@@ -1832,7 +1849,7 @@ _BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reloa
                           "publish_verbose", "enable_kickstart_publish", "enable_boot_publish", "enable_inventory_publish"})
 _PATH_LIST_FIELDS = frozenset({"installer_roots"})
 _INT_FIELDS = frozenset(
-    {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes"}
+    {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes", "max_backups"}
 )
 _TRUE = frozenset({"true", "yes", "1", "on"})
 _FALSE = frozenset({"false", "no", "0", "off"})
@@ -2115,7 +2132,7 @@ def _operations_section(content):
     return f'<section class="operations-section">{content}</section>'
 
 
-def _operations_dashboard(config: Config, identity: Identity) -> str:
+def _operations_dashboard(config: Config, identity: Identity, secret="") -> str:
     catalogs, findings = _validated_catalog_snapshot(config)
     can_preview = "preview" in identity.capabilities
     can_apply = "apply" in identity.capabilities
@@ -2154,14 +2171,21 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
                 state = "has errors"
             elif state != "retired" and host.get("enabled", True) is False:
                 state = "disabled"
+            elif state == "staged":
+                state = "ready"
             counts[state] += 1
+        categories = ("unconfigured", "ready", "disabled", "retired", "has errors")
         readiness = _operations_summary_table("Host readiness", [
             ("Total hosts", len(hosts)),
-            *((state.capitalize(), counts[state]) for state in HOST_PROVISIONING_STATES),
-            ("Has errors", counts["has errors"]),
+            *((state.capitalize(), counts[state]) for state in categories),
         ])
-        if counts["failed"]:
-            attention.append(f'<a href="#host-readiness">Hosts in Failed state ({counts["failed"]})</a>')
+        other = [(state, counts[state]) for state in HOST_PROVISIONING_STATES
+                 if state not in categories and counts[state]]
+        if other:
+            total = sum(count for _, count in other)
+            breakdown = ", ".join(f"{state.capitalize()} ({count})" for state, count in other)
+            readiness += f'<p class="summary-text">Outside the current provisioning workflow: {breakdown}.</p>'
+            attention.append(f'<a href="#host-readiness">Hosts outside the current provisioning workflow ({total})</a>')
     sections.append('<h2 id="host-readiness">Host readiness</h2>' + readiness)
 
     shared_links = []
@@ -2183,6 +2207,11 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
                 ' <small class="summary-text">(DHCP status reflects the include file on disk. Service reload is manual.)</small>'
                 if label == "DHCP reservations" else ""
             )
+            if label == "DHCP reservations" and config.dhcp_systemctl_file:
+                restart_needed, service_detail = _dhcp_restart_status(config)
+                if restart_needed:
+                    attention.append('<a href="#dhcp-service-status">DHCP restart needed</a>')
+                detail += f'<br><small id="dhcp-service-status">{html.escape(service_detail)}</small>'
             shared.append((label, f"<strong>{status}</strong>{note}{detail}"))
         shared_table = _operations_summary_table("Shared Configurations", shared)
         if config.enable_dhcp_apply:
@@ -2202,6 +2231,19 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
         if issues:
             attention.append(f'<a href="#published-host-files">Published host files needing attention ({issues})</a>')
         sections.append(publication)
+        recovery = os.path.join(config.lock_dir, TEMPLATE_REPUBLISH_PENDING)
+        if os.path.lexists(recovery):
+            attention.append('<a href="#republish-recovery">Interrupted template republish</a>')
+            sections.append(f'<h2 id="republish-recovery">Template republish recovery</h2>'
+                            f'<p>Review the affected files and backups in <code>{html.escape(recovery)}</code>.</p>')
+    backups, full_targets = _backup_list(config, identity, secret)
+    if backups:
+        expanded = " open" if full_targets else ""
+        sections.append(
+            f'<details id="backups"{expanded}><summary><h2 style="display:inline">Backups</h2></summary>{backups}</details>'
+        )
+        for target, anchor in full_targets:
+            attention.append(f'<a href="#{anchor}">Backup limit reached for <code>{html.escape(target)}</code></a>')
     rows = "".join(f"<tr><td>{item}</td></tr>" for item in attention)
     if not rows:
         rows = "<tr><td>No issues found in the checks shown below.</td></tr>"
@@ -2433,6 +2475,11 @@ def _pagination_controls(action, page, page_count, filters, *, page_key="page"):
     )
 
 
+def _audit_clone(source_id, source_name, created_id, created_name):
+    return {"source": {"id": source_id, "name": source_name},
+            "created": {"id": created_id, "name": created_name}}
+
+
 def _audit_record(line):
     try:
         event = json.loads(line)
@@ -2451,7 +2498,22 @@ def _audit_record(line):
         ):
             return None
         parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        return parsed, actor, action, outcome, targets
+        clone = event.get("clone")
+        if action not in ("host_clone_submit", "snapshot_clone") or not isinstance(clone, dict) or any(
+            not isinstance(clone.get(side), dict)
+            or not isinstance(clone[side].get("id"), str) or not clone[side]["id"].isprintable()
+            or not 1 <= len(clone[side]["id"]) <= 4096
+            or not isinstance(clone[side].get("name"), str) or not clone[side]["name"].isprintable()
+            or len(clone[side]["name"]) > 256
+            for side in ("source", "created")
+        ):
+            clone = None
+        correlation = None
+        event_id = event.get("event_id")
+        if isinstance(event_id, str) and event_id and len(event_id) <= 128 and outcome in ("prepared", "saved"):
+            comparable = {key: value for key, value in event.items() if key not in ("timestamp", "outcome")}
+            correlation = _host_catalog_revision(json.dumps(comparable, sort_keys=True).encode("utf-8"))
+        return parsed, actor, action, outcome, targets, clone, correlation
     except (ValueError, UnicodeError, RecursionError):
         return None
 
@@ -2473,6 +2535,7 @@ def _audit_page(config, params):
         return '<p>Choose valid audit filters and an ordered date range. <a href="?action=audit">Reset filters</a>.</p>', "400 Bad Request"
 
     matches = []
+    prepared = {}
     skipped = 0
     name_indexes = {}
     resource_catalogs = {"Network": "networks", "Host": "hosts", "Installer": "installers", "Ansible role": "roles", "Template": "templates"}
@@ -2493,7 +2556,10 @@ def _audit_page(config, params):
                 if record is None:
                     skipped += 1
                     continue
-                timestamp, actor, action, outcome, targets = record
+                timestamp, actor, action, outcome, targets, clone, correlation = record
+                if outcome == "saved" and correlation:
+                    for index in prepared.pop(correlation, ()):
+                        matches[index] = None
                 resource = AUDIT_ACTIONS[action][0]
                 selected_outcome = filters["outcome"]
                 outcome_matches = (
@@ -2524,7 +2590,19 @@ def _audit_page(config, params):
                     for target in targets
                 ]
                 resource_text = f"{resource} {', '.join(display_targets)}"
+                if clone:
+                    kind = "host" if action == "host_clone_submit" else "snapshot"
+                    labels = []
+                    for side in ("source", "created"):
+                        item = clone[side]
+                        name = names.get(item["id"], item["name"]) if kind == "host" else item["name"]
+                        display = f'{name} ({item["id"]})' if name and name != item["id"] else item["id"]
+                        labels.append(f"{side.capitalize()} {kind} {display}")
+                    clone_text = " · ".join(labels)
+                    resource_text = clone_text if kind == "host" else f"{resource_text} · {clone_text}"
                 if filters["resource"].casefold() in resource_text.casefold():
+                    if outcome == "prepared" and correlation:
+                        prepared.setdefault(correlation, []).append(len(matches))
                     matches.append((timestamp, actor, action, outcome, resource_text))
     except OSError:
         return "<p>The audit log could not be read. Check the configured path and CGI read permissions.</p>", "503 Service Unavailable"
@@ -2546,7 +2624,7 @@ def _audit_page(config, params):
         )
         controls.append(f'<label for="audit-{key}">{label}</label><select id="audit-{key}" name="{key}">{options}</select>')
     controls.append('<p><button type="submit">Filter</button> <a href="?action=audit">Clear filters</a></p></form>')
-    matches.reverse()
+    matches = [match for match in reversed(matches) if match is not None]
     matches.sort(key=lambda item: item[0], reverse=True)
     size = config.list_page_size
     pages = max(1, (len(matches) + size - 1) // size)
@@ -2571,6 +2649,7 @@ EDITABLE_SETTINGS = {
     "LIST_PAGE_SIZE": "Records per page",
     "MAX_DESCRIPTION_CHARS": "Maximum description characters",
     "MAX_TEMPLATE_BYTES": "Maximum template bytes",
+    "MAX_BACKUPS": "Maximum backups per target",
     "PUBLISH_VERBOSE": "Verbose file-save diagnostics",
 }
 
@@ -2581,6 +2660,7 @@ def _settings_page(config: Config, identity: Identity, overridden: Optional[Froz
         "search_history_limit": "Configured limit for saved searches.",
         "max_description_chars": "Maximum length of a catalog description.",
         "max_template_bytes": "Maximum size of a template source or rendered file.",
+        "max_backups": "Maximum number of managed backups for each target.",
         "enable_dhcp_apply": "Allows authorized users to apply DHCP reservations.",
         "enable_kickstart_publish": "Allows authorized users to publish Kickstart files.",
         "enable_boot_publish": "Allows authorized users to publish UEFI boot files.",
@@ -2600,6 +2680,8 @@ def _settings_page(config: Config, identity: Identity, overridden: Optional[Froz
         "boot_output_subdir": "Relative directory for published GRUB configurations under TFTP_ROOT. Blank uses TFTP_ROOT.",
         "boot_retrieval_subdir": "TFTP client directory for host GRUB files. Blank follows BOOT_OUTPUT_SUBDIR.",
         "dhcp_config_file": "Administrator-managed ISC DHCP configuration.",
+        "dhcp_systemctl_file": "Optional absolute systemctl path for read-only DHCP service status.",
+        "dhcp_service_unit": "Local systemd service unit to check for a DHCP restart.",
         "dhcp_hosts_file": "Managed include for DHCP reservations.",
         "dhcp_validator_file": "ISC DHCP executable for checking candidate configurations.",
         "kickstart_root": "Published Kickstart files.",
@@ -2779,6 +2861,8 @@ def _edit_settings(action, environ, body, config, identity, config_path):
             if saved != revision:
                 step = "Record the completed settings save"
                 _host_edit_audit(audit, identity, event_id, target, "saved", "settings_update")
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?action=settings_edit">Reload settings</a>.</p>', "409 Conflict")
     except (CatalogError, UnicodeError) as error:
@@ -3939,6 +4023,46 @@ def _dhcp_status(config, catalogs, findings):
     return status, explanation
 
 
+def _dhcp_restart_status(config):
+    unavailable = (False, "DHCP service restart status could not be determined.")
+    if not os.path.isabs(config.dhcp_systemctl_file) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.@-]*\.service", config.dhcp_service_unit
+    ):
+        return unavailable
+    try:
+        target = _dhcp_include_target(config)
+        result = subprocess.run(
+            [config.dhcp_systemctl_file, "--system", "--no-pager", "--timestamp=us+utc", "show",
+             "--property=LoadState,ActiveState,MainPID,ExecMainStartTimestamp", "--", config.dhcp_service_unit],
+            env={"LC_ALL": "C", "TZ": "UTC"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=2, encoding="ascii", errors="replace",
+        )
+        if result.returncode:
+            return unavailable
+        properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if properties.get("LoadState") != "loaded":
+            return unavailable
+        if properties.get("ActiveState") in ("inactive", "failed"):
+            return False, "The DHCP service is not running."
+        if properties.get("ActiveState") != "active" or not re.fullmatch(r"[1-9][0-9]*", properties.get("MainPID", "")):
+            return unavailable
+        timestamp = properties.get("ExecMainStartTimestamp", "")
+        match = re.fullmatch(r"[A-Za-z]{3} (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}) UTC", timestamp)
+        if not match:
+            return unavailable
+        started = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+        elapsed = started - datetime(1970, 1, 1, tzinfo=timezone.utc)
+        started_us = (elapsed.days * 86400 + elapsed.seconds) * 1000000 + elapsed.microseconds
+        metadata = os.stat(target, follow_symlinks=False)
+        if not stat.S_ISREG(metadata.st_mode):
+            return unavailable
+    except (CatalogError, OSError, ValueError, subprocess.TimeoutExpired):
+        return unavailable
+    if metadata.st_mtime_ns // 1000 > started_us:
+        return True, "The include file is newer than the running DHCP service. Restart DHCP manually."
+    return False, "The running DHCP service started after or at the last include file update."
+
+
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:
     title = "Apply DHCP reservations"
     no_changes = ('<p>The managed DHCP include already matches the proposed reservations.</p>'
@@ -4783,7 +4907,7 @@ def _rename_snapshot(config, host_id, revision, environ, body, identity):
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
-def _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source=""):
+def _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source=None):
     revision = uuid.uuid4().hex
     host_id = host["id"]
     event_id = str(uuid.uuid4())
@@ -4797,15 +4921,18 @@ def _write_snapshot(root, audit, identity, host, catalogs, name, description, se
                         if isinstance(item.get("key"), str) and item["key"] in aliases}
         if network_keys:
             data["network_keys"] = network_keys
+    clone = None
     if source:
-        data["source"] = source
+        data["source"] = source["revision"]
+        clone = _audit_clone(source["revision"], source["name"], revision, name)
     payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
     if len(payload) > SNAPSHOT_LIMIT:
         raise CatalogError("The snapshot exceeds the storage size limit.")
     path = os.path.join(root, _snapshot_prefix(host_id) + revision + ".json")
-    _host_edit_audit(audit, identity, event_id, host_id, "prepared", "snapshot_save")
+    action = "snapshot_clone" if clone else "snapshot_save"
+    _host_edit_audit(audit, identity, event_id, host_id, "prepared", action, capability="generate", clone=clone)
     _install_managed_file(path, "snapshot", None, payload, 0o600)
-    _host_edit_audit(audit, identity, event_id, host_id, "saved", "snapshot_save")
+    _host_edit_audit(audit, identity, event_id, host_id, "saved", action, capability="generate", clone=clone)
 
 
 def _snapshot_for_host_edit(config, host, catalogs, findings):
@@ -4851,7 +4978,7 @@ def _save_snapshot(config, host_id, source, environ, body, identity):
             raise ValueError
     except (ValueError, UnicodeError):
         return page("The snapshot form is invalid.", "400 Bad Request")
-    action = "snapshot_save"
+    source_snapshot = None
     try:
         root = _snapshot_root(config)
         if source:
@@ -4861,7 +4988,7 @@ def _save_snapshot(config, host_id, source, environ, body, identity):
             if preview and not hmac.compare_digest(token, _snapshot_draft_token(secret, identity, host_id, source)):
                 return page("The snapshot draft could not be verified.", "403 Forbidden")
             try:
-                _snapshot_read(os.path.join(root, _snapshot_prefix(host_id) + source + ".json"), host_id, source)
+                source_snapshot = _snapshot_read(os.path.join(root, _snapshot_prefix(host_id) + source + ".json"), host_id, source)
             except FileNotFoundError:
                 return page("The source snapshot was not found.", "404 Not Found")
             document = _parse_catalog_document(_read_managed_output(config.hosts_file, "host catalog"))
@@ -4897,7 +5024,7 @@ def _save_snapshot(config, host_id, source, environ, body, identity):
             return page("The configuration could not be verified. Preview it again before saving.", "409 Conflict")
         with _managed_file_lock(config.lock_dir, "snapshots.lock", "Configuration snapshots"):
             with _open_host_audit(config) as audit:
-                _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source)
+                _write_snapshot(root, audit, identity, host, catalogs, name, description, settings, outputs, source_snapshot)
     except HostCatalogConflict as error:
         return page(str(error), "409 Conflict")
     except CatalogError as error:
@@ -5056,6 +5183,8 @@ def _apply_snapshot(config, host_id, revision, environ, body, identity):
         with ExitStack() as stack:
             for lock in ("hosts.yaml.lock", "dhcp-reservations.lock", "host-publications.lock", "inventory-publication.lock"):
                 stack.enter_context(_managed_file_lock(config.lock_dir, lock, "Snapshot restore"))
+            if os.path.lexists(os.path.join(config.lock_dir, TEMPLATE_REPUBLISH_PENDING)):
+                raise HostCatalogConflict("Resolve the interrupted template republish before applying a snapshot.")
             pending = _snapshot_pending(root)
             if pending:
                 return page(_snapshot_recovery_notice(pending), "409 Conflict")
@@ -5089,6 +5218,9 @@ def _apply_snapshot(config, host_id, revision, environ, body, identity):
                     step = "Validate the proposed DHCP configuration"
                     _validate_dhcp_candidate(config, row.content)
             step = "Back up restore destinations and record recovery information"
+            for row, _, previous, _ in changes:
+                if previous is not None:
+                    _check_backup_capacity(config, row.kind, row.target)
             event_id = str(uuid.uuid4())
             with _open_host_audit(config) as audit:
                 recovery_files = []
@@ -5127,6 +5259,8 @@ def _apply_snapshot(config, host_id, revision, environ, body, identity):
                 _install_managed_file(latest_path, "snapshot activity", latest, history, 0o600)
                 _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
                 _clear_snapshot_recovery(pending_path)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))}</p><p><a href="?{review}">Preview restore</a></p>', "409 Conflict")
     except CatalogError as error:
@@ -5221,6 +5355,8 @@ def _publish_inventory(action, environ, body, config, identity):
             if saved != revision:
                 step = "Record the completed publish"
                 _host_edit_audit(audit, identity, event_id, target, "saved", action)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))}</p>' + review, "409 Conflict")
     except CatalogError as error:
@@ -5278,16 +5414,21 @@ def _publication_revision(target, locator, content):
     )
 
 
-def _record_publication(config, kind, host_id, actor, target, locator, content, references):
+def _publication_payload(kind, host_id, actor, target, locator, content, references):
     record = {
         "host_id": host_id, "kind": kind, "actor": actor, "target": target,
         "revision": _publication_revision(target, locator, content), "references": references,
         "sha256": _host_catalog_revision(content), "published_at": datetime.now(timezone.utc).isoformat(),
     }
+    return json.dumps(record).encode("utf-8")
+
+
+def _record_publication(config, kind, host_id, actor, target, locator, content, references):
+    payload = _publication_payload(kind, host_id, actor, target, locator, content, references)
     descriptor, temporary = tempfile.mkstemp(prefix=".publication-", dir=config.lock_dir)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(record, stream)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, _publication_path(config, kind, host_id))
@@ -5320,16 +5461,22 @@ def _publication_dashboard(config, catalogs, findings, identity):
     for host in catalogs["hosts"]:
         for kind, label in (("kickstart", "Kickstart"), ("boot", "UEFI boot")):
             record = None
+            target = None
             try:
                 record = _read_publication(config, kind, host["id"])
             except (CatalogError, OSError):
                 status = "Publication record unavailable"
             else:
                 if record is None:
-                    continue
+                    if not host.get(f"{kind}_template_id"):
+                        continue
+                    target = _boot_publish_target(host, config) if kind == "boot" else _kickstart_publish_target(host, config)
+                    # Existing files can predate their publication records.
+                    if not target or not os.path.isabs(target) or not os.path.lexists(target):
+                        continue
                 try:
                     target, locator, content = _host_file_candidate(config, kind, host["id"], catalogs, findings)
-                    if record["revision"] != _publication_revision(target, locator, content):
+                    if record is not None and record["revision"] != _publication_revision(target, locator, content):
                         status = "Needs publishing"
                     else:
                         metadata, actual = _managed_file_snapshot(
@@ -5338,7 +5485,7 @@ def _publication_dashboard(config, catalogs, findings, identity):
                         if actual is None:
                             status = "Published file missing"
                         elif actual != content or (kind == "boot" and not metadata.st_mode & stat.S_IROTH):
-                            status = "Published file changed"
+                            status = "Published file changed" if record is not None else "Needs publishing"
                         else:
                             status = "Current"
                 except CatalogError:
@@ -5346,7 +5493,7 @@ def _publication_dashboard(config, catalogs, findings, identity):
                 except OSError:
                     status = "Published file unavailable"
             issues += status != "Current"
-            target_text = html.escape(record["target"]) if record else "—"
+            target_text = html.escape(record["target"] if record else target or "—")
             timestamp = html.escape(record["published_at"]) if record else "—"
             review = ""
             if status in ("Needs publishing", "Published file missing", "Published file changed") and {
@@ -5360,7 +5507,7 @@ def _publication_dashboard(config, catalogs, findings, identity):
                 f"<td><code>{target_text}</code></td><td>{status}{review}</td><td>{timestamp}</td></tr>"
             )
     if not rows:
-        return heading + "<p>No host publications have been recorded.</p>", 0
+        return heading + "<p>No published host files were found.</p>", 0
     return (
         heading + f'<details{" open" if issues else ""}><summary>{len(rows) - issues} current · {issues} needing attention</summary>'
         + "<p>File status compares the published files with the output from current host settings and templates.</p>"
@@ -5370,7 +5517,7 @@ def _publication_dashboard(config, catalogs, findings, identity):
     )
 
 
-def _host_file_candidate(config, kind, host_id, catalogs, findings):
+def _host_file_candidate(config, kind, host_id, catalogs, findings, *, source=None):
     boot = kind == "boot"
     label = "UEFI boot configuration" if boot else "Kickstart"
     root = _boot_output_root(config) if boot else config.kickstart_root
@@ -5404,7 +5551,7 @@ def _host_file_candidate(config, kind, host_id, catalogs, findings):
         locator = _boot_retrieval_path(target, config)
         if locator is None:
             raise CatalogError("BOOT_RETRIEVAL_SUBDIR must be a TFTP-relative directory without traversal, or a dot for the TFTP root.")
-    protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file,
+    protected = [config.hosts_file, config.installers_file, config.roles_file, config.templates_file, config.networks_file,
                  config.audit_log_file, config.site_config_file, config.dhcp_hosts_file,
                  config.dhcp_config_file, config.inventory_output_file]
     protected.extend(item.get("content_path") for item in catalogs["templates"])
@@ -5425,7 +5572,8 @@ def _host_file_candidate(config, kind, host_id, catalogs, findings):
         or any(os.path.realpath(target) == os.path.realpath(path) for path in protected if isinstance(path, str) and path)
     ):
         raise CatalogError(f"The {label} publish target is unsafe or overlaps a configured input or output.")
-    source = _read_template_source(template, config)
+    if source is None:
+        source = _read_template_source(template, config)
     if source is None:
         raise CatalogError(f"The {label} template source is unavailable.")
     try:
@@ -5529,6 +5677,8 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
             def prepare(previous):
                 nonlocal step, publishing
                 step = f"Recheck the {label} candidate"
+                if os.path.lexists(os.path.join(config.lock_dir, TEMPLATE_REPUBLISH_PENDING)):
+                    raise HostCatalogConflict("Resolve the interrupted template republish before publishing.")
                 latest_target, latest_locator, latest_content, latest_references = candidate()
                 if target != latest_target or not hmac.compare_digest(
                     token, token_for(latest_target, latest_locator, latest_content, revision, latest_references)
@@ -5560,6 +5710,8 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
             step = f"Lock and read the {label} target"
             _replace_managed_file(target, config.lock_dir, "host-publications.lock", revision, prepare, f"{label} target",
                                   create=True, required_mode_bits=required_mode_bits, after_save=record_success)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?{review_query}">Reload review</a>.</p>', "409 Conflict")
     except CatalogError as error:
@@ -5571,16 +5723,280 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
-def _backup_published_file(config, kind, target, previous, content, host_id, actor):
+TEMPLATE_REPUBLISH_PENDING = "template-republish-pending.json"
+
+
+class TemplateRepublishFailure(Exception):
+    """A batch write failed after starting publication."""
+
+
+@dataclass(frozen=True)
+class TemplatePublication:
+    host: dict
+    output: SnapshotOutput
+    metadata: Any
+    previous: Optional[bytes]
+    references: dict
+
+
+def _template_publications(config, template, catalogs, findings):
+    kind = template["template_type"]
+    source = _read_template_source(template, config)
+    if source is None:
+        raise CatalogError("The template source is unavailable.")
+    if any(finding.catalog == "templates" and finding.record_id == template["id"] and finding.severity == "error"
+           for finding in findings):
+        raise CatalogError("The template has blocking findings. See Validation.")
+    rows, blocked, skipped = [], [], []
+    for host in sorted(catalogs["hosts"], key=lambda item: item["id"]):
+        if host.get(f"{kind}_template_id") != template["id"]:
+            continue
+        target = _boot_publish_target(host, config) if kind == "boot" else _kickstart_publish_target(host, config)
+        try:
+            recorded = _read_publication(config, kind, host["id"])
+            if recorded is None and not (target and os.path.isabs(target) and os.path.lexists(target)):
+                continue
+            if host.get("enabled", True) is False or host.get("provisioning_state") not in ("ready", "staged"):
+                skipped.append(host)
+                continue
+            target, locator, content = _host_file_candidate(config, kind, host["id"], catalogs, findings, source=source)
+            metadata, previous = _managed_file_snapshot(target, "published host file", create=True)
+            current = previous == content and (kind != "boot" or metadata.st_mode & stat.S_IROTH)
+            output = SnapshotOutput(kind, "published host file", target, True,
+                                    "Current" if current else "Needs publishing", "", content,
+                                    _managed_file_state(metadata, previous), locator)
+            rows.append(TemplatePublication(host, output, metadata, previous,
+                                            _host_catalog_references(host, catalogs["templates"])))
+        except CatalogError as error:
+            blocked.append((host, str(error)))
+        except OSError:
+            blocked.append((host, "The publication or its destination could not be read."))
+    destinations = Counter(os.path.realpath(row.output.target) for row in rows)
+    for row in rows:
+        if destinations[os.path.realpath(row.output.target)] > 1:
+            blocked.append((row.host, "More than one host resolves to this publication target."))
+    return rows, blocked, skipped
+
+
+def _template_republish(config, identity, environ, body, params, action):
+    def page(content, status="200 OK"):
+        return _html_response("Republish template", content, status, public=False, identity=identity, config=config)
+
+    if not {"hosts_read", "catalogs_read"}.issubset(identity.capabilities):
+        return page("<p>Host and catalog read access are required.</p>", "403 Forbidden")
+    method = "POST" if action == "template_republish_submit" else "GET"
+    if environ.get("REQUEST_METHOD", "GET") != method:
+        response = page(f"<p>This action requires {method}.</p>", "405 Method Not Allowed")
+        return replace(response, headers=response.headers + (("Allow", method),))
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32:
+        return page("<p>Publishing requires a configured CSRF secret.</p>", "503 Service Unavailable")
+    template_id = _query_value(params, "id")
+    review = "?" + urlencode({"action": "template_republish", "id": template_id})
+    detail = "?" + urlencode({"action": "template_view", "id": template_id})
+    submit = "?" + urlencode({"action": "template_republish_submit", "id": template_id})
+    retry = f'<p><a href="{html.escape(review, quote=True)}">Review republishing again</a></p>'
+    pending = os.path.join(config.lock_dir, TEMPLATE_REPUBLISH_PENDING)
+
+    if method == "POST":
+        if len(body) > HOST_FORM_LIMIT:
+            return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return page("<p>Submit the URL-encoded confirmation form.</p>", "415 Unsupported Media Type")
+        try:
+            form = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=1)
+            if set(form) != {"csrf"} or not re.fullmatch(r"[0-9a-f]{64}", form["csrf"][0]):
+                raise ValueError
+            token = form["csrf"][0]
+        except (ValueError, UnicodeError):
+            return page("<p>The confirmation form is invalid.</p>", "400 Bad Request")
+
+    try:
+        with ExitStack() as stack:
+            if method == "POST":
+                for catalog in CATALOG_ACTIONS:
+                    stack.enter_context(_managed_file_lock(config.lock_dir, f"{catalog}.yaml.lock", "Template republishing"))
+            catalogs, findings = _validated_catalog_snapshot(config)
+            if any(not finding.catalog and finding.severity == "error" for finding in findings):
+                raise CatalogError("A catalog could not be loaded. See Validation.")
+            template = next((item for item in catalogs["templates"] if item["id"] == template_id), None)
+            if template is None:
+                return page("<p>The template was not found.</p>", "404 Not Found")
+            kind = template.get("template_type")
+            if kind not in ("boot", "kickstart") or not getattr(config, f"enable_{kind}_publish"):
+                return page("<p>Publishing is unavailable for this template type.</p>", "403 Forbidden")
+            if template.get("enabled", True) is False:
+                raise CatalogError("Enable the template before republishing.")
+            if method == "POST":
+                path = template.get("content_path")
+                if not isinstance(path, str):
+                    raise CatalogError("The template source is unavailable.")
+                source_lock = _host_catalog_revision(os.fsencode(os.path.realpath(path)))
+                stack.enter_context(_managed_file_lock(config.lock_dir, f"template-source-{source_lock}.lock", "Template source"))
+                stack.enter_context(_managed_file_lock(config.lock_dir, "host-publications.lock", "Host publications"))
+                if _snapshot_pending(config.generated_output_dir):
+                    raise HostCatalogConflict("Resolve the pending snapshot restore before republishing.")
+            if os.path.lexists(pending):
+                raise HostCatalogConflict("Review the interrupted template republish in Operations before retrying.")
+            rows, blocked, skipped = _template_publications(config, template, catalogs, findings)
+            changes = [row for row in rows if row.output.status != "Current"]
+            signature = json.dumps([
+                [row.host["id"], row.output.baseline,
+                 _publication_revision(row.output.target, row.output.locator, row.output.content), row.references]
+                for row in rows
+            ], sort_keys=True)
+            expected = _host_edit_token(secret, identity.username, template_id, signature, "template_republish_submit")
+            if method == "GET":
+                return page(_template_republish_review(template, rows, changes, blocked, skipped, detail, submit, params, expected))
+            if blocked or not changes or not hmac.compare_digest(token, expected):
+                raise HostCatalogConflict("The batch changed or could not be verified. Review it again before republishing.")
+            _apply_template_publications(config, identity, kind, template_id, changes, pending)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
+    except HostCatalogConflict as error:
+        return page(f"<p>{html.escape(str(error))}</p>" + retry, "409 Conflict")
+    except CatalogError as error:
+        return page(f'<p role="alert">{html.escape(str(error))}</p>' + retry, "400 Bad Request")
+    except TemplateRepublishFailure as error:
+        return page(f'<p role="alert">{html.escape(str(error))}</p>' + retry, "500 Internal Server Error")
+    except OSError:
+        return page("<p>Republishing could not be confirmed. Check Operations for any pending recovery.</p>" + retry,
+                    "500 Internal Server Error")
+    link = html.escape(detail, quote=True)
+    return page(f'<p role="status">Republished {len(changes)} host files.</p><p><a href="{link}">Return to template</a></p>')
+
+
+def _template_republish_review(template, rows, changes, blocked, skipped, detail, submit, params, token):
+    title = html.escape(str(template.get("name") or template["id"]))
+    content = [f'<p>Review existing publications for <strong>{title}</strong>.</p>']
+    if skipped:
+        content.append('<p>Skipped hosts that are disabled or outside Ready and Staged.</p><ul>' +
+                       "".join(f"<li>{_record_link('hosts', host)}</li>" for host in skipped) + "</ul>")
+    if blocked:
+        content.append('<p role="alert">Resolve the following issues before republishing.</p><ul>' +
+                       "".join(f"<li>{_record_link('hosts', host)} · {html.escape(error)}</li>" for host, error in blocked) + "</ul>")
+    if rows:
+        items = "".join(
+            f"<tr><th scope=\"row\">{_record_link('hosts', row.host)}</th>"
+            f"<td><code>{html.escape(row.output.target)}</code></td><td>{row.output.status}</td></tr>"
+            for row in rows
+        )
+        content.append('<table><thead><tr><th scope="col">Host</th><th scope="col">Published file</th>'
+                       f'<th scope="col">Status</th></tr></thead><tbody>{items}</tbody></table>')
+        sample_id = _query_value(params, "host_id")
+        sample = next((row for row in rows if row.host["id"] == sample_id), (changes or rows)[0])
+        options = "".join(
+            f'<option value="{html.escape(row.host["id"], quote=True)}"'
+            f'{" selected" if row is sample else ""}>{html.escape(str(row.host.get("hostname") or row.host["id"]))}</option>'
+            for row in rows
+        )
+        content.append(
+            '<h2>Rendered file preview</h2><form method="get">'
+            '<input type="hidden" name="action" value="template_republish">'
+            f'<input type="hidden" name="id" value="{html.escape(template["id"], quote=True)}">'
+            '<label for="republish-host">Preview host</label>'
+            f'<select id="republish-host" name="host_id">{options}</select> '
+            '<button type="submit">Preview file</button></form>'
+            f'<pre>{html.escape(sample.output.content.decode("utf-8"))}</pre>'
+        )
+    elif not blocked:
+        content.append("<p>No published files are eligible for republishing.</p>")
+    if changes and not blocked:
+        content.append(
+            f'<form method="post" action="{html.escape(submit, quote=True)}">'
+            f'<input type="hidden" name="csrf" value="{token}">'
+            f'<button type="submit">Republish {len(changes)} host files</button></form>'
+        )
+    elif rows and not blocked:
+        content.append("<p>All published files are current.</p>")
+    content.append(f'<p><a href="{html.escape(detail, quote=True)}">Return to template</a></p>')
+    return "".join(content)
+
+
+def _apply_template_publications(config, identity, kind, template_id, changes, pending):
+    for row in changes:
+        if row.previous is not None:
+            _check_backup_capacity(config, kind, row.output.target)
+    event = str(uuid.uuid4())
+    recovery, writes = [], []
+    with _open_host_audit(config) as audit:
+        for row in changes:
+            output = row.output
+            mode = stat.S_IMODE(row.metadata.st_mode) if row.metadata else 0o640
+            if kind == "boot":
+                mode |= stat.S_IROTH
+            backup = None if row.previous is None else _backup_published_file(
+                config, kind, output.target, row.previous, output.content, row.host["id"], identity.username
+            )
+            recovery.append({"target": output.target, "backup": backup, "previous": output.baseline,
+                             "proposed_sha256": _host_catalog_revision(output.content)})
+            writes.append((output, row.metadata, row.previous, mode))
+            path = _publication_path(config, kind, row.host["id"])
+            metadata, previous = _managed_file_snapshot(path, "publication record", create=True, max_bytes=16384)
+            payload = _publication_payload(kind, row.host["id"], identity.username, output.target, output.locator,
+                                           output.content, row.references)
+            entry = SnapshotOutput("publication", "publication record", path, True, "", "", payload,
+                                   _managed_file_state(metadata, previous), None)
+            recovery.append({"target": path, "previous": entry.baseline,
+                             "previous_record": json.loads(previous) if previous is not None else None,
+                             "proposed_sha256": _host_catalog_revision(payload)})
+            writes.append((entry, metadata, previous, stat.S_IMODE(metadata.st_mode) if metadata else 0o600))
+        _host_edit_audit(audit, identity, event, template_id, "prepared", "template_republish_submit")
+        _install_managed_file(pending, "template republish recovery record", None,
+                              json.dumps({"template_id": template_id, "files": recovery}).encode("utf-8"), 0o600)
+        attempted = []
+        try:
+            for row, original, previous, mode in writes:
+                attempted.append((row, original, previous, mode))
+                _install_managed_file(row.target, row.label, original, row.content, mode)
+        except (OSError, CatalogError, HostCatalogConflict) as error:
+            failed = _rollback_snapshot(attempted)
+            outcome = "rollback_incomplete" if failed else "rolled_back"
+            _host_edit_audit(audit, identity, event, template_id, outcome, "template_republish_submit")
+            if not failed:
+                _clear_snapshot_recovery(pending)
+            message = ("Republish failed and rollback was incomplete. Check Operations for recovery."
+                       if failed else "Republish failed. All attempted file changes were rolled back.")
+            raise TemplateRepublishFailure(message) from error
+        _host_edit_audit(audit, identity, event, template_id, "saved", "template_republish_submit")
+        _clear_snapshot_recovery(pending)
+
+
+BACKUP_TYPES = {
+    "boot": ("apply", "host-publications.lock"),
+    "kickstart": ("apply", "host-publications.lock"),
+    "inventory": ("apply", "inventory-publication.lock"),
+    "dhcp": ("apply", "dhcp-reservations.lock"),
+    "hosts": ("apply", "hosts.yaml.lock"),
+    "settings": ("settings_write", "settings.lock"),
+    "template-source": ("catalogs_write", None),
+    "network-change": ("catalogs_write", None),
+}
+
+
+def _backup_previous_name(kind):
+    return {"inventory": "previous.yml", "hosts": "previous.yml", "settings": "previous.conf"}.get(kind, "previous.cfg")
+
+
+def _backup_prefix(config, kind, target):
     roots = (config.kickstart_root, config.tftp_root, config.templates_root)
     if kind in ("template-source", "settings", "network-change"):
         roots += (config.ansible_root,)
     if not os.path.isabs(config.backup_dir) or any(_inside(config.backup_dir, root) for root in roots):
         raise CatalogError("BACKUP_DIR must be an absolute path outside the applicable provisioning roots.")
-    prefix = f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}-"
+    return f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}-"
+
+
+def _check_backup_capacity(config, kind, target):
+    prefix = _backup_prefix(config, kind, target)
     with os.scandir(config.backup_dir) as entries:
-        if sum(entry.name.startswith(prefix) for entry in entries) >= 10:
-            raise CatalogError("This target has ten backups. Archive older backups before replacing it.")
+        if sum(entry.name.startswith(prefix) for entry in entries) >= config.max_backups:
+            raise BackupLimit(kind, target, config.max_backups)
+    return prefix
+
+
+def _backup_published_file(config, kind, target, previous, content, host_id, actor):
+    prefix = _check_backup_capacity(config, kind, target)
     directory = tempfile.mkdtemp(prefix=prefix, dir=config.backup_dir)
     record_key = "template_id" if kind == "template-source" else "host_id"
     manifest = {
@@ -5588,7 +6004,7 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
         "previous_sha256": _host_catalog_revision(previous), "candidate_sha256": _host_catalog_revision(content),
     }
     try:
-        previous_name = {"inventory": "previous.yml", "hosts": "previous.yml", "settings": "previous.conf"}.get(kind, "previous.cfg")
+        previous_name = _backup_previous_name(kind)
         for name, data in ((previous_name, previous), ("manifest.json", json.dumps(manifest).encode("utf-8"))):
             with open(os.path.join(directory, name), "wb") as stream:
                 stream.write(data)
@@ -5604,6 +6020,188 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
         shutil.rmtree(directory)
         raise
     return os.path.join(directory, previous_name)
+
+
+def _backup_groups(config, identity, scope=None):
+    if not os.path.isabs(config.backup_dir):
+        raise CatalogError("BACKUP_DIR must be absolute.")
+    groups = {}
+    prefix = _backup_prefix(config, *scope) if scope else None
+    try:
+        with os.scandir(config.backup_dir) as entries:
+            for entry in entries:
+                match = re.fullmatch(r"([a-z-]+)-[0-9a-f]{64}-[A-Za-z0-9_-]+", entry.name)
+                if (not match or match[1] not in BACKUP_TYPES or not entry.is_dir(follow_symlinks=False)
+                    or BACKUP_TYPES[match[1]][0] not in identity.capabilities
+                    or (prefix and not entry.name.startswith(prefix))):
+                    continue
+                kind = match[1]
+                try:
+                    _, payload = _managed_file_snapshot(os.path.join(entry.path, "manifest.json"),
+                                                       "backup manifest", max_bytes=16384)
+                    manifest = json.loads(payload)
+                    target = manifest.get("target") if isinstance(manifest, dict) else None
+                    if (not isinstance(target, str) or not os.path.isabs(target) or not target.isprintable()
+                        or (scope and scope != (kind, target))
+                        or not entry.name.startswith(_backup_prefix(config, kind, target))
+                        or not _is_utc_timestamp(manifest.get("timestamp"))
+                        or not all(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(key)))
+                                   for key in ("previous_sha256", "candidate_sha256"))):
+                        continue
+                    with os.scandir(entry.path) as files:
+                        stats = {item.name: item.stat(follow_symlinks=False) for item in files}
+                    if set(stats) != {"manifest.json", _backup_previous_name(kind)} or any(
+                        not stat.S_ISREG(item.st_mode) or item.st_nlink != 1 for item in stats.values()
+                    ):
+                        continue
+                    directory = entry.stat(follow_symlinks=False)
+                except (CatalogError, OSError, ValueError, RecursionError):
+                    continue
+                fingerprints = [(item.st_dev, item.st_ino, item.st_ctime_ns)
+                                for item in (directory, stats["manifest.json"], stats[_backup_previous_name(kind)])]
+                groups.setdefault((kind, target), {})[entry.name] = (manifest["timestamp"], fingerprints)
+    except FileNotFoundError:
+        pass
+    return groups
+
+
+def _backup_delete_token(config, identity, secret, kind, target, entries):
+    digest = _host_catalog_revision(json.dumps(
+        [os.path.realpath(config.backup_dir), kind, entries], sort_keys=True
+    ).encode("utf-8"))
+    return _host_edit_token(secret, identity.username, target, digest, "backup_delete")
+
+
+def _backup_list(config, identity, secret, scope=None):
+    if not any(capability in identity.capabilities for capability, _ in BACKUP_TYPES.values()):
+        return "", []
+    try:
+        groups = _backup_groups(config, identity, scope)
+    except (CatalogError, OSError):
+        return "<p>Managed backups could not be listed.</p>", []
+    if not groups:
+        return "<p>No managed backups were found.</p>", []
+    sections = []
+    full_targets = []
+    for (kind, target), entries in sorted(groups.items()):
+        rows = []
+        for name, (timestamp, _) in sorted(entries.items(), key=lambda item: item[1][0], reverse=True):
+            path = os.path.join(config.backup_dir, name, _backup_previous_name(kind))
+            details = f'<code>{html.escape(path)}</code> <small>({html.escape(timestamp)})</small>'
+            if len(secret) >= 32:
+                details = f'<label><input type="checkbox" name="backup" value="{name}"> {details}</label>'
+            rows.append(f"<li>{details}</li>")
+        listing = f'<ul>{"".join(rows)}</ul>'
+        if len(secret) >= 32:
+            token = _backup_delete_token(config, identity, secret, kind, target, entries)
+            listing = (
+                '<form method="post" action="?action=backup_delete">'
+                f'<input type="hidden" name="kind" value="{kind}">'
+                f'<input type="hidden" name="target" value="{html.escape(target, quote=True)}">'
+                f'<input type="hidden" name="csrf" value="{token}">{listing}'
+                '<button type="submit">Delete selected backups</button></form>'
+            )
+        full = len(entries) >= config.max_backups
+        anchor = f"backups-{kind}-{_host_catalog_revision(os.fsencode(target))}"
+        if full:
+            full_targets.append((target, anchor))
+        expanded = " open" if scope or full else ""
+        sections.append(
+            f'<details id="{anchor}"{expanded}><summary><code>{html.escape(target)}</code>'
+            f' ({len(entries)})</summary>{listing}</details>'
+        )
+    return "".join(sections), full_targets
+
+
+def _backup_limit_page(page, config, identity, secret, error):
+    backups, _ = _backup_list(config, identity, secret, (error.kind, error.target))
+    return page(f'<p role="alert">{html.escape(str(error))}</p>'
+                + backups
+                + '<p><a href="?action=operations#backups">View all backups</a></p>', "409 Conflict")
+
+
+def _delete_backups(environ, body, config, identity):
+    def page(message, status):
+        return _html_response("Delete backups", f"<p>{html.escape(message)}</p>"
+                              '<p><a href="?action=operations#backups">Return to Backups</a></p>',
+                              status, public=False, identity=identity, config=config)
+
+    if environ.get("REQUEST_METHOD", "GET") != "POST":
+        return page("Backup deletion requires POST.", "405 Method Not Allowed")
+    if len(body) > HOST_FORM_LIMIT:
+        return page("The backup selection is too large.", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("Submit the URL-encoded backup selection.", "415 Unsupported Media Type")
+    try:
+        fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=256)
+        selected = fields.pop("backup", [])
+        if (set(fields) != {"kind", "target", "csrf"} or any(len(values) != 1 for values in fields.values())
+            or not selected or len(set(selected)) != len(selected)):
+            raise ValueError
+        kind, target, token = (fields[key][0] for key in ("kind", "target", "csrf"))
+        if kind not in BACKUP_TYPES or not os.path.isabs(target) or not target.isprintable():
+            raise ValueError
+    except (ValueError, UnicodeError):
+        return page("Choose one or more backups to delete.", "400 Bad Request")
+    capability, lock = BACKUP_TYPES[kind]
+    if capability not in identity.capabilities:
+        return page("You do not have permission to delete these backups.", "403 Forbidden")
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32 or not re.fullmatch(r"[0-9a-f]{64}", token):
+        return page("The backup selection could not be verified.", "403 Forbidden")
+    locks = [lock] if lock else ([f"{catalog}.yaml.lock" for catalog in CATALOG_ACTIONS]
+                                if kind == "network-change" else
+                                [f"template-source-{_host_catalog_revision(os.fsencode(target))}.lock"])
+    removed = 0
+    try:
+        with ExitStack() as stack:
+            for name in locks:
+                stack.enter_context(_managed_file_lock(config.lock_dir, name, "Backup deletion"))
+            entries = _backup_groups(config, identity, (kind, target)).get((kind, target), {})
+            expected = _backup_delete_token(config, identity, secret, kind, target, entries)
+            if not set(selected).issubset(entries) or not hmac.compare_digest(token, expected):
+                raise HostCatalogConflict("The backup list changed or the selection is invalid. Reload Backups.")
+            if capability == "apply":
+                pending = _snapshot_pending(config.generated_output_dir)
+                protected = {os.path.realpath(item["backup"]) for item in pending["files"] if item.get("backup")} if pending else set()
+                selected_paths = {os.path.realpath(os.path.join(config.backup_dir, name, _backup_previous_name(kind)))
+                                  for name in selected}
+                if protected.intersection(selected_paths):
+                    raise HostCatalogConflict("A selected backup is needed for snapshot recovery.")
+            if kind in ("boot", "kickstart") and os.path.lexists(os.path.join(config.lock_dir, TEMPLATE_REPUBLISH_PENDING)):
+                raise HostCatalogConflict("Resolve the interrupted template republish before deleting its backups.")
+            if kind == "network-change" and os.path.lexists(os.path.join(config.lock_dir, "network-change-pending.json")):
+                raise HostCatalogConflict("Resolve the pending network change before deleting its backups.")
+            audit = stack.enter_context(_open_host_audit(config))
+            root = os.open(config.backup_dir, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, root)
+            for name in selected:
+                path = os.path.join(config.backup_dir, name)
+                event = str(uuid.uuid4())
+                _host_edit_audit(audit, identity, event, path, "prepared", "backup_delete", capability=capability)
+                try:
+                    directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+                    try:
+                        current = os.fstat(directory)
+                        if (current.st_dev, current.st_ino, current.st_ctime_ns) != entries[name][1][0]:
+                            raise HostCatalogConflict("A selected backup changed. Reload Backups.")
+                        os.unlink(_backup_previous_name(kind), dir_fd=directory)
+                        os.unlink("manifest.json", dir_fd=directory)
+                    finally:
+                        os.close(directory)
+                    os.rmdir(name, dir_fd=root)
+                    removed += 1
+                    os.fsync(root)
+                except (HostCatalogConflict, OSError):
+                    _host_edit_audit(audit, identity, event, path, "failed", "backup_delete", capability=capability)
+                    raise
+                _host_edit_audit(audit, identity, event, path, "saved", "backup_delete", capability=capability)
+    except (CatalogError, HostCatalogConflict) as error:
+        return page(f"{error} Backups deleted before stopping: {removed}.", "409 Conflict")
+    except OSError:
+        return page(f"Backup deletion could not be completed. Backups deleted before stopping: {removed}.",
+                    "500 Internal Server Error")
+    return page(f"Deleted {removed} selected backup(s).", "200 OK")
 
 
 def _ready_catalog_dependents(catalog, record_id, catalogs):
@@ -6053,6 +6651,10 @@ def _network_editor(config, identity, environ, params, body):
             pending = os.path.join(config.lock_dir, "network-change-pending.json")
             if os.path.lexists(pending):
                 raise HostCatalogConflict("Review the pending network change recovery record before retrying.")
+            if len(plan) > 1:
+                for path, _, old, _ in plan:
+                    if old is not None:
+                        _check_backup_capacity(config, "network-change", path)
             with _open_host_audit(config) as audit:
                 _host_edit_audit(audit, identity, event, target_id, "prepared", action)
                 recovery = []
@@ -6080,6 +6682,8 @@ def _network_editor(config, identity, environ, params, body):
                 _host_edit_audit(audit, identity, event, target_id, "saved", action)
                 if recovery:
                     _clear_snapshot_recovery(pending)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f"<p>{html.escape(str(error))}</p>", "409 Conflict")
     except CatalogError as error:
@@ -6551,6 +7155,8 @@ def _edit_template_source(action, environ, body, record_id, config, identity):
             if updated != revision:
                 step = "Record the completed template source save"
                 _host_edit_audit(audit, identity, event_id, record_id, "saved", action)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{edit}">Reload editor</a>.</p>', "409 Conflict")
     except CatalogError as error:
@@ -7216,11 +7822,12 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                          interface_edits, new_nics, removed_nics, variables_text), "400 Bad Request")
     event_id = str(uuid.uuid4())
     dhcp_changed = False
+    clone_audit = None
     step = f"Open the audit log at {config.audit_log_file}"
     try:
         with _open_host_audit(config) as audit:
             def prepare(payload):
-                nonlocal dhcp_changed, step
+                nonlocal dhcp_changed, clone_audit, step
                 step = "Validate the updated host catalog"
                 tag_list = [line.strip() for line in tags.splitlines() if line.strip()]
                 changes = {"hostname": hostname, "description": description, "tags": tag_list, "role_ids": roles, **references}
@@ -7319,6 +7926,9 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     source = next((item for item in _parse_catalog_document(payload)["records"] if item["id"] == record_id), None)
                     if source is None:
                         raise CatalogError("The source host no longer exists.")
+                    source_name = source.get("hostname")
+                    clone_audit = _audit_clone(record_id, source_name if _valid_hostname(source_name) else record_id,
+                                              target_id, hostname.strip())
                     legacy_macs = source.get("mac_addresses", [])
                     source_macs = {_normalize_mac(mac) for mac in legacy_macs} if isinstance(legacy_macs, list) else set()
                     source_interfaces = source.get("interfaces", {})
@@ -7383,14 +7993,14 @@ def _host_editor(action: str, environ: Mapping[str, str], body: bytes, record_id
                     after, _, _ = _dhcp_reservations(current_catalogs["hosts"], current_findings)
                     dhcp_changed = before != after
                 step = "Write the host audit record"
-                _host_edit_audit(audit, identity, event_id, target_id, "prepared", submit_action)
+                _host_edit_audit(audit, identity, event_id, target_id, "prepared", submit_action, clone=clone_audit)
                 step = f"Replace the host catalog at {config.hosts_file}"
                 return updated
 
             step = f"Lock and read the host catalog at {config.hosts_file}"
             _save_host_catalog(config, revision, prepare)
             try:
-                _host_edit_audit(audit, identity, event_id, target_id, "saved", submit_action)
+                _host_edit_audit(audit, identity, event_id, target_id, "saved", submit_action, clone=clone_audit)
             except OSError as error:
                 return page("<p>The host was saved, but its audit completion could not be recorded.</p>"
                             + _file_error_detail(config, "Record the completed host save", error),
@@ -7454,6 +8064,10 @@ def dispatch(
         return _html_response("Forbidden", "<p>You do not have permission to perform this action.</p>", "403 Forbidden", public=False, identity=identity, config=active)
     if action in ("host_edit", "host_update", "host_create", "host_create_submit", "host_clone", "host_clone_submit"):
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
+    if action in ("template_republish", "template_republish_submit"):
+        return _template_republish(active, identity, environ, body, params, action)
+    if action == "backup_delete":
+        return _delete_backups(environ, body, active, identity)
     if action == "network_change":
         return _network_editor(active, identity, environ, params, body)
     if action in CATALOG_LIFECYCLE_ACTIONS:
@@ -7483,7 +8097,7 @@ def dispatch(
         if environ.get("REQUEST_METHOD", "GET") != "GET":
             response = _html_response("Operations", "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
             return replace(response, headers=response.headers + (("Allow", "GET"),))
-        return _html_response("Operations", _operations_dashboard(active, identity), public=False, identity=identity, config=active)
+        return _html_response("Operations", _operations_dashboard(active, identity, environ.get("PROVMANAGER_CSRF_SECRET", "")), public=False, identity=identity, config=active)
     if action == "audit":
         if environ.get("REQUEST_METHOD", "GET") != "GET":
             response = _html_response("Audit Log", "<p>This action requires GET.</p>", "405 Method Not Allowed",
@@ -7647,6 +8261,11 @@ def dispatch(
                     notice = f'<p role="status">{kind.capitalize()} retired.</p>'
                 elif result == "restored" and not retired and record.get("enabled") is False:
                     notice = f'<p role="status">{kind.capitalize()} restored and disabled.</p>'
+            if catalog_action == "templates" and {"hosts_read", "apply"}.issubset(identity.capabilities):
+                template_kind = record.get("template_type")
+                if template_kind in ("boot", "kickstart") and getattr(active, f"enable_{template_kind}_publish") and record.get("enabled", True):
+                    query = html.escape(urlencode({"action": "template_republish", "id": record_id}), quote=True)
+                    actions.append(f'<a href="?{query}">Republish host files</a>')
             if can_validate:
                 query = html.escape(urlencode({"action": "validate", **_validation_scope(catalog_action, record_id)}), quote=True)
                 actions.append(f'<a href="?{query}">Validate {kind}</a>')

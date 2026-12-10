@@ -113,22 +113,25 @@ def test_settings_edit_only_updates_allowlisted_values(tmp_path: Path) -> None:
     assert b"Edit settings</a>" in request("settings").body
     edit = request("settings_edit")
     assert b'name="LIST_PAGE_SIZE" value="25"' in edit.body
+    assert b'name="MAX_BACKUPS" value="10"' in edit.body
     assert b"ENABLE_BOOT_PUBLISH" not in edit.body
     fields = {
         name: re.search(fr'name="{name}" value="([0-9a-f]+)"'.encode(), edit.body)[1].decode()
         for name in ("revision", "csrf")
     }
     fields.update({"LIST_PAGE_SIZE": "30", "MAX_DESCRIPTION_CHARS": "65536",
-                   "MAX_TEMPLATE_BYTES": "1048576", "PUBLISH_VERBOSE": "true"})
+                   "MAX_TEMPLATE_BYTES": "1048576", "MAX_BACKUPS": "3", "PUBLISH_VERBOSE": "true"})
     assert request("settings_update", "POST", {**fields, "ENABLE_BOOT_PUBLISH": "false"}).status.startswith("400")
     assert request("settings_update", "POST", {**fields, "LIST_PAGE_SIZE": "0"}).status.startswith("400")
+    assert request("settings_update", "POST", {**fields, "MAX_BACKUPS": "0"}).status.startswith("400")
     assert request("settings_update", "POST", {**fields, "csrf": "0" * 64}).status.startswith("403")
     assert site.read_bytes() == original and not audit.read_bytes()
     saved = request("settings_update", "POST", fields)
     assert ("Location", "?action=settings&result=saved") in saved.headers
-    assert site.read_bytes() == original.replace(b"= 25", b"= 30") + b"PUBLISH_VERBOSE=true\n"
+    assert site.read_bytes() == original.replace(b"= 25", b"= 30") + b"MAX_BACKUPS=3\nPUBLISH_VERBOSE=true\n"
     active, _ = load_config(str(site))
     assert active.list_page_size == 30 and active.publish_verbose and active.enable_boot_publish
+    assert active.max_backups == 3
     assert site.stat().st_mode & 0o777 == 0o640
     backup, = backups.glob("settings-*")
     assert (backup / "previous.conf").read_bytes() == original
@@ -178,6 +181,32 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert b"1 matching audit event" in filtered.body and b"Rolled back" in filtered.body
     assert filtered.body.count(b'<input type="hidden" name="resource" value="snapshot-host">') == 2
     assert _dispatch("action=audit&from=2026-12-01&to=2026-11-30", auditor, config).status.startswith("400")
+    assert log.read_bytes() == original
+
+
+def test_audit_collapses_only_equivalent_prepared_and_saved_records(tmp_path):
+    config = _config(tmp_path)
+    base = {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "host_update",
+            "target_ids": ["h"], "summary": "Host update"}
+    events = [
+        {**base, "event_id": "routine", "outcome": "prepared"},
+        {**base, "event_id": "failed", "outcome": "prepared"},
+        {**base, "event_id": "distinct", "outcome": "prepared"},
+        {**base, "event_id": "routine", "outcome": "saved"},
+        {**base, "event_id": "failed", "outcome": "rolled_back"},
+        {**base, "event_id": "distinct", "outcome": "saved", "summary": "Additional information"},
+    ]
+    log = tmp_path / "audit.jsonl"
+    original = "".join(json.dumps(item) + "\n" for item in events).encode()
+    log.write_bytes(original)
+    config = replace(config, audit_log_file=str(log))
+    auditor = Identity("auditor", "Auditor", frozenset(), ROLE_CAPABILITIES["application_auditor"])
+    all_events = _dispatch("action=audit", auditor, config).body
+    assert b"5 matching audit event(s)" in all_events
+    assert all_events.count(b"<td>Prepared</td>") == 2
+    assert b"<td>Rolled back</td>" in all_events
+    prepared = _dispatch("action=audit&outcome=prepared", auditor, config).body
+    assert b"2 matching audit event(s)" in prepared
     assert log.read_bytes() == original
 
 
@@ -519,6 +548,8 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
         {"id": "b", "provisioning_state": "staged"},
         {"id": "c", "provisioning_state": "ready", "enabled": False},
         {"id": "d", "provisioning_state": "staged"},
+        {"id": "e", "provisioning_state": "retired", "enabled": False},
+        {"id": "f", "provisioning_state": "failed"},
     ]
     findings = [
         Finding("error", "d", message, catalog="hosts", record_id="d")
@@ -532,10 +563,10 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
     assert response.status == "200 OK"
     readiness = response.body.split(b'<table aria-label="Host readiness">')[1].split(b"</table>")[0]
     assert re.findall(rb'<th scope="col">([^<]+)</th>', readiness) == [
-        b"Total hosts", b"Unconfigured", b"Ready", b"Staged", b"Provisioning",
-        b"Completed", b"Failed", b"Disabled", b"Retired", b"Has errors",
+        b"Total hosts", b"Unconfigured", b"Ready", b"Disabled", b"Retired", b"Has errors",
     ]
-    assert re.findall(rb"<td>([^<]+)</td>", readiness) == [b"4", b"0", b"1", b"1", b"0", b"0", b"0", b"1", b"0", b"1"]
+    assert re.findall(rb"<td>([^<]+)</td>", readiness) == [b"6", b"0", b"2", b"1", b"1", b"1"]
+    assert b"Outside the current provisioning workflow: Failed (1)." in response.body
     assert b'action=validate&amp;catalog=hosts">Has errors</a>' in response.body
     assert b'action=validate&amp;catalog=templates">Valid</a>' in response.body
     validation = _dispatch("action=validate&catalog=hosts", admin, config)
@@ -550,6 +581,43 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
     findings.append(Finding("error", "Hosts", "Invalid YAML"))
     unavailable = _dispatch("action=operations", admin, config).body
     assert b"Host readiness is unavailable" in unavailable and b"Total hosts" not in unavailable
+
+
+def test_operations_alerts_when_dhcp_include_is_newer_than_running_service(tmp_path, monkeypatch):
+    include = tmp_path / "reservations.conf"
+    include.write_text("# published")
+    now = 1796904000
+    provmanager.os.utime(include, ns=((now + 1) * 10**9,) * 2)
+    config = replace(_config(tmp_path), dhcp_hosts_file=str(include), dhcp_systemctl_file="/test/systemctl")
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    started = provmanager.datetime.fromtimestamp(now, provmanager.timezone.utc)
+    output = (f"LoadState=loaded\nActiveState=active\nMainPID=123\n"
+              f"ExecMainStartTimestamp={started:%a %Y-%m-%d %H:%M:%S}.000000 UTC\n")
+    commands = []
+
+    def show(command, **kwargs):
+        commands.append(command)
+        assert kwargs["timeout"] == 2
+        return provmanager.subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setattr(provmanager.subprocess, "run", show)
+    page = _dispatch("action=operations", admin, config).body
+    attention = page.split(b'id="needs-attention"', 1)[1].split(b"</table>", 1)[0]
+    assert b'href="#dhcp-service-status">DHCP restart needed</a>' in attention
+    assert b"Restart DHCP manually." in page
+    assert commands == [[
+        "/test/systemctl", "--system", "--no-pager", "--timestamp=us+utc", "show",
+        "--property=LoadState,ActiveState,MainPID,ExecMainStartTimestamp", "--", "dhcpd.service",
+    ]]
+    provmanager.os.utime(include, ns=(now * 10**9,) * 2)
+    assert b"DHCP restart needed" not in _dispatch("action=operations", admin, config).body
+    output = output.replace("ActiveState=active", "ActiveState=inactive")
+    stopped = _dispatch("action=operations", admin, config).body
+    assert b"The DHCP service is not running." in stopped and b"DHCP restart needed" not in stopped
+    count = len(commands)
+    _dispatch("action=operations", admin, replace(config, dhcp_systemctl_file=""))
+    assert len(commands) == count
+    assert include.read_text() == "# published"
 
 
 def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path: Path, monkeypatch) -> None:
@@ -812,8 +880,12 @@ def test_publish_kickstart_creates_and_backs_up_reviewed_file(tmp_path: Path, mo
     assert b"Needs publishing" in operations and publish_link in operations
     assert publish_link in request("host_view").body
     assert publish_link not in request("host_view", identity=viewer).body
-    source.write_text("# replacement\n", encoding="utf-8")
     saved_record.unlink()
+    unrecorded = request("operations").body
+    assert b"Needs publishing" in unrecorded and publish_link in unrecorded
+    assert not saved_record.exists() and target.read_bytes() == b"# replacement\n"
+    source.write_text("# replacement\n", encoding="utf-8")
+    assert b"<td>Current</td>" in request("operations").body
     review = request("kickstart_publish")
     assert b"The existing file matches this output" in review.body
     inode = target.stat().st_ino
@@ -1194,6 +1266,18 @@ def test_host_snapshots_save_clone_apply_and_roll_back(tmp_path: Path, monkeypat
     revised_query = re.search(rb'href="\?([^"]+#configuration-snapshots)">Alternate address</a>', revised_history)[1]
     revised_page = request(revised_query.decode().replace("&amp;", "&").split("#")[0]).body
     assert b"Source snapshot" in revised_page and b"fixed-address 192.0.2.12;" in revised_page
+    clone_events = [event for line in audit.read_bytes().splitlines()
+                    if (event := json.loads(line))["action"] == "snapshot_clone"]
+    assert len(clone_events) == 2
+    for event in clone_events:
+        assert event["clone"]["source"] == {"id": source, "name": "Baseline"}
+        created_snapshot = event["clone"]["created"]
+        assert created_snapshot["name"] == "Alternate address"
+        assert created_snapshot["id"].encode() in revised_query
+    auditor = replace(admin, capabilities=ROLE_CAPABILITIES["application_auditor"])
+    clone_audit = request("action=audit&event=snapshot_clone&resource=Baseline", identity=auditor).body
+    assert b"1 matching audit event(s)" in clone_audit
+    assert b"Source snapshot Baseline" in clone_audit and b"Created snapshot Alternate address" in clone_audit
     assert snapshot.read_bytes() == snapshot_before
     assert all(path.read_bytes() == content for path, content in before_revise.items())
 
@@ -1525,8 +1609,10 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     audit.touch()
     config = replace(_config(tmp_path), ansible_root=str(root), inventory_output_file=str(target),
                      backup_dir=str(backups), lock_dir=str(tmp_path / "locks"), audit_log_file=str(audit),
-                     enable_inventory_publish=True)
+                     generated_output_dir=str(tmp_path / "generated"),
+                     enable_inventory_publish=True, max_backups=3)
     Path(config.lock_dir).mkdir()
+    Path(config.generated_output_dir).mkdir()
     hosts = [
         {"id": "a", "hostname": "alpha.example", "provisioning_state": "ready", "inventory_groups": ["web"]},
         {"id": "b", "hostname": "beta.example", "provisioning_state": "staged", "inventory_groups": ["db"]},
@@ -1584,6 +1670,119 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     backup, = backups.glob("inventory-*")
     assert (backup / "previous.yml").read_bytes() == original
     assert audit.read_bytes().count(b'"action": "inventory_publish_submit"') == 4
+
+    assert b'<details id="backups"><summary>' in request("operations").body
+    for _ in range(2):
+        provmanager._backup_published_file(config, "inventory", str(target), original,
+                                          target.read_bytes(), None, admin.username)
+    hosts[0]["inventory_variables"] = {"rack": 4}
+    inventory_before = target.read_bytes()
+    rejected = request("inventory_publish_submit", "POST", confirmation())
+    assert rejected.status == "409 Conflict"
+    assert b"backup limit (3)" in rejected.body
+    assert str(backup / "previous.yml").encode() in rejected.body
+    operations = request("operations").body
+    assert b'<details id="backups" open><summary>' in operations
+    attention = operations.split(b'id="needs-attention"', 1)[1].split(b"</table>", 1)[0]
+    alert = re.search(rb'href="#(backups-inventory-[0-9a-f]+)">Backup limit reached for <code>'
+                      + re.escape(str(target).encode()) + rb"</code>", attention)
+    assert alert and b'<details id="' + alert[1] + b'" open>' in operations
+    assert str(backup / "previous.yml").encode() in operations
+    token = re.search(rb'action="\?action=backup_delete".*?name="csrf" value="([0-9a-f]+)"', rejected.body)[1].decode()
+    fields = {"kind": "inventory", "target": str(target), "csrf": token, "backup": backup.name}
+    assert request("backup_delete", "POST", urlencode(fields).encode(), viewer).status.startswith("403")
+    assert request("backup_delete", "POST", urlencode({**fields, "backup": "../hosts.yml"}).encode()).status.startswith("409")
+    assert request("backup_delete", "POST", urlencode({**fields, "csrf": "0" * 64}).encode()).status.startswith("409")
+    assert backup.is_dir() and target.read_bytes() == inventory_before
+    pending = Path(config.generated_output_dir) / provmanager.SNAPSHOT_PENDING
+    pending.write_text(json.dumps({"host_id": "a", "snapshot": "1" * 32, "files": [{
+        "target": str(target), "backup": str(backup / "previous.yml"), "proposed_sha256": "2" * 64,
+    }]}))
+    protected = request("backup_delete", "POST", urlencode(fields).encode())
+    assert protected.status == "409 Conflict" and b"needed for snapshot recovery" in protected.body
+    assert backup.is_dir()
+    pending.unlink()
+    assert request("backup_delete", "POST", urlencode(fields).encode()).status == "200 OK"
+    assert not backup.exists() and len(list(backups.glob("inventory-*"))) == 2
+    after_deletion = request("operations").body
+    assert b'<details id="backups"><summary>' in after_deletion
+    assert b"Backup limit reached" not in after_deletion
+    assert target.read_bytes() == inventory_before
+    assert b'"action": "backup_delete"' in audit.read_bytes()
+    assert request("inventory_publish_submit", "POST", confirmation()).status.startswith("303")
+    assert b"rack: 4" in target.read_bytes()
+
+
+
+@pytest.mark.parametrize("kind", ["kickstart", "boot"])
+def test_republish_template_reviews_one_file_and_updates_all_existing_hosts(tmp_path, monkeypatch, kind):
+    config = replace(_config(tmp_path), lock_dir=str(tmp_path / "locks"), backup_dir=str(tmp_path / "backups"),
+                     audit_log_file=str(tmp_path / "audit.log"), tftp_root=str(tmp_path / "efi"),
+                     enable_boot_publish=True, enable_kickstart_publish=True, kickstart_root=str(tmp_path / "kickstart"))
+    for directory in (config.lock_dir, config.backup_dir, config.tftp_root, config.kickstart_root):
+        Path(directory).mkdir()
+    Path(config.audit_log_file).touch()
+    source = Path(config.templates_root) / "shared.txt"
+    source.write_text("# updated {{ hostname }}\n")
+    template = {"id": "shared", "name": "Common template", "template_type": kind, "content_path": str(source),
+                "optional_variables": ["hostname"]}
+    hosts = [
+        {"id": key, "hostname": f"{key}.example", "provisioning_state": "ready",
+         f"{kind}_template_id": "shared", "installer_id": "i", "provisioning_interface": "eth0",
+         "interfaces": {"eth0": {"mac_address": f"02:00:00:00:00:0{index}"}}}
+        for index, key in enumerate(("alpha", "beta", "new"), 1)
+    ]
+    catalogs = {"hosts": hosts, "templates": [template], "roles": [], "networks": [],
+                "installers": [{"id": "i", "kickstart_path": "https://example.test/ks/{{ short_hostname }}.cfg"}]}
+    monkeypatch.setattr(provmanager, "_validated_catalog_snapshot", lambda active: (catalogs, []))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+
+    def request(query, data=None, identity=admin):
+        return dispatch({"QUERY_STRING": query, "REMOTE_USER": identity.username,
+                         "REQUEST_METHOD": "POST" if data is not None else "GET",
+                         "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                         "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+                        urlencode(data or {}).encode(), config, lambda *_: identity)
+
+    target_for = provmanager._boot_publish_target if kind == "boot" else provmanager._kickstart_publish_target
+    targets = [Path(target_for(host, config)) for host in hosts]
+    for path in targets[:2]:
+        path.write_bytes(b"# old output\n")
+    review = "action=template_republish&id=shared"
+    submit = "action=template_republish_submit&id=shared"
+    assert request(review, identity=viewer).status == "403 Forbidden"
+    assert request(submit).status == "405 Method Not Allowed"
+    assert b"Republish host files</a>" in request("action=template_view&id=shared").body
+    page = request(review + "&host_id=beta")
+    assert b"<pre># updated beta.example\n</pre>" in page.body
+    assert b"<pre># updated alpha.example" not in page.body
+    assert b"alpha.example</a>" in page.body and b"new.example</a>" not in page.body
+    assert b"Republish 2 host files" in page.body
+    assert all(path.read_bytes() == b"# old output\n" for path in targets[:2])
+    fields = {"csrf": re.search(rb'name="csrf" value="([0-9a-f]+)"', page.body)[1].decode()}
+    source.write_text("# changed after review\n")
+    assert request(submit, fields).status == "409 Conflict"
+    source.write_text("# updated {{ hostname }}\n")
+    install = provmanager._install_managed_file
+    with monkeypatch.context() as patch:
+        def fail_second(target, label, metadata, content, mode):
+            if target == str(targets[1]) and content.startswith(b"# updated"):
+                raise OSError(EACCES, "Permission denied", target)
+            return install(target, label, metadata, content, mode)
+
+        patch.setattr(provmanager, "_install_managed_file", fail_second)
+        failed = request(submit, fields)
+        assert failed.status == "500 Internal Server Error"
+        assert b"All attempted file changes were rolled back" in failed.body
+    assert all(path.read_bytes() == b"# old output\n" for path in targets[:2])
+    assert not list(Path(config.lock_dir).glob("published-*.json"))
+    result = request(submit, fields)
+    assert result.status == "200 OK" and b"Republished 2 host files" in result.body
+    assert [path.read_bytes() for path in targets[:2]] == [b"# updated alpha.example\n", b"# updated beta.example\n"]
+    assert not targets[2].exists()
+    assert len(list(Path(config.lock_dir).glob(f"published-{kind}-*.json"))) == 2
+    assert b"All published files are current." in request(review).body
 
 
 def test_inventory_preview_filters_hosts_and_keeps_output_untouched(tmp_path: Path, monkeypatch) -> None:

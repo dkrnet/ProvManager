@@ -59,6 +59,8 @@ The following names define the application's configuration and defaults. Constan
 | `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Main DHCP configuration, with an administrator-managed include |
 | `DHCP_HOSTS_FILE` | `/etc/dhcp/provmanager-hosts.conf` | Separate target for generated host reservations |
 | `DHCP_VALIDATOR_FILE` | empty | Absolute path to the ISC DHCP executable used for configuration testing |
+| `DHCP_SYSTEMCTL_FILE` | empty | Optional absolute path to systemctl for the read-only service status check |
+| `DHCP_SERVICE_UNIT` | `dhcpd.service` | Local systemd service unit for the DHCP status check |
 | `PUBLISH_VERBOSE` | `False` | Show file-save diagnostics to authorized users and retain rejected DHCP candidates for troubleshooting |
 | `ENABLE_DHCP_APPLY` | `False` | Allow direct, confirmed installation of the managed DHCP reservations include |
 | `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Published Kickstart files |
@@ -71,6 +73,7 @@ The following names define the application's configuration and defaults. Constan
 | `GENERATED_OUTPUT_DIR` | `/data/provisioning/generated/` | Staging and preview artifacts |
 | `LOCK_DIR` | `/data/provisioning/locks/` | Stable lock files |
 | `BACKUP_DIR` | `/data/provisioning/backups/` | Pre-change backups |
+| `MAX_BACKUPS` | `10` | Positive maximum number of managed backups per target |
 | `PM_ADMINS_GROUP` | `pm_admins` | Application administrators |
 | `PM_AUDITORS_GROUP` | `pm_auditors` | Auditors |
 | `PM_PRVADMINS_GROUP` | `pm_prvadmins` | Provisioning administrators |
@@ -298,6 +301,7 @@ Each template record shall support `id`, `name`, `description`, `template_type`,
 - Changes to multiple related files shall be staged and validated as a coherent operation, with recovery metadata/backups and rollback on partial failure; they shall never leave an undocumented half-applied state.
 - Preserve file owner, group, permissions, and SELinux context where feasible and required. Do not make sensitive files world-writable.
 - Before changing active boot/DHCP/Kickstart files, create timestamped backups with bounded retention and a manifest identifying the originating user, record IDs, and configuration revisions.
+- List managed backups with full paths on Operations and when the per-target cap blocks an operation. Allow selected backup and manifest deletion by confirmed, CSRF-protected POST with the permission of the operation that created the backup. Audit deletion and protect backups needed for pending recovery.
 - Reject stale concurrent edits with a visible conflict message and an opportunity to reload; do not use last-writer-wins for administrative changes.
 - Lock acquisition shall use a documented timeout; timeouts shall produce a clear retryable error, not indefinite CGI hangs.
 - Host catalog saves use `LOCK_DIR/hosts.yaml.lock` with a two-second timeout and a revision derived from the exact catalog bytes. The lock directory must already exist and be writable by the application account.
@@ -424,7 +428,8 @@ All pages described below shall share the presentation, authorization, error, ca
 - Resolve allowlisted `installer_kernel_path`, `installer_initrd_path`, and `installer_efi_path` from the host's selected installer. Preserve the stored TFTP-relative paths. These names are reserved for installer data, and an unavailable path counts as missing.
 - Installers may declare `kickstart_path` (a local path without parent traversal or a credential-free HTTP(S) URL without a fragment) and `stage2_path` (a rescue boot locator). Both values must be nonempty strings without whitespace or control characters. Expose them as reserved `installer_kickstart_path` and `installer_stage2_path` variables when allowlisted. Validate syntax without reading or fetching the targets.
 - A Kickstart retrieval locator may contain the `{{ short_hostname }}` placeholder. Resolve it per host before boot template substitution. The combined boot and Kickstart preview shall show both rendered outputs, the resolved retrieval locator, and the proposed local target `KICKSTART_ROOT/<short_hostname>.cfg`. Report filename collisions among enabled hosts assigned Kickstart templates.
-- Direct Kickstart publishing shall require Apply permission and a confirmed POST for an enabled Ready or Staged host. Validate the host, installer, template, and rendered output before writing. Reject stale output or target revisions, sensitive variable substitutions, and targets that overlap template sources or other managed paths. Publish atomically using the CGI account. Keep up to ten previous files per target under `BACKUP_DIR` with revision and actor metadata. Require archival before that limit is exceeded.
+- Direct Kickstart publishing shall require Apply permission and a confirmed POST for an enabled Ready or Staged host. Validate the host, installer, template, and rendered output before writing. Reject stale output or target revisions, sensitive variable substitutions, and targets that overlap template sources or other managed paths. Publish atomically using the CGI account. Keep up to `MAX_BACKUPS` previous files per target under `BACKUP_DIR` with revision and actor metadata. Block replacement when the backup limit is reached.
+- Boot and Kickstart template details shall offer bulk republishing to authorized users when publishing is enabled. Show affected hosts and allow previewing one rendered file. Publish only changed existing publications for enabled Ready or Staged hosts, block on invalid candidates or stale review, and preserve backups, audit and recovery information for the batch.
 - Direct UEFI boot publishing shall use the same review, authorization, validation, atomic write, and backup requirements. Publish `grub.cfg-01-<mac>` directly under `TFTP_ROOT` or its configured `BOOT_OUTPUT_SUBDIR`. Reject absolute subdirectory paths, traversal, and symlink redirection. Keep installer asset paths relative to `TFTP_ROOT`. Generate the filename using the lowercase MAC address of the provisioning interface with hyphens in place of colons. Block overlapping targets and duplicate provisioning MAC addresses. New files shall use mode `0644`. Republishing shall add read permission for others to an existing file when needed, even if its content is unchanged.
 - Disabled or referenced templates shall follow the same dependency and edit-conflict rules as other catalogs.
 
@@ -483,7 +488,7 @@ All pages described below shall share the presentation, authorization, error, ca
 ## Apply Generated Configuration — `action=apply` / `action=apply_submit`
 
 
-The direct DHCP apply contract extends the read-only initial milestone. It uses `ENABLE_DHCP_APPLY` and the CGI account's filesystem permissions to replace the existing, dedicated `DHCP_HOSTS_FILE`. Preview the exact replacement and confirm by POST. Recompute the reservations on submit and reject changes to the proposed output or current include since confirmation. Validate changed reservations with the configured ISC DHCP executable in configuration test mode against a temporary copy of the main configuration that references the proposed include. Require exactly one standalone include line for the managed file. A failed, unavailable, or timed-out check shall prevent backup and replacement. After a successful check, save a backup under `LOCK_DIR` before replacing the include atomically. This flow has no staged revision. Service reload is manual.
+The direct DHCP apply contract extends the read-only initial milestone. It uses `ENABLE_DHCP_APPLY` and the CGI account's filesystem permissions to replace the existing, dedicated `DHCP_HOSTS_FILE`. Preview the exact replacement and confirm by POST. Recompute the reservations on submit and reject changes to the proposed output or current include since confirmation. Validate changed reservations with the configured ISC DHCP executable in configuration test mode against a temporary copy of the main configuration that references the proposed include. Require exactly one standalone include line for the managed file. A failed, unavailable, or timed-out check shall prevent backup and replacement. After a successful check, save a backup under `LOCK_DIR` before replacing the include atomically. This flow has no staged revision. Service reload is manual. When `DHCP_SYSTEMCTL_FILE` is configured, Operations shall show DHCP restart needed if the managed include modification time is newer than the running service start time. The check is read-only and cannot restart or reload the service.
 
 The following requirements govern snapshot Apply and direct DHCP Apply.
 - Apply shall require provisioning-admin/admin permission and `ENABLE_SERVICE_RELOAD=True` if it entails service reload/restart. File installation without service reload still requires the appropriate explicit capability and confirmation.
@@ -512,7 +517,7 @@ Controlled Ansible execution, including job review, submission, worker integrati
 - Application Admin alone may edit operational settings. Provisioning Admin and Auditor may view settings; viewer/user visibility is limited to harmless status when appropriate.
 - Settings shall show effective value, whether default or overridden, and a safe explanation; sensitive command internals and secrets shall be withheld from unauthorized readers.
 - Only explicitly editable keys shall be offered. Validation shall include path safety, value types, directory access, cross-setting consistency, and known feature gates.
-- The initial web settings editor shall allow only `LIST_PAGE_SIZE`, `MAX_DESCRIPTION_CHARS`, `MAX_TEMPLATE_BYTES`, and `PUBLISH_VERBOSE`. Use the revision of the active site configuration and a CSRF-protected POST. Preserve comments and unrelated entries.
+- The initial web settings editor shall allow only `LIST_PAGE_SIZE`, `MAX_DESCRIPTION_CHARS`, `MAX_TEMPLATE_BYTES`, `MAX_BACKUPS`, and `PUBLISH_VERBOSE`. Use the revision of the active site configuration and a CSRF-protected POST. Preserve comments and unrelated entries.
 - Changes shall write the supported site configuration safely with locking, backup, and audit; preserve comments/unknown lines where possible rather than deleting unrelated configuration.
 - Settings updates that require a new request/process or service action shall say so explicitly and shall not silently reload services.
 
@@ -522,6 +527,7 @@ Controlled Ansible execution, including job review, submission, worker integrati
 - Display timestamp, actor, action, resource type/ID, outcome, and a concise sanitized description; allow filters for date, actor, action, resource, and success/failure.
 - Show newest first, with pagination and read-only detail views where appropriate.
 - The log shall be append-only under normal application operations, with timestamps in UTC and sufficient record identity to correlate a change to a user.
+- Host and snapshot clone events shall identify the source and the newly created item by name and ID. Show only the saved phase when a prepared and saved row share an event and carry identical details. Preserve distinct phases and incomplete or failed events.
 - Do not record passwords, secrets, full template contents, environment dumps, unredacted subprocess output, or unnecessary personally identifying information.
 - Unauthorized access to audit details shall return `403` even if the user guesses a URL.
 

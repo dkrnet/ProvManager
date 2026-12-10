@@ -19,6 +19,9 @@ DHCP_CONFIG_FILE=/etc/dhcp/dhcpd.conf
 DHCP_HOSTS_FILE=/etc/dhcp/provmanager-hosts.conf
 # Required for direct DHCP Apply. Set the absolute path to ISC dhcpd.
 DHCP_VALIDATOR_FILE=
+# Optional read-only DHCP service check. Set the absolute path to systemctl to enable it.
+DHCP_SYSTEMCTL_FILE=
+DHCP_SERVICE_UNIT=dhcpd.service
 # Show file-save diagnostics and retain rejected DHCP configurations for troubleshooting.
 PUBLISH_VERBOSE=false
 KICKSTART_ROOT=/data/provisioning/kickstart/
@@ -28,6 +31,7 @@ INVENTORY_OUTPUT_FILE=/data/provisioning/ansible/inventory/hosts.yml
 GENERATED_OUTPUT_DIR=/data/provisioning/generated/
 LOCK_DIR=/data/provisioning/locks/
 BACKUP_DIR=/data/provisioning/backups/
+MAX_BACKUPS=10
 PER_USER_CONFIG_DIR=/data/provisioning/user-config/
 PM_ADMINS_GROUP=pm_admins
 PM_AUDITORS_GROUP=pm_auditors
