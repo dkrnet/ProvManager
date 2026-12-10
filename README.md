@@ -375,8 +375,9 @@ want to remove and select
 backups. Deleting a backup removes its saved copy and manifest. The
 operation can be retried after freeing space.
 
-When an operation reaches the ten-backup limit, it also shows the backups
-for the affected target. Direct DHCP apply backups under `LOCK_DIR` are
+Set `MAX_BACKUPS` in the site configuration or **Settings → Edit settings**
+to change the per-target limit. The default is 10. When an operation reaches
+the limit, it also shows the backups for the affected target. Direct DHCP apply backups under `LOCK_DIR` are
 separate from this list.
 
 ### Recover an interrupted snapshot apply

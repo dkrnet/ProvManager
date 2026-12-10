@@ -113,22 +113,25 @@ def test_settings_edit_only_updates_allowlisted_values(tmp_path: Path) -> None:
     assert b"Edit settings</a>" in request("settings").body
     edit = request("settings_edit")
     assert b'name="LIST_PAGE_SIZE" value="25"' in edit.body
+    assert b'name="MAX_BACKUPS" value="10"' in edit.body
     assert b"ENABLE_BOOT_PUBLISH" not in edit.body
     fields = {
         name: re.search(fr'name="{name}" value="([0-9a-f]+)"'.encode(), edit.body)[1].decode()
         for name in ("revision", "csrf")
     }
     fields.update({"LIST_PAGE_SIZE": "30", "MAX_DESCRIPTION_CHARS": "65536",
-                   "MAX_TEMPLATE_BYTES": "1048576", "PUBLISH_VERBOSE": "true"})
+                   "MAX_TEMPLATE_BYTES": "1048576", "MAX_BACKUPS": "3", "PUBLISH_VERBOSE": "true"})
     assert request("settings_update", "POST", {**fields, "ENABLE_BOOT_PUBLISH": "false"}).status.startswith("400")
     assert request("settings_update", "POST", {**fields, "LIST_PAGE_SIZE": "0"}).status.startswith("400")
+    assert request("settings_update", "POST", {**fields, "MAX_BACKUPS": "0"}).status.startswith("400")
     assert request("settings_update", "POST", {**fields, "csrf": "0" * 64}).status.startswith("403")
     assert site.read_bytes() == original and not audit.read_bytes()
     saved = request("settings_update", "POST", fields)
     assert ("Location", "?action=settings&result=saved") in saved.headers
-    assert site.read_bytes() == original.replace(b"= 25", b"= 30") + b"PUBLISH_VERBOSE=true\n"
+    assert site.read_bytes() == original.replace(b"= 25", b"= 30") + b"MAX_BACKUPS=3\nPUBLISH_VERBOSE=true\n"
     active, _ = load_config(str(site))
     assert active.list_page_size == 30 and active.publish_verbose and active.enable_boot_publish
+    assert active.max_backups == 3
     assert site.stat().st_mode & 0o777 == 0o640
     backup, = backups.glob("settings-*")
     assert (backup / "previous.conf").read_bytes() == original
@@ -1532,7 +1535,7 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     config = replace(_config(tmp_path), ansible_root=str(root), inventory_output_file=str(target),
                      backup_dir=str(backups), lock_dir=str(tmp_path / "locks"), audit_log_file=str(audit),
                      generated_output_dir=str(tmp_path / "generated"),
-                     enable_inventory_publish=True)
+                     enable_inventory_publish=True, max_backups=3)
     Path(config.lock_dir).mkdir()
     Path(config.generated_output_dir).mkdir()
     hosts = [
@@ -1594,14 +1597,14 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert audit.read_bytes().count(b'"action": "inventory_publish_submit"') == 4
 
     assert b'<details id="backups"><summary>' in request("operations").body
-    for _ in range(9):
+    for _ in range(2):
         provmanager._backup_published_file(config, "inventory", str(target), original,
                                           target.read_bytes(), None, admin.username)
     hosts[0]["inventory_variables"] = {"rack": 4}
     inventory_before = target.read_bytes()
     rejected = request("inventory_publish_submit", "POST", confirmation())
     assert rejected.status == "409 Conflict"
-    assert b"ten-backup limit" in rejected.body
+    assert b"backup limit (3)" in rejected.body
     assert str(backup / "previous.yml").encode() in rejected.body
     operations = request("operations").body
     assert b'<details id="backups" open><summary>' in operations
@@ -1625,7 +1628,7 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert backup.is_dir()
     pending.unlink()
     assert request("backup_delete", "POST", urlencode(fields).encode()).status == "200 OK"
-    assert not backup.exists() and len(list(backups.glob("inventory-*"))) == 9
+    assert not backup.exists() and len(list(backups.glob("inventory-*"))) == 2
     after_deletion = request("operations").body
     assert b'<details id="backups"><summary>' in after_deletion
     assert b"Backup limit reached" not in after_deletion

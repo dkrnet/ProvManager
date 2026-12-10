@@ -71,6 +71,7 @@ The following names define the application's configuration and defaults. Constan
 | `GENERATED_OUTPUT_DIR` | `/data/provisioning/generated/` | Staging and preview artifacts |
 | `LOCK_DIR` | `/data/provisioning/locks/` | Stable lock files |
 | `BACKUP_DIR` | `/data/provisioning/backups/` | Pre-change backups |
+| `MAX_BACKUPS` | `10` | Positive maximum number of managed backups per target |
 | `PM_ADMINS_GROUP` | `pm_admins` | Application administrators |
 | `PM_AUDITORS_GROUP` | `pm_auditors` | Auditors |
 | `PM_PRVADMINS_GROUP` | `pm_prvadmins` | Provisioning administrators |
@@ -425,7 +426,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Resolve allowlisted `installer_kernel_path`, `installer_initrd_path`, and `installer_efi_path` from the host's selected installer. Preserve the stored TFTP-relative paths. These names are reserved for installer data, and an unavailable path counts as missing.
 - Installers may declare `kickstart_path` (a local path without parent traversal or a credential-free HTTP(S) URL without a fragment) and `stage2_path` (a rescue boot locator). Both values must be nonempty strings without whitespace or control characters. Expose them as reserved `installer_kickstart_path` and `installer_stage2_path` variables when allowlisted. Validate syntax without reading or fetching the targets.
 - A Kickstart retrieval locator may contain the `{{ short_hostname }}` placeholder. Resolve it per host before boot template substitution. The combined boot and Kickstart preview shall show both rendered outputs, the resolved retrieval locator, and the proposed local target `KICKSTART_ROOT/<short_hostname>.cfg`. Report filename collisions among enabled hosts assigned Kickstart templates.
-- Direct Kickstart publishing shall require Apply permission and a confirmed POST for an enabled Ready or Staged host. Validate the host, installer, template, and rendered output before writing. Reject stale output or target revisions, sensitive variable substitutions, and targets that overlap template sources or other managed paths. Publish atomically using the CGI account. Keep up to ten previous files per target under `BACKUP_DIR` with revision and actor metadata. Require archival before that limit is exceeded.
+- Direct Kickstart publishing shall require Apply permission and a confirmed POST for an enabled Ready or Staged host. Validate the host, installer, template, and rendered output before writing. Reject stale output or target revisions, sensitive variable substitutions, and targets that overlap template sources or other managed paths. Publish atomically using the CGI account. Keep up to `MAX_BACKUPS` previous files per target under `BACKUP_DIR` with revision and actor metadata. Block replacement when the backup limit is reached.
 - Direct UEFI boot publishing shall use the same review, authorization, validation, atomic write, and backup requirements. Publish `grub.cfg-01-<mac>` directly under `TFTP_ROOT` or its configured `BOOT_OUTPUT_SUBDIR`. Reject absolute subdirectory paths, traversal, and symlink redirection. Keep installer asset paths relative to `TFTP_ROOT`. Generate the filename using the lowercase MAC address of the provisioning interface with hyphens in place of colons. Block overlapping targets and duplicate provisioning MAC addresses. New files shall use mode `0644`. Republishing shall add read permission for others to an existing file when needed, even if its content is unchanged.
 - Disabled or referenced templates shall follow the same dependency and edit-conflict rules as other catalogs.
 
@@ -513,7 +514,7 @@ Controlled Ansible execution, including job review, submission, worker integrati
 - Application Admin alone may edit operational settings. Provisioning Admin and Auditor may view settings; viewer/user visibility is limited to harmless status when appropriate.
 - Settings shall show effective value, whether default or overridden, and a safe explanation; sensitive command internals and secrets shall be withheld from unauthorized readers.
 - Only explicitly editable keys shall be offered. Validation shall include path safety, value types, directory access, cross-setting consistency, and known feature gates.
-- The initial web settings editor shall allow only `LIST_PAGE_SIZE`, `MAX_DESCRIPTION_CHARS`, `MAX_TEMPLATE_BYTES`, and `PUBLISH_VERBOSE`. Use the revision of the active site configuration and a CSRF-protected POST. Preserve comments and unrelated entries.
+- The initial web settings editor shall allow only `LIST_PAGE_SIZE`, `MAX_DESCRIPTION_CHARS`, `MAX_TEMPLATE_BYTES`, `MAX_BACKUPS`, and `PUBLISH_VERBOSE`. Use the revision of the active site configuration and a CSRF-protected POST. Preserve comments and unrelated entries.
 - Changes shall write the supported site configuration safely with locking, backup, and audit; preserve comments/unknown lines where possible rather than deleting unrelated configuration.
 - Settings updates that require a new request/process or service action shall say so explicitly and shall not silently reload services.
 

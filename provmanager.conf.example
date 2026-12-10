@@ -28,6 +28,7 @@ INVENTORY_OUTPUT_FILE=/data/provisioning/ansible/inventory/hosts.yml
 GENERATED_OUTPUT_DIR=/data/provisioning/generated/
 LOCK_DIR=/data/provisioning/locks/
 BACKUP_DIR=/data/provisioning/backups/
+MAX_BACKUPS=10
 PER_USER_CONFIG_DIR=/data/provisioning/user-config/
 PM_ADMINS_GROUP=pm_admins
 PM_AUDITORS_GROUP=pm_auditors

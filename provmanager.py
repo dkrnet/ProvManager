@@ -221,6 +221,7 @@ class Config:
     generated_output_dir: str = "/data/provisioning/generated/"
     lock_dir: str = "/data/provisioning/locks/"
     backup_dir: str = "/data/provisioning/backups/"
+    max_backups: int = 10
     per_user_config_dir: str = "/data/provisioning/user-config/"
     pm_admins_group: str = "pm_admins"
     pm_auditors_group: str = "pm_auditors"
@@ -261,8 +262,8 @@ class CatalogError(Exception):
 
 
 class BackupLimit(CatalogError):
-    def __init__(self, kind, target):
-        super().__init__("This target has reached the ten-backup limit. Delete older backups to continue.")
+    def __init__(self, kind, target, limit):
+        super().__init__(f"This target has reached its backup limit ({limit}). Delete older backups to continue.")
         self.kind = kind
         self.target = target
 
@@ -1840,7 +1841,7 @@ _BOOL_FIELDS = frozenset({"enable_provisioning_execution", "enable_service_reloa
                           "publish_verbose", "enable_kickstart_publish", "enable_boot_publish", "enable_inventory_publish"})
 _PATH_LIST_FIELDS = frozenset({"installer_roots"})
 _INT_FIELDS = frozenset(
-    {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes"}
+    {"list_page_size", "search_history_limit", "max_description_chars", "max_template_bytes", "max_backups"}
 )
 _TRUE = frozenset({"true", "yes", "1", "on"})
 _FALSE = frozenset({"false", "no", "0", "off"})
@@ -2594,6 +2595,7 @@ EDITABLE_SETTINGS = {
     "LIST_PAGE_SIZE": "Records per page",
     "MAX_DESCRIPTION_CHARS": "Maximum description characters",
     "MAX_TEMPLATE_BYTES": "Maximum template bytes",
+    "MAX_BACKUPS": "Maximum backups per target",
     "PUBLISH_VERBOSE": "Verbose file-save diagnostics",
 }
 
@@ -2604,6 +2606,7 @@ def _settings_page(config: Config, identity: Identity, overridden: Optional[Froz
         "search_history_limit": "Configured limit for saved searches.",
         "max_description_chars": "Maximum length of a catalog description.",
         "max_template_bytes": "Maximum size of a template source or rendered file.",
+        "max_backups": "Maximum number of managed backups for each target.",
         "enable_dhcp_apply": "Allows authorized users to apply DHCP reservations.",
         "enable_kickstart_publish": "Allows authorized users to publish Kickstart files.",
         "enable_boot_publish": "Allows authorized users to publish UEFI boot files.",
@@ -5611,7 +5614,6 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
-BACKUP_LIMIT = 10
 BACKUP_TYPES = {
     "boot": ("apply", "host-publications.lock"),
     "kickstart": ("apply", "host-publications.lock"),
@@ -5640,8 +5642,8 @@ def _backup_prefix(config, kind, target):
 def _check_backup_capacity(config, kind, target):
     prefix = _backup_prefix(config, kind, target)
     with os.scandir(config.backup_dir) as entries:
-        if sum(entry.name.startswith(prefix) for entry in entries) >= BACKUP_LIMIT:
-            raise BackupLimit(kind, target)
+        if sum(entry.name.startswith(prefix) for entry in entries) >= config.max_backups:
+            raise BackupLimit(kind, target, config.max_backups)
     return prefix
 
 
@@ -5751,7 +5753,7 @@ def _backup_list(config, identity, secret, scope=None):
                 f'<input type="hidden" name="csrf" value="{token}">{listing}'
                 '<button type="submit">Delete selected backups</button></form>'
             )
-        full = len(entries) >= BACKUP_LIMIT
+        full = len(entries) >= config.max_backups
         anchor = f"backups-{kind}-{_host_catalog_revision(os.fsencode(target))}"
         if full:
             full_targets.append((target, anchor))
