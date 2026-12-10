@@ -260,6 +260,13 @@ class CatalogError(Exception):
     """A safe, browser-displayable catalog loading failure."""
 
 
+class BackupLimit(CatalogError):
+    def __init__(self, kind, target):
+        super().__init__("This target has reached the ten-backup limit. Delete older backups to continue.")
+        self.kind = kind
+        self.target = target
+
+
 class HostCatalogConflict(Exception):
     """The catalog changed or could not be locked in time."""
 
@@ -300,6 +307,7 @@ AUDIT_ACTIONS = {
     "kickstart_publish_submit": ("Host", "Kickstart publish"),
     "boot_publish_submit": ("Host", "UEFI boot configuration publish"),
     "inventory_publish_submit": ("Ansible inventory", "Ansible inventory publish"),
+    "backup_delete": ("Backup", "Managed backup deletion"),
     "installer_create_submit": ("Installer", "Installer creation"),
     "installer_update": ("Installer", "Installer edit"),
     "role_create_submit": ("Ansible role", "Ansible role creation"),
@@ -319,10 +327,10 @@ AUDIT_OUTCOMES = {
 }
 
 
-def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update") -> None:
+def _host_edit_audit(stream, identity: Identity, event_id: str, record_id: str, outcome: str, action: str = "host_update", *, capability=None) -> None:
     event = {
         "event_id": event_id, "timestamp": datetime.now(timezone.utc).isoformat(),
-        "actor": identity.username, "roles": sorted(identity.roles), "capability": ACTION_CAPABILITIES[action],
+        "actor": identity.username, "roles": sorted(identity.roles), "capability": capability or ACTION_CAPABILITIES[action],
         "action": action, "target_ids": [record_id], "outcome": outcome,
         "summary": AUDIT_ACTIONS[action][1],
     }
@@ -2115,7 +2123,7 @@ def _operations_section(content):
     return f'<section class="operations-section">{content}</section>'
 
 
-def _operations_dashboard(config: Config, identity: Identity) -> str:
+def _operations_dashboard(config: Config, identity: Identity, secret="") -> str:
     catalogs, findings = _validated_catalog_snapshot(config)
     can_preview = "preview" in identity.capabilities
     can_apply = "apply" in identity.capabilities
@@ -2209,6 +2217,8 @@ def _operations_dashboard(config: Config, identity: Identity) -> str:
         if issues:
             attention.append(f'<a href="#published-host-files">Published host files needing attention ({issues})</a>')
         sections.append(publication)
+    if backups := _backup_list(config, identity, secret):
+        sections.append('<h2 id="backups">Backups</h2>' + backups)
     rows = "".join(f"<tr><td>{item}</td></tr>" for item in attention)
     if not rows:
         rows = "<tr><td>No issues found in the checks shown below.</td></tr>"
@@ -2786,6 +2796,8 @@ def _edit_settings(action, environ, body, config, identity, config_path):
             if saved != revision:
                 step = "Record the completed settings save"
                 _host_edit_audit(audit, identity, event_id, target, "saved", "settings_update")
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?action=settings_edit">Reload settings</a>.</p>', "409 Conflict")
     except (CatalogError, UnicodeError) as error:
@@ -5096,6 +5108,9 @@ def _apply_snapshot(config, host_id, revision, environ, body, identity):
                     step = "Validate the proposed DHCP configuration"
                     _validate_dhcp_candidate(config, row.content)
             step = "Back up restore destinations and record recovery information"
+            for row, _, previous, _ in changes:
+                if previous is not None:
+                    _check_backup_capacity(config, row.kind, row.target)
             event_id = str(uuid.uuid4())
             with _open_host_audit(config) as audit:
                 recovery_files = []
@@ -5134,6 +5149,8 @@ def _apply_snapshot(config, host_id, revision, environ, body, identity):
                 _install_managed_file(latest_path, "snapshot activity", latest, history, 0o600)
                 _host_edit_audit(audit, identity, event_id, host_id, "saved", action)
                 _clear_snapshot_recovery(pending_path)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))}</p><p><a href="?{review}">Preview restore</a></p>', "409 Conflict")
     except CatalogError as error:
@@ -5228,6 +5245,8 @@ def _publish_inventory(action, environ, body, config, identity):
             if saved != revision:
                 step = "Record the completed publish"
                 _host_edit_audit(audit, identity, event_id, target, "saved", action)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))}</p>' + review, "409 Conflict")
     except CatalogError as error:
@@ -5573,6 +5592,8 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
             step = f"Lock and read the {label} target"
             _replace_managed_file(target, config.lock_dir, "host-publications.lock", revision, prepare, f"{label} target",
                                   create=True, required_mode_bits=required_mode_bits, after_save=record_success)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="?{review_query}">Reload review</a>.</p>', "409 Conflict")
     except CatalogError as error:
@@ -5584,16 +5605,41 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
-def _backup_published_file(config, kind, target, previous, content, host_id, actor):
+BACKUP_TYPES = {
+    "boot": ("apply", "host-publications.lock"),
+    "kickstart": ("apply", "host-publications.lock"),
+    "inventory": ("apply", "inventory-publication.lock"),
+    "dhcp": ("apply", "dhcp-reservations.lock"),
+    "hosts": ("apply", "hosts.yaml.lock"),
+    "settings": ("settings_write", "settings.lock"),
+    "template-source": ("catalogs_write", None),
+    "network-change": ("catalogs_write", None),
+}
+
+
+def _backup_previous_name(kind):
+    return {"inventory": "previous.yml", "hosts": "previous.yml", "settings": "previous.conf"}.get(kind, "previous.cfg")
+
+
+def _backup_prefix(config, kind, target):
     roots = (config.kickstart_root, config.tftp_root, config.templates_root)
     if kind in ("template-source", "settings", "network-change"):
         roots += (config.ansible_root,)
     if not os.path.isabs(config.backup_dir) or any(_inside(config.backup_dir, root) for root in roots):
         raise CatalogError("BACKUP_DIR must be an absolute path outside the applicable provisioning roots.")
-    prefix = f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}-"
+    return f"{kind}-{_host_catalog_revision(os.fsencode(os.path.realpath(target)))}-"
+
+
+def _check_backup_capacity(config, kind, target):
+    prefix = _backup_prefix(config, kind, target)
     with os.scandir(config.backup_dir) as entries:
         if sum(entry.name.startswith(prefix) for entry in entries) >= 10:
-            raise CatalogError("This target has ten backups. Archive older backups before replacing it.")
+            raise BackupLimit(kind, target)
+    return prefix
+
+
+def _backup_published_file(config, kind, target, previous, content, host_id, actor):
+    prefix = _check_backup_capacity(config, kind, target)
     directory = tempfile.mkdtemp(prefix=prefix, dir=config.backup_dir)
     record_key = "template_id" if kind == "template-source" else "host_id"
     manifest = {
@@ -5601,7 +5647,7 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
         "previous_sha256": _host_catalog_revision(previous), "candidate_sha256": _host_catalog_revision(content),
     }
     try:
-        previous_name = {"inventory": "previous.yml", "hosts": "previous.yml", "settings": "previous.conf"}.get(kind, "previous.cfg")
+        previous_name = _backup_previous_name(kind)
         for name, data in ((previous_name, previous), ("manifest.json", json.dumps(manifest).encode("utf-8"))):
             with open(os.path.join(directory, name), "wb") as stream:
                 stream.write(data)
@@ -5617,6 +5663,177 @@ def _backup_published_file(config, kind, target, previous, content, host_id, act
         shutil.rmtree(directory)
         raise
     return os.path.join(directory, previous_name)
+
+
+def _backup_groups(config, identity, scope=None):
+    if not os.path.isabs(config.backup_dir):
+        raise CatalogError("BACKUP_DIR must be absolute.")
+    groups = {}
+    prefix = _backup_prefix(config, *scope) if scope else None
+    try:
+        with os.scandir(config.backup_dir) as entries:
+            for entry in entries:
+                match = re.fullmatch(r"([a-z-]+)-[0-9a-f]{64}-[A-Za-z0-9_-]+", entry.name)
+                if (not match or match[1] not in BACKUP_TYPES or not entry.is_dir(follow_symlinks=False)
+                    or BACKUP_TYPES[match[1]][0] not in identity.capabilities
+                    or (prefix and not entry.name.startswith(prefix))):
+                    continue
+                kind = match[1]
+                try:
+                    _, payload = _managed_file_snapshot(os.path.join(entry.path, "manifest.json"),
+                                                       "backup manifest", max_bytes=16384)
+                    manifest = json.loads(payload)
+                    target = manifest.get("target") if isinstance(manifest, dict) else None
+                    if (not isinstance(target, str) or not os.path.isabs(target) or not target.isprintable()
+                        or (scope and scope != (kind, target))
+                        or not entry.name.startswith(_backup_prefix(config, kind, target))
+                        or not _is_utc_timestamp(manifest.get("timestamp"))
+                        or not all(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(key)))
+                                   for key in ("previous_sha256", "candidate_sha256"))):
+                        continue
+                    with os.scandir(entry.path) as files:
+                        stats = {item.name: item.stat(follow_symlinks=False) for item in files}
+                    if set(stats) != {"manifest.json", _backup_previous_name(kind)} or any(
+                        not stat.S_ISREG(item.st_mode) or item.st_nlink != 1 for item in stats.values()
+                    ):
+                        continue
+                    directory = entry.stat(follow_symlinks=False)
+                except (CatalogError, OSError, ValueError, RecursionError):
+                    continue
+                fingerprints = [(item.st_dev, item.st_ino, item.st_ctime_ns)
+                                for item in (directory, stats["manifest.json"], stats[_backup_previous_name(kind)])]
+                groups.setdefault((kind, target), {})[entry.name] = (manifest["timestamp"], fingerprints)
+    except FileNotFoundError:
+        pass
+    return groups
+
+
+def _backup_delete_token(config, identity, secret, kind, target, entries):
+    digest = _host_catalog_revision(json.dumps(
+        [os.path.realpath(config.backup_dir), kind, entries], sort_keys=True
+    ).encode("utf-8"))
+    return _host_edit_token(secret, identity.username, target, digest, "backup_delete")
+
+
+def _backup_list(config, identity, secret, scope=None):
+    if not any(capability in identity.capabilities for capability, _ in BACKUP_TYPES.values()):
+        return ""
+    try:
+        groups = _backup_groups(config, identity, scope)
+    except (CatalogError, OSError):
+        return "<p>Managed backups could not be listed.</p>"
+    if not groups:
+        return "<p>No managed backups were found.</p>"
+    sections = []
+    for (kind, target), entries in sorted(groups.items()):
+        rows = []
+        for name, (timestamp, _) in sorted(entries.items(), key=lambda item: item[1][0], reverse=True):
+            path = os.path.join(config.backup_dir, name, _backup_previous_name(kind))
+            details = f'<code>{html.escape(path)}</code> <small>({html.escape(timestamp)})</small>'
+            if len(secret) >= 32:
+                details = f'<label><input type="checkbox" name="backup" value="{name}"> {details}</label>'
+            rows.append(f"<li>{details}</li>")
+        listing = f'<ul>{"".join(rows)}</ul>'
+        if len(secret) >= 32:
+            token = _backup_delete_token(config, identity, secret, kind, target, entries)
+            listing = (
+                '<form method="post" action="?action=backup_delete">'
+                f'<input type="hidden" name="kind" value="{kind}">'
+                f'<input type="hidden" name="target" value="{html.escape(target, quote=True)}">'
+                f'<input type="hidden" name="csrf" value="{token}">{listing}'
+                '<button type="submit">Delete selected backups</button></form>'
+            )
+        expanded = " open" if scope or len(entries) >= 10 else ""
+        sections.append(f'<details{expanded}><summary><code>{html.escape(target)}</code> ({len(entries)})</summary>{listing}</details>')
+    return "".join(sections)
+
+
+def _backup_limit_page(page, config, identity, secret, error):
+    return page(f'<p role="alert">{html.escape(str(error))}</p>'
+                + _backup_list(config, identity, secret, (error.kind, error.target))
+                + '<p><a href="?action=operations#backups">View all backups</a></p>', "409 Conflict")
+
+
+def _delete_backups(environ, body, config, identity):
+    def page(message, status):
+        return _html_response("Delete backups", f"<p>{html.escape(message)}</p>"
+                              '<p><a href="?action=operations#backups">Return to Backups</a></p>',
+                              status, public=False, identity=identity, config=config)
+
+    if environ.get("REQUEST_METHOD", "GET") != "POST":
+        return page("Backup deletion requires POST.", "405 Method Not Allowed")
+    if len(body) > HOST_FORM_LIMIT:
+        return page("The backup selection is too large.", "413 Payload Too Large")
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        return page("Submit the URL-encoded backup selection.", "415 Unsupported Media Type")
+    try:
+        fields = parse_qs(body.decode("utf-8"), strict_parsing=True, errors="strict", max_num_fields=256)
+        selected = fields.pop("backup", [])
+        if (set(fields) != {"kind", "target", "csrf"} or any(len(values) != 1 for values in fields.values())
+            or not selected or len(set(selected)) != len(selected)):
+            raise ValueError
+        kind, target, token = (fields[key][0] for key in ("kind", "target", "csrf"))
+        if kind not in BACKUP_TYPES or not os.path.isabs(target) or not target.isprintable():
+            raise ValueError
+    except (ValueError, UnicodeError):
+        return page("Choose one or more backups to delete.", "400 Bad Request")
+    capability, lock = BACKUP_TYPES[kind]
+    if capability not in identity.capabilities:
+        return page("You do not have permission to delete these backups.", "403 Forbidden")
+    secret = environ.get("PROVMANAGER_CSRF_SECRET", "")
+    if len(secret) < 32 or not re.fullmatch(r"[0-9a-f]{64}", token):
+        return page("The backup selection could not be verified.", "403 Forbidden")
+    locks = [lock] if lock else ([f"{catalog}.yaml.lock" for catalog in CATALOG_ACTIONS]
+                                if kind == "network-change" else
+                                [f"template-source-{_host_catalog_revision(os.fsencode(target))}.lock"])
+    removed = 0
+    try:
+        with ExitStack() as stack:
+            for name in locks:
+                stack.enter_context(_managed_file_lock(config.lock_dir, name, "Backup deletion"))
+            entries = _backup_groups(config, identity, (kind, target)).get((kind, target), {})
+            expected = _backup_delete_token(config, identity, secret, kind, target, entries)
+            if not set(selected).issubset(entries) or not hmac.compare_digest(token, expected):
+                raise HostCatalogConflict("The backup list changed or the selection is invalid. Reload Backups.")
+            if capability == "apply":
+                pending = _snapshot_pending(config.generated_output_dir)
+                protected = {os.path.realpath(item["backup"]) for item in pending["files"] if item.get("backup")} if pending else set()
+                selected_paths = {os.path.realpath(os.path.join(config.backup_dir, name, _backup_previous_name(kind)))
+                                  for name in selected}
+                if protected.intersection(selected_paths):
+                    raise HostCatalogConflict("A selected backup is needed for snapshot recovery.")
+            if kind == "network-change" and os.path.lexists(os.path.join(config.lock_dir, "network-change-pending.json")):
+                raise HostCatalogConflict("Resolve the pending network change before deleting its backups.")
+            audit = stack.enter_context(_open_host_audit(config))
+            root = os.open(config.backup_dir, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, root)
+            for name in selected:
+                path = os.path.join(config.backup_dir, name)
+                event = str(uuid.uuid4())
+                _host_edit_audit(audit, identity, event, path, "prepared", "backup_delete", capability=capability)
+                try:
+                    directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+                    try:
+                        current = os.fstat(directory)
+                        if (current.st_dev, current.st_ino, current.st_ctime_ns) != entries[name][1][0]:
+                            raise HostCatalogConflict("A selected backup changed. Reload Backups.")
+                        os.unlink(_backup_previous_name(kind), dir_fd=directory)
+                        os.unlink("manifest.json", dir_fd=directory)
+                    finally:
+                        os.close(directory)
+                    os.rmdir(name, dir_fd=root)
+                    removed += 1
+                    os.fsync(root)
+                except (HostCatalogConflict, OSError):
+                    _host_edit_audit(audit, identity, event, path, "failed", "backup_delete", capability=capability)
+                    raise
+                _host_edit_audit(audit, identity, event, path, "saved", "backup_delete", capability=capability)
+    except (CatalogError, HostCatalogConflict) as error:
+        return page(f"{error} Backups deleted before stopping: {removed}.", "409 Conflict")
+    except OSError:
+        return page(f"Backup deletion could not be completed. Backups deleted before stopping: {removed}.",
+                    "500 Internal Server Error")
+    return page(f"Deleted {removed} selected backup(s).", "200 OK")
 
 
 def _ready_catalog_dependents(catalog, record_id, catalogs):
@@ -6066,6 +6283,10 @@ def _network_editor(config, identity, environ, params, body):
             pending = os.path.join(config.lock_dir, "network-change-pending.json")
             if os.path.lexists(pending):
                 raise HostCatalogConflict("Review the pending network change recovery record before retrying.")
+            if len(plan) > 1:
+                for path, _, old, _ in plan:
+                    if old is not None:
+                        _check_backup_capacity(config, "network-change", path)
             with _open_host_audit(config) as audit:
                 _host_edit_audit(audit, identity, event, target_id, "prepared", action)
                 recovery = []
@@ -6093,6 +6314,8 @@ def _network_editor(config, identity, environ, params, body):
                 _host_edit_audit(audit, identity, event, target_id, "saved", action)
                 if recovery:
                     _clear_snapshot_recovery(pending)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f"<p>{html.escape(str(error))}</p>", "409 Conflict")
     except CatalogError as error:
@@ -6564,6 +6787,8 @@ def _edit_template_source(action, environ, body, record_id, config, identity):
             if updated != revision:
                 step = "Record the completed template source save"
                 _host_edit_audit(audit, identity, event_id, record_id, "saved", action)
+    except BackupLimit as error:
+        return _backup_limit_page(page, config, identity, secret, error)
     except HostCatalogConflict as error:
         return page(f'<p>{html.escape(str(error))} <a href="{edit}">Reload editor</a>.</p>', "409 Conflict")
     except CatalogError as error:
@@ -7467,6 +7692,8 @@ def dispatch(
         return _html_response("Forbidden", "<p>You do not have permission to perform this action.</p>", "403 Forbidden", public=False, identity=identity, config=active)
     if action in ("host_edit", "host_update", "host_create", "host_create_submit", "host_clone", "host_clone_submit"):
         return _host_editor(action, environ, body, params.get("id", [""])[0], active, identity)
+    if action == "backup_delete":
+        return _delete_backups(environ, body, active, identity)
     if action == "network_change":
         return _network_editor(active, identity, environ, params, body)
     if action in CATALOG_LIFECYCLE_ACTIONS:
@@ -7496,7 +7723,7 @@ def dispatch(
         if environ.get("REQUEST_METHOD", "GET") != "GET":
             response = _html_response("Operations", "<p>This action requires GET.</p>", "405 Method Not Allowed", public=False, identity=identity, config=active)
             return replace(response, headers=response.headers + (("Allow", "GET"),))
-        return _html_response("Operations", _operations_dashboard(active, identity), public=False, identity=identity, config=active)
+        return _html_response("Operations", _operations_dashboard(active, identity, environ.get("PROVMANAGER_CSRF_SECRET", "")), public=False, identity=identity, config=active)
     if action == "audit":
         if environ.get("REQUEST_METHOD", "GET") != "GET":
             response = _html_response("Audit Log", "<p>This action requires GET.</p>", "405 Method Not Allowed",

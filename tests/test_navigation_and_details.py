@@ -1531,8 +1531,10 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     audit.touch()
     config = replace(_config(tmp_path), ansible_root=str(root), inventory_output_file=str(target),
                      backup_dir=str(backups), lock_dir=str(tmp_path / "locks"), audit_log_file=str(audit),
+                     generated_output_dir=str(tmp_path / "generated"),
                      enable_inventory_publish=True)
     Path(config.lock_dir).mkdir()
+    Path(config.generated_output_dir).mkdir()
     hosts = [
         {"id": "a", "hostname": "alpha.example", "provisioning_state": "ready", "inventory_groups": ["web"]},
         {"id": "b", "hostname": "beta.example", "provisioning_state": "staged", "inventory_groups": ["db"]},
@@ -1590,6 +1592,40 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     backup, = backups.glob("inventory-*")
     assert (backup / "previous.yml").read_bytes() == original
     assert audit.read_bytes().count(b'"action": "inventory_publish_submit"') == 4
+
+    for _ in range(9):
+        provmanager._backup_published_file(config, "inventory", str(target), original,
+                                          target.read_bytes(), None, admin.username)
+    hosts[0]["inventory_variables"] = {"rack": 4}
+    inventory_before = target.read_bytes()
+    rejected = request("inventory_publish_submit", "POST", confirmation())
+    assert rejected.status == "409 Conflict"
+    assert b"ten-backup limit" in rejected.body
+    assert str(backup / "previous.yml").encode() in rejected.body
+    operations = request("operations").body
+    assert b'<h2 id="backups">Backups</h2>' in operations
+    assert str(backup / "previous.yml").encode() in operations
+    token = re.search(rb'action="\?action=backup_delete".*?name="csrf" value="([0-9a-f]+)"', rejected.body)[1].decode()
+    fields = {"kind": "inventory", "target": str(target), "csrf": token, "backup": backup.name}
+    assert request("backup_delete", "POST", urlencode(fields).encode(), viewer).status.startswith("403")
+    assert request("backup_delete", "POST", urlencode({**fields, "backup": "../hosts.yml"}).encode()).status.startswith("409")
+    assert request("backup_delete", "POST", urlencode({**fields, "csrf": "0" * 64}).encode()).status.startswith("409")
+    assert backup.is_dir() and target.read_bytes() == inventory_before
+    pending = Path(config.generated_output_dir) / provmanager.SNAPSHOT_PENDING
+    pending.write_text(json.dumps({"host_id": "a", "snapshot": "1" * 32, "files": [{
+        "target": str(target), "backup": str(backup / "previous.yml"), "proposed_sha256": "2" * 64,
+    }]}))
+    protected = request("backup_delete", "POST", urlencode(fields).encode())
+    assert protected.status == "409 Conflict" and b"needed for snapshot recovery" in protected.body
+    assert backup.is_dir()
+    pending.unlink()
+    assert request("backup_delete", "POST", urlencode(fields).encode()).status == "200 OK"
+    assert not backup.exists() and len(list(backups.glob("inventory-*"))) == 9
+    assert target.read_bytes() == inventory_before
+    assert b'"action": "backup_delete"' in audit.read_bytes()
+    assert request("inventory_publish_submit", "POST", confirmation()).status.startswith("303")
+    assert b"rack: 4" in target.read_bytes()
+
 
 
 def test_inventory_preview_filters_hosts_and_keeps_output_untouched(tmp_path: Path, monkeypatch) -> None:

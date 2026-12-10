@@ -298,6 +298,7 @@ Each template record shall support `id`, `name`, `description`, `template_type`,
 - Changes to multiple related files shall be staged and validated as a coherent operation, with recovery metadata/backups and rollback on partial failure; they shall never leave an undocumented half-applied state.
 - Preserve file owner, group, permissions, and SELinux context where feasible and required. Do not make sensitive files world-writable.
 - Before changing active boot/DHCP/Kickstart files, create timestamped backups with bounded retention and a manifest identifying the originating user, record IDs, and configuration revisions.
+- List managed backups with full paths on Operations and when the per-target cap blocks an operation. Allow selected backup and manifest deletion by confirmed, CSRF-protected POST with the permission of the operation that created the backup. Audit deletion and protect backups needed for pending recovery.
 - Reject stale concurrent edits with a visible conflict message and an opportunity to reload; do not use last-writer-wins for administrative changes.
 - Lock acquisition shall use a documented timeout; timeouts shall produce a clear retryable error, not indefinite CGI hangs.
 - Host catalog saves use `LOCK_DIR/hosts.yaml.lock` with a two-second timeout and a revision derived from the exact catalog bytes. The lock directory must already exist and be writable by the application account.

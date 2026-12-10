@@ -365,6 +365,18 @@ variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.
 
+### Manage backups
+
+Open **Operations → Backups** to see the full paths of managed backups,
+grouped by target. Check the backups you want to remove and select
+**Delete selected backups**. You need the permission used to create those
+backups. Deleting a backup removes its saved copy and manifest. The
+operation can be retried after freeing space.
+
+When an operation reaches the ten-backup limit, it also shows the backups
+for the affected target. Direct DHCP apply backups under `LOCK_DIR` are
+separate from this list.
+
 ### Recover an interrupted snapshot apply
 
 Wait for any active Apply request to finish, then pause other publishing
