@@ -2217,8 +2217,14 @@ def _operations_dashboard(config: Config, identity: Identity, secret="") -> str:
         if issues:
             attention.append(f'<a href="#published-host-files">Published host files needing attention ({issues})</a>')
         sections.append(publication)
-    if backups := _backup_list(config, identity, secret):
-        sections.append('<h2 id="backups">Backups</h2>' + backups)
+    backups, full_targets = _backup_list(config, identity, secret)
+    if backups:
+        expanded = " open" if full_targets else ""
+        sections.append(
+            f'<details id="backups"{expanded}><summary><h2 style="display:inline">Backups</h2></summary>{backups}</details>'
+        )
+        for target, anchor in full_targets:
+            attention.append(f'<a href="#{anchor}">Backup limit reached for <code>{html.escape(target)}</code></a>')
     rows = "".join(f"<tr><td>{item}</td></tr>" for item in attention)
     if not rows:
         rows = "<tr><td>No issues found in the checks shown below.</td></tr>"
@@ -5605,6 +5611,7 @@ def _publish_host_file(action, host_id, environ, body, config, identity):
     return Response("303 See Other", (("Location", location), ("Cache-Control", "no-store")), b"")
 
 
+BACKUP_LIMIT = 10
 BACKUP_TYPES = {
     "boot": ("apply", "host-publications.lock"),
     "kickstart": ("apply", "host-publications.lock"),
@@ -5633,7 +5640,7 @@ def _backup_prefix(config, kind, target):
 def _check_backup_capacity(config, kind, target):
     prefix = _backup_prefix(config, kind, target)
     with os.scandir(config.backup_dir) as entries:
-        if sum(entry.name.startswith(prefix) for entry in entries) >= 10:
+        if sum(entry.name.startswith(prefix) for entry in entries) >= BACKUP_LIMIT:
             raise BackupLimit(kind, target)
     return prefix
 
@@ -5717,14 +5724,15 @@ def _backup_delete_token(config, identity, secret, kind, target, entries):
 
 def _backup_list(config, identity, secret, scope=None):
     if not any(capability in identity.capabilities for capability, _ in BACKUP_TYPES.values()):
-        return ""
+        return "", []
     try:
         groups = _backup_groups(config, identity, scope)
     except (CatalogError, OSError):
-        return "<p>Managed backups could not be listed.</p>"
+        return "<p>Managed backups could not be listed.</p>", []
     if not groups:
-        return "<p>No managed backups were found.</p>"
+        return "<p>No managed backups were found.</p>", []
     sections = []
+    full_targets = []
     for (kind, target), entries in sorted(groups.items()):
         rows = []
         for name, (timestamp, _) in sorted(entries.items(), key=lambda item: item[1][0], reverse=True):
@@ -5743,14 +5751,22 @@ def _backup_list(config, identity, secret, scope=None):
                 f'<input type="hidden" name="csrf" value="{token}">{listing}'
                 '<button type="submit">Delete selected backups</button></form>'
             )
-        expanded = " open" if scope or len(entries) >= 10 else ""
-        sections.append(f'<details{expanded}><summary><code>{html.escape(target)}</code> ({len(entries)})</summary>{listing}</details>')
-    return "".join(sections)
+        full = len(entries) >= BACKUP_LIMIT
+        anchor = f"backups-{kind}-{_host_catalog_revision(os.fsencode(target))}"
+        if full:
+            full_targets.append((target, anchor))
+        expanded = " open" if scope or full else ""
+        sections.append(
+            f'<details id="{anchor}"{expanded}><summary><code>{html.escape(target)}</code>'
+            f' ({len(entries)})</summary>{listing}</details>'
+        )
+    return "".join(sections), full_targets
 
 
 def _backup_limit_page(page, config, identity, secret, error):
+    backups, _ = _backup_list(config, identity, secret, (error.kind, error.target))
     return page(f'<p role="alert">{html.escape(str(error))}</p>'
-                + _backup_list(config, identity, secret, (error.kind, error.target))
+                + backups
                 + '<p><a href="?action=operations#backups">View all backups</a></p>', "409 Conflict")
 
 

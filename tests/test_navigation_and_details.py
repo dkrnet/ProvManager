@@ -1593,6 +1593,7 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert (backup / "previous.yml").read_bytes() == original
     assert audit.read_bytes().count(b'"action": "inventory_publish_submit"') == 4
 
+    assert b'<details id="backups"><summary>' in request("operations").body
     for _ in range(9):
         provmanager._backup_published_file(config, "inventory", str(target), original,
                                           target.read_bytes(), None, admin.username)
@@ -1603,7 +1604,11 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     assert b"ten-backup limit" in rejected.body
     assert str(backup / "previous.yml").encode() in rejected.body
     operations = request("operations").body
-    assert b'<h2 id="backups">Backups</h2>' in operations
+    assert b'<details id="backups" open><summary>' in operations
+    attention = operations.split(b'id="needs-attention"', 1)[1].split(b"</table>", 1)[0]
+    alert = re.search(rb'href="#(backups-inventory-[0-9a-f]+)">Backup limit reached for <code>'
+                      + re.escape(str(target).encode()) + rb"</code>", attention)
+    assert alert and b'<details id="' + alert[1] + b'" open>' in operations
     assert str(backup / "previous.yml").encode() in operations
     token = re.search(rb'action="\?action=backup_delete".*?name="csrf" value="([0-9a-f]+)"', rejected.body)[1].decode()
     fields = {"kind": "inventory", "target": str(target), "csrf": token, "backup": backup.name}
@@ -1621,6 +1626,9 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
     pending.unlink()
     assert request("backup_delete", "POST", urlencode(fields).encode()).status == "200 OK"
     assert not backup.exists() and len(list(backups.glob("inventory-*"))) == 9
+    after_deletion = request("operations").body
+    assert b'<details id="backups"><summary>' in after_deletion
+    assert b"Backup limit reached" not in after_deletion
     assert target.read_bytes() == inventory_before
     assert b'"action": "backup_delete"' in audit.read_bytes()
     assert request("inventory_publish_submit", "POST", confirmation()).status.startswith("303")

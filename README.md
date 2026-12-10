@@ -368,7 +368,9 @@ Publishing writes the inventory file and records the operation in the audit log.
 ### Manage backups
 
 Open **Operations → Backups** to see the full paths of managed backups,
-grouped by target. Check the backups you want to remove and select
+grouped by target. The section opens automatically when a target is full,
+and **Needs attention** links to each full target. Check the backups you
+want to remove and select
 **Delete selected backups**. You need the permission used to create those
 backups. Deleting a backup removes its saved copy and manifest. The
 operation can be retried after freeing space.
