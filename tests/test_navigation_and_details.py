@@ -583,6 +583,43 @@ def test_operations_dashboard_reports_readiness_and_respects_permissions(tmp_pat
     assert b"Host readiness is unavailable" in unavailable and b"Total hosts" not in unavailable
 
 
+def test_operations_alerts_when_dhcp_include_is_newer_than_running_service(tmp_path, monkeypatch):
+    include = tmp_path / "reservations.conf"
+    include.write_text("# published")
+    now = 1796904000
+    provmanager.os.utime(include, ns=((now + 1) * 10**9,) * 2)
+    config = replace(_config(tmp_path), dhcp_hosts_file=str(include), dhcp_systemctl_file="/test/systemctl")
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    started = provmanager.datetime.fromtimestamp(now, provmanager.timezone.utc)
+    output = (f"LoadState=loaded\nActiveState=active\nMainPID=123\n"
+              f"ExecMainStartTimestamp={started:%a %Y-%m-%d %H:%M:%S}.000000 UTC\n")
+    commands = []
+
+    def show(command, **kwargs):
+        commands.append(command)
+        assert kwargs["timeout"] == 2
+        return provmanager.subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setattr(provmanager.subprocess, "run", show)
+    page = _dispatch("action=operations", admin, config).body
+    attention = page.split(b'id="needs-attention"', 1)[1].split(b"</table>", 1)[0]
+    assert b'href="#dhcp-service-status">DHCP restart needed</a>' in attention
+    assert b"Restart DHCP manually." in page
+    assert commands == [[
+        "/test/systemctl", "--system", "--no-pager", "--timestamp=us+utc", "show",
+        "--property=LoadState,ActiveState,MainPID,ExecMainStartTimestamp", "--", "dhcpd.service",
+    ]]
+    provmanager.os.utime(include, ns=(now * 10**9,) * 2)
+    assert b"DHCP restart needed" not in _dispatch("action=operations", admin, config).body
+    output = output.replace("ActiveState=active", "ActiveState=inactive")
+    stopped = _dispatch("action=operations", admin, config).body
+    assert b"The DHCP service is not running." in stopped and b"DHCP restart needed" not in stopped
+    count = len(commands)
+    _dispatch("action=operations", admin, replace(config, dhcp_systemctl_file=""))
+    assert len(commands) == count
+    assert include.read_text() == "# published"
+
+
 def test_dhcp_preview_uses_provisioning_nic_and_leaves_target_untouched(tmp_path: Path, monkeypatch) -> None:
     target = tmp_path / "dhcpd.conf"
     target.write_text("# deployed\n", encoding="utf-8")

@@ -59,6 +59,8 @@ The following names define the application's configuration and defaults. Constan
 | `DHCP_CONFIG_FILE` | `/etc/dhcp/dhcpd.conf` | Main DHCP configuration, with an administrator-managed include |
 | `DHCP_HOSTS_FILE` | `/etc/dhcp/provmanager-hosts.conf` | Separate target for generated host reservations |
 | `DHCP_VALIDATOR_FILE` | empty | Absolute path to the ISC DHCP executable used for configuration testing |
+| `DHCP_SYSTEMCTL_FILE` | empty | Optional absolute path to systemctl for the read-only service status check |
+| `DHCP_SERVICE_UNIT` | `dhcpd.service` | Local systemd service unit for the DHCP status check |
 | `PUBLISH_VERBOSE` | `False` | Show file-save diagnostics to authorized users and retain rejected DHCP candidates for troubleshooting |
 | `ENABLE_DHCP_APPLY` | `False` | Allow direct, confirmed installation of the managed DHCP reservations include |
 | `KICKSTART_ROOT` | `/data/provisioning/kickstart/` | Published Kickstart files |
@@ -486,7 +488,7 @@ All pages described below shall share the presentation, authorization, error, ca
 ## Apply Generated Configuration — `action=apply` / `action=apply_submit`
 
 
-The direct DHCP apply contract extends the read-only initial milestone. It uses `ENABLE_DHCP_APPLY` and the CGI account's filesystem permissions to replace the existing, dedicated `DHCP_HOSTS_FILE`. Preview the exact replacement and confirm by POST. Recompute the reservations on submit and reject changes to the proposed output or current include since confirmation. Validate changed reservations with the configured ISC DHCP executable in configuration test mode against a temporary copy of the main configuration that references the proposed include. Require exactly one standalone include line for the managed file. A failed, unavailable, or timed-out check shall prevent backup and replacement. After a successful check, save a backup under `LOCK_DIR` before replacing the include atomically. This flow has no staged revision. Service reload is manual.
+The direct DHCP apply contract extends the read-only initial milestone. It uses `ENABLE_DHCP_APPLY` and the CGI account's filesystem permissions to replace the existing, dedicated `DHCP_HOSTS_FILE`. Preview the exact replacement and confirm by POST. Recompute the reservations on submit and reject changes to the proposed output or current include since confirmation. Validate changed reservations with the configured ISC DHCP executable in configuration test mode against a temporary copy of the main configuration that references the proposed include. Require exactly one standalone include line for the managed file. A failed, unavailable, or timed-out check shall prevent backup and replacement. After a successful check, save a backup under `LOCK_DIR` before replacing the include atomically. This flow has no staged revision. Service reload is manual. When `DHCP_SYSTEMCTL_FILE` is configured, Operations shall show DHCP restart needed if the managed include modification time is newer than the running service start time. The check is read-only and cannot restart or reload the service.
 
 The following requirements govern snapshot Apply and direct DHCP Apply.
 - Apply shall require provisioning-admin/admin permission and `ENABLE_SERVICE_RELOAD=True` if it entails service reload/restart. File installation without service reload still requires the appropriate explicit capability and confirmation.

@@ -215,6 +215,8 @@ class Config:
     dhcp_config_file: str = "/etc/dhcp/dhcpd.conf"
     dhcp_hosts_file: str = "/etc/dhcp/provmanager-hosts.conf"
     dhcp_validator_file: str = ""
+    dhcp_systemctl_file: str = ""
+    dhcp_service_unit: str = "dhcpd.service"
     publish_verbose: bool = False
     kickstart_root: str = "/data/provisioning/kickstart/"
     templates_root: str = "/data/provisioning/templates/"
@@ -2205,6 +2207,11 @@ def _operations_dashboard(config: Config, identity: Identity, secret="") -> str:
                 ' <small class="summary-text">(DHCP status reflects the include file on disk. Service reload is manual.)</small>'
                 if label == "DHCP reservations" else ""
             )
+            if label == "DHCP reservations" and config.dhcp_systemctl_file:
+                restart_needed, service_detail = _dhcp_restart_status(config)
+                if restart_needed:
+                    attention.append('<a href="#dhcp-service-status">DHCP restart needed</a>')
+                detail += f'<br><small id="dhcp-service-status">{html.escape(service_detail)}</small>'
             shared.append((label, f"<strong>{status}</strong>{note}{detail}"))
         shared_table = _operations_summary_table("Shared Configurations", shared)
         if config.enable_dhcp_apply:
@@ -2673,6 +2680,8 @@ def _settings_page(config: Config, identity: Identity, overridden: Optional[Froz
         "boot_output_subdir": "Relative directory for published GRUB configurations under TFTP_ROOT. Blank uses TFTP_ROOT.",
         "boot_retrieval_subdir": "TFTP client directory for host GRUB files. Blank follows BOOT_OUTPUT_SUBDIR.",
         "dhcp_config_file": "Administrator-managed ISC DHCP configuration.",
+        "dhcp_systemctl_file": "Optional absolute systemctl path for read-only DHCP service status.",
+        "dhcp_service_unit": "Local systemd service unit to check for a DHCP restart.",
         "dhcp_hosts_file": "Managed include for DHCP reservations.",
         "dhcp_validator_file": "ISC DHCP executable for checking candidate configurations.",
         "kickstart_root": "Published Kickstart files.",
@@ -4012,6 +4021,46 @@ def _dhcp_status(config, catalogs, findings):
     except OSError:
         status, explanation = "Unable to check", "The managed include could not be read."
     return status, explanation
+
+
+def _dhcp_restart_status(config):
+    unavailable = (False, "DHCP service restart status could not be determined.")
+    if not os.path.isabs(config.dhcp_systemctl_file) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.@-]*\.service", config.dhcp_service_unit
+    ):
+        return unavailable
+    try:
+        target = _dhcp_include_target(config)
+        result = subprocess.run(
+            [config.dhcp_systemctl_file, "--system", "--no-pager", "--timestamp=us+utc", "show",
+             "--property=LoadState,ActiveState,MainPID,ExecMainStartTimestamp", "--", config.dhcp_service_unit],
+            env={"LC_ALL": "C", "TZ": "UTC"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=2, encoding="ascii", errors="replace",
+        )
+        if result.returncode:
+            return unavailable
+        properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if properties.get("LoadState") != "loaded":
+            return unavailable
+        if properties.get("ActiveState") in ("inactive", "failed"):
+            return False, "The DHCP service is not running."
+        if properties.get("ActiveState") != "active" or not re.fullmatch(r"[1-9][0-9]*", properties.get("MainPID", "")):
+            return unavailable
+        timestamp = properties.get("ExecMainStartTimestamp", "")
+        match = re.fullmatch(r"[A-Za-z]{3} (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}) UTC", timestamp)
+        if not match:
+            return unavailable
+        started = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+        elapsed = started - datetime(1970, 1, 1, tzinfo=timezone.utc)
+        started_us = (elapsed.days * 86400 + elapsed.seconds) * 1000000 + elapsed.microseconds
+        metadata = os.stat(target, follow_symlinks=False)
+        if not stat.S_ISREG(metadata.st_mode):
+            return unavailable
+    except (CatalogError, OSError, ValueError, subprocess.TimeoutExpired):
+        return unavailable
+    if metadata.st_mtime_ns // 1000 > started_us:
+        return True, "The include file is newer than the running DHCP service. Restart DHCP manually."
+    return False, "The running DHCP service started after or at the last include file update."
 
 
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:

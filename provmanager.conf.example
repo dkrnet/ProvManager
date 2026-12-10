@@ -19,6 +19,9 @@ DHCP_CONFIG_FILE=/etc/dhcp/dhcpd.conf
 DHCP_HOSTS_FILE=/etc/dhcp/provmanager-hosts.conf
 # Required for direct DHCP Apply. Set the absolute path to ISC dhcpd.
 DHCP_VALIDATOR_FILE=
+# Optional read-only DHCP service check. Set the absolute path to systemctl to enable it.
+DHCP_SYSTEMCTL_FILE=
+DHCP_SERVICE_UNIT=dhcpd.service
 # Show file-save diagnostics and retain rejected DHCP configurations for troubleshooting.
 PUBLISH_VERBOSE=false
 KICKSTART_ROOT=/data/provisioning/kickstart/

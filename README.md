@@ -331,7 +331,12 @@ Hosts recorded in execution states appear in a separate note when present.
 With Apply permission, **Shared Configurations** compares DHCP reservations and the
 full Ansible inventory on disk with the output ProvManager would publish.
 Each reports **Current**, **Update required**, or **Unable to check**. Reload
-the DHCP service manually after changing reservations.
+the DHCP service manually after changing reservations. To enable restart
+detection on a systemd host, set `DHCP_SYSTEMCTL_FILE=/usr/bin/systemctl`
+(adjust to the local absolute path). Set `DHCP_SERVICE_UNIT` if the unit is
+named differently from `dhcpd.service`. Operations shows **DHCP restart
+needed** when the include file is newer than the running service. This check
+reads service state and leaves restarts manual.
 
 **Recent snapshot activity** shows the last five successful restores and
 flags interrupted snapshot applies.
