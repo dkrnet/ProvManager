@@ -1639,6 +1639,77 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
 
 
 
+@pytest.mark.parametrize("kind", ["kickstart", "boot"])
+def test_republish_template_reviews_one_file_and_updates_all_existing_hosts(tmp_path, monkeypatch, kind):
+    config = replace(_config(tmp_path), lock_dir=str(tmp_path / "locks"), backup_dir=str(tmp_path / "backups"),
+                     audit_log_file=str(tmp_path / "audit.log"), tftp_root=str(tmp_path / "efi"),
+                     enable_boot_publish=True, enable_kickstart_publish=True, kickstart_root=str(tmp_path / "kickstart"))
+    for directory in (config.lock_dir, config.backup_dir, config.tftp_root, config.kickstart_root):
+        Path(directory).mkdir()
+    Path(config.audit_log_file).touch()
+    source = Path(config.templates_root) / "shared.txt"
+    source.write_text("# updated {{ hostname }}\n")
+    template = {"id": "shared", "name": "Common template", "template_type": kind, "content_path": str(source),
+                "optional_variables": ["hostname"]}
+    hosts = [
+        {"id": key, "hostname": f"{key}.example", "provisioning_state": "ready",
+         f"{kind}_template_id": "shared", "installer_id": "i", "provisioning_interface": "eth0",
+         "interfaces": {"eth0": {"mac_address": f"02:00:00:00:00:0{index}"}}}
+        for index, key in enumerate(("alpha", "beta", "new"), 1)
+    ]
+    catalogs = {"hosts": hosts, "templates": [template], "roles": [], "networks": [],
+                "installers": [{"id": "i", "kickstart_path": "https://example.test/ks/{{ short_hostname }}.cfg"}]}
+    monkeypatch.setattr(provmanager, "_validated_catalog_snapshot", lambda active: (catalogs, []))
+    admin = Identity("admin", "Admin", frozenset(), ROLE_CAPABILITIES["provisioning_admin"])
+    viewer = replace(admin, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+
+    def request(query, data=None, identity=admin):
+        return dispatch({"QUERY_STRING": query, "REMOTE_USER": identity.username,
+                         "REQUEST_METHOD": "POST" if data is not None else "GET",
+                         "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                         "PROVMANAGER_CSRF_SECRET": "test-secret" * 4},
+                        urlencode(data or {}).encode(), config, lambda *_: identity)
+
+    target_for = provmanager._boot_publish_target if kind == "boot" else provmanager._kickstart_publish_target
+    targets = [Path(target_for(host, config)) for host in hosts]
+    for path in targets[:2]:
+        path.write_bytes(b"# old output\n")
+    review = "action=template_republish&id=shared"
+    submit = "action=template_republish_submit&id=shared"
+    assert request(review, identity=viewer).status == "403 Forbidden"
+    assert request(submit).status == "405 Method Not Allowed"
+    assert b"Republish host files</a>" in request("action=template_view&id=shared").body
+    page = request(review + "&host_id=beta")
+    assert b"<pre># updated beta.example\n</pre>" in page.body
+    assert b"<pre># updated alpha.example" not in page.body
+    assert b"alpha.example</a>" in page.body and b"new.example</a>" not in page.body
+    assert b"Republish 2 host files" in page.body
+    assert all(path.read_bytes() == b"# old output\n" for path in targets[:2])
+    fields = {"csrf": re.search(rb'name="csrf" value="([0-9a-f]+)"', page.body)[1].decode()}
+    source.write_text("# changed after review\n")
+    assert request(submit, fields).status == "409 Conflict"
+    source.write_text("# updated {{ hostname }}\n")
+    install = provmanager._install_managed_file
+    with monkeypatch.context() as patch:
+        def fail_second(target, label, metadata, content, mode):
+            if target == str(targets[1]) and content.startswith(b"# updated"):
+                raise OSError(EACCES, "Permission denied", target)
+            return install(target, label, metadata, content, mode)
+
+        patch.setattr(provmanager, "_install_managed_file", fail_second)
+        failed = request(submit, fields)
+        assert failed.status == "500 Internal Server Error"
+        assert b"All attempted file changes were rolled back" in failed.body
+    assert all(path.read_bytes() == b"# old output\n" for path in targets[:2])
+    assert not list(Path(config.lock_dir).glob("published-*.json"))
+    result = request(submit, fields)
+    assert result.status == "200 OK" and b"Republished 2 host files" in result.body
+    assert [path.read_bytes() for path in targets[:2]] == [b"# updated alpha.example\n", b"# updated beta.example\n"]
+    assert not targets[2].exists()
+    assert len(list(Path(config.lock_dir).glob(f"published-{kind}-*.json"))) == 2
+    assert b"All published files are current." in request(review).body
+
+
 def test_inventory_preview_filters_hosts_and_keeps_output_untouched(tmp_path: Path, monkeypatch) -> None:
     config = replace(_config(tmp_path), inventory_output_file=str(tmp_path / "inventory.yml"))
     Path(config.hosts_file).write_text(

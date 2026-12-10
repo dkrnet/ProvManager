@@ -345,6 +345,18 @@ Use the publishing review links on Operations or the host detail page to
 publish output from the current settings and templates. A snapshot restore
 preview compares against the saved snapshot.
 
+To update several hosts after editing a Kickstart or UEFI boot template,
+open its details and select **Republish host files**. Review the affected
+hosts and use **Preview host** to inspect one rendered file. Confirm to
+update all existing publications that need changes. Disabled hosts and
+hosts outside Ready or Staged are skipped. Use the host’s publishing
+review for a first publication.
+
+If a template republish is interrupted, Operations links to the recovery
+notice. Review `template-republish-pending.json` in `LOCK_DIR` to identify
+the affected files and backups. Reconcile them before archiving the
+recovery record and retrying.
+
 Publication records are private JSON files under `LOCK_DIR`. When a file
 already matches the proposed output, confirming the publishing review
 records it without rewriting it. If a hostname or MAC change gives the file a new path, publishing
