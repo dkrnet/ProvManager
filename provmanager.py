@@ -2451,8 +2451,14 @@ def _page_number(raw_value: str, page_count: int) -> int:
     return min(max(requested, 1), max(page_count, 1))
 
 
-def _matching_count(count: int, label: str, pagination: str = "") -> str:
-    return f'<div class="list-summary"><span>{count} matching {label}</span>{pagination}</div>'
+def _list_summary(message: str, pagination: str = "") -> str:
+    return f'<div class="list-summary"><span>{message}</span>{pagination}</div>'
+
+
+def _pagination_summary(total: int, start: int, size: int, pagination: str) -> str:
+    first = start + 1 if total else 0
+    last = min(start + size, total)
+    return _list_summary(f"Showing {first} to {last} of {total} matches.", pagination)
 
 
 def _pagination_controls(action, page, page_count, filters, *, page_key="page"):
@@ -2678,7 +2684,7 @@ def _audit_page(config, params):
     notice = f'<p>{skipped} unreadable or unsupported log entries were skipped.</p>' if skipped else ""
     if auth_unavailable:
         notice += "<p>The authentication audit log could not be read.</p>"
-    result = _matching_count(len(matches), "audit event(s)", pagination)
+    result = _pagination_summary(len(matches), (page - 1) * size, size, pagination)
     return (
         "".join(controls) + notice + result
         + f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>' + pagination,
@@ -3495,7 +3501,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
             action, page, page_count, {"sort": selected_sort, "direction": direction, **filters, **other_page},
             page_key=page_key,
         )
-        summary = _matching_count(len(items), "record(s)", page_controls)
+        summary = _pagination_summary(len(items), start, config.list_page_size, page_controls)
         footer = page_controls
         if can_add_record and not retired_table and action in CATALOG_ADD_LINKS:
             create_action, label = CATALOG_ADD_LINKS[action]
@@ -3806,7 +3812,7 @@ def _findings_table(findings: List[Finding], params: Mapping[str, List[str]], ca
     if not rows:
         rows = '<tr><td colspan="3">No validation findings match the selected filters.</td></tr>'
     return '<p>Read-only validation; no files were changed.</p>{}{}{}<table><thead><tr><th scope="col">Severity</th><th scope="col">Resource</th><th scope="col">Finding</th></tr></thead><tbody>{}</tbody></table>'.format(
-        summary, controls, _matching_count(len(filtered), "finding(s)"), rows
+        summary, controls, _list_summary(f"{len(filtered)} matching finding(s)"), rows
     )
 
 
