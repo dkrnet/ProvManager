@@ -808,6 +808,12 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     unchanged = request("apply")
     assert b"already matches the proposed reservations" in unchanged.body
     assert b'action="?action=apply_submit"' not in unchanged.body
+    assert b"fixed-address 192.0.2.11;" in unchanged.body
+    assert b'href="?action=apply">Review DHCP reservations</a>' in dashboard
+    assert b'href="?action=dhcp_preview">Preview DHCP reservations</a>' not in dashboard
+    assert b'href="?action=hosts">Cancel</a>' in request("apply&from=hosts").body
+    assert b'href="?action=host_view&amp;id=host&amp;result=dhcp_update">Cancel</a>' in request("apply&return_host=host").body
+    assert b'href="?action=operations">Cancel</a>' in request("apply&from=https://example.test").body
     assert list(tmp_path.glob("dhcp-reservations-*.bak")) == [backup]
     interface["ipv4_address"] = "192.0.2.12"
     assert b"<strong>Update required</strong>" in request("operations").body
@@ -1671,8 +1677,13 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
 
     assert request("inventory_publish", identity=viewer).status.startswith("403")
     assert request("inventory_publish_submit").status.startswith("405")
-    assert b"Review full inventory for publishing" in request("preview").body
+    assert b'action=inventory_publish' not in request("preview").body
+    roles_review = request("inventory_publish&from=roles").body
+    assert b'href="?action=roles">Cancel</a>' in roles_review
+    assert b'name="csrf"' in roles_review
     dashboard = request("operations").body
+    assert b'href="?action=inventory_publish">Review Ansible inventory</a>' in dashboard
+    assert b'href="?action=preview">Preview Ansible inventory</a>' not in dashboard
     assert b"<strong>Unable to check</strong><br><small>The published inventory is missing." in dashboard
     reviewed = confirmation()
     assert not target.exists()

@@ -483,6 +483,7 @@ All pages described below shall share the presentation, authorization, error, ca
 - Sensitive data shall never be exposed to unauthorized viewers or included in browser previews.
 - The output shall be validated as YAML and written atomically; avoid unsafe string concatenation and quoting errors.
 - The inventory target shall be `INVENTORY_OUTPUT_FILE` when explicitly applied, not when merely previewed.
+- Operations shall offer one link per shared configuration. For users with Apply permission and publishing enabled, the review page shall show the proposed output, offer Apply only when the on-disk configuration differs, and return Cancel to the originating page. Preserve a read-only preview for users without Apply permission.
 - Direct inventory publishing shall require Apply permission and a confirmed POST. Review the complete inventory, independent of preview filters. Reject blocking findings on eligible hosts, sensitive inventory variables, unsafe target paths, and changes to the reviewed output or target revision. Atomically replace the target after backing up any previous version. Record the operation in the audit log.
 - Ansible roles shall not execute merely because an inventory was generated.
 
