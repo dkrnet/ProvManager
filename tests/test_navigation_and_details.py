@@ -184,6 +184,30 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert log.read_bytes() == original
 
 
+def test_apache_authentication_events_are_visible_only_to_auditors(tmp_path):
+    audit = tmp_path / "audit.log"
+    audit.touch()
+    auth = tmp_path / "auth-audit.log"
+    auth.write_bytes(
+        b"logon 1796904000 302 alice@example.test\n"
+        b"logoff 1796904060 307 alice@example.test\n"
+        b"logon 1796904001 401 denied\n"
+        b"logoff 1796904061 307 -\n"
+    )
+    config = replace(_config(tmp_path), audit_log_file=str(audit), auth_audit_log_file=str(auth))
+    auditor = Identity("auditor", "Auditor", frozenset(), ROLE_CAPABILITIES["application_auditor"])
+    viewer = replace(auditor, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
+    assert _dispatch("action=audit", viewer, config).status == "403 Forbidden"
+    page = _dispatch("action=audit", auditor, config).body
+    assert b"2 matching audit event(s)" in page
+    assert b"Account alice@example.test" in page
+    assert page.index(b"<td>logoff</td>") < page.index(b"<td>logon</td>")
+    assert b">denied</td>" not in page
+    assert b"1 matching audit event(s)" in _dispatch("action=audit&event=logon", auditor, config).body
+    auth.unlink()
+    assert b"The authentication audit log could not be read." in _dispatch("action=audit", auditor, config).body
+
+
 def test_audit_collapses_only_equivalent_prepared_and_saved_records(tmp_path):
     config = _config(tmp_path)
     base = {"timestamp": "2026-11-30T15:30:00Z", "actor": "admin", "action": "host_update",

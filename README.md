@@ -423,7 +423,15 @@ Keep DHCP reload manual.
 
 Application Admins and Application Auditors can open **Audit Log** to see
 events newest first. Filter by UTC dates, actor, action, resource, or
-outcome. The CGI account needs read permission on `AUDIT_LOG_FILE` for this
+outcome. To include successful logons and explicit logoffs, use the
+`GlobalLog` lines and authenticated logout handler from the Apache example.
+Set `AUTH_AUDIT_LOG_FILE=/var/log/provmanager/auth-audit.log` and grant the
+CGI account read access to that file, including under SELinux. Use the same
+readable audit context documented under First-run setup. Apache owns and
+writes this separate log. Check the Apache configuration and reload it to
+activate the changes.
+
+The CGI account needs read permission on `AUDIT_LOG_FILE` for this
 page. Rotate the log as part of regular administration.
 
 ### View effective settings
