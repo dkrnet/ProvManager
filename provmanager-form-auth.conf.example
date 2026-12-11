@@ -139,6 +139,6 @@
 </Location>
 
 # Server-level audit logs. Match the exact authentication handler paths.
-# Log only the event type, Unix timestamp, response status, and username.
-GlobalLog "/var/log/provmanager/auth-audit.log" "logon %{sec}t %>s %u" "expr=%{REQUEST_METHOD} == 'POST' && %{REQUEST_URI} == '/provmanager-login'"
-GlobalLog "/var/log/provmanager/auth-audit.log" "logoff %{sec}t %>s %u" "expr=%{REQUEST_URI} == '/provmanager-logout'"
+# Record the original authentication status and username, even after an error page redirect.
+GlobalLog "/var/log/provmanager/auth-audit.log" "logon %{sec}t %<s %<u" "expr=%{REQUEST_METHOD} == 'POST' && %{REQUEST_URI} == '/provmanager-login'"
+GlobalLog "/var/log/provmanager/auth-audit.log" "logoff %{sec}t %<s %<u" "expr=%{REQUEST_URI} == '/provmanager-logout'"

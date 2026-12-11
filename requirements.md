@@ -524,7 +524,7 @@ Controlled Ansible execution, including job review, submission, worker integrati
 
 ## Audit Log — `action=audit`
 
-- Only Application Admin and Application Auditor may browse the audit log. Display successful logons and explicit logoffs from the configured HTTP-server audit log alongside application events. Public support page requests do not create authentication events.
+- Only Application Admin and Application Auditor may browse the audit log. Display successful and denied logons and explicit logoffs from the configured HTTP-server audit log alongside application events. Public support page requests do not create authentication events.
 - Display timestamp, actor, action, resource type/ID, outcome, and a concise sanitized description; allow filters for date, actor, action, resource, and success/failure.
 - Show newest first, with pagination and read-only detail views where appropriate.
 - The log shall be append-only under normal application operations, with timestamps in UTC and sufficient record identity to correlate a change to a user.

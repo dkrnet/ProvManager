@@ -301,6 +301,7 @@ def _host_edit_token(secret: str, actor: str, record_id: str, revision: str, act
 
 AUDIT_ACTIONS = {
     "logon": ("Account", "Signed in"),
+    "logon_denied": ("Attempted account", "Sign-in denied"),
     "logoff": ("Account", "Signed out"),
     "network_change": ("Network", "Network catalog change"),
     **{action: (label, f"{label} {operation}")
@@ -2526,7 +2527,11 @@ def _authentication_audit_record(line):
     if not match:
         return None
     action, seconds, status, user = match.groups()
-    if (action == b"logon" and status not in (b"200", b"302")) or (action == b"logoff" and status != b"307"):
+    if action == b"logon" and status in (b"401", b"403"):
+        event, outcome = "logon_denied", "denied"
+    elif (action, status) in ((b"logon", b"302"), (b"logoff", b"307")):
+        event, outcome = action.decode("ascii"), "saved"
+    else:
         return None
     try:
         actor = user.decode("utf-8")
@@ -2535,7 +2540,7 @@ def _authentication_audit_record(line):
         return None
     if actor == "-" or not actor.isprintable():
         return None
-    return timestamp, actor, action.decode("ascii"), "saved", [actor], None, None
+    return timestamp, actor, event, outcome, [actor], None, None
 
 
 def _audit_records(path, parser):

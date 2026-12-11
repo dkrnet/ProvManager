@@ -191,7 +191,8 @@ def test_apache_authentication_events_are_visible_only_to_auditors(tmp_path):
     auth.write_bytes(
         b"logon 1796904000 302 alice@example.test\n"
         b"logoff 1796904060 307 alice@example.test\n"
-        b"logon 1796904001 401 denied\n"
+        b"logon 1796904001 401 rejected-user\n"
+        b"logon 1796904002 200 error-page-user\n"
         b"logoff 1796904061 307 -\n"
     )
     config = replace(_config(tmp_path), audit_log_file=str(audit), auth_audit_log_file=str(auth))
@@ -199,10 +200,14 @@ def test_apache_authentication_events_are_visible_only_to_auditors(tmp_path):
     viewer = replace(auditor, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
     assert _dispatch("action=audit", viewer, config).status == "403 Forbidden"
     page = _dispatch("action=audit", auditor, config).body
-    assert b"2 matching audit event(s)" in page
+    assert b"3 matching audit event(s)" in page
     assert b"Account alice@example.test" in page
     assert page.index(b"<td>logoff</td>") < page.index(b"<td>logon</td>")
-    assert b">denied</td>" not in page
+    assert b"Attempted account rejected-user" in page
+    assert b"Sign-in denied" in page
+    assert b"error-page-user" not in page
+    denied = _dispatch("action=audit&event=logon_denied&outcome=denied", auditor, config).body
+    assert b"1 matching audit event(s)" in denied and b"<td>Denied</td>" in denied
     assert b"1 matching audit event(s)" in _dispatch("action=audit&event=logon", auditor, config).body
     auth.unlink()
     assert b"The authentication audit log could not be read." in _dispatch("action=audit", auditor, config).body

@@ -423,7 +423,7 @@ Keep DHCP reload manual.
 
 Application Admins and Application Auditors can open **Audit Log** to see
 events newest first. Filter by UTC dates, actor, action, resource, or
-outcome. To include successful logons and explicit logoffs, use the
+outcome. To include successful and denied logons and explicit logoffs, use the
 `GlobalLog` lines and authenticated logout handler from the Apache example.
 Set `AUTH_AUDIT_LOG_FILE=/var/log/provmanager/auth-audit.log` and grant the
 CGI account read access to that file, including under SELinux. Use the same
