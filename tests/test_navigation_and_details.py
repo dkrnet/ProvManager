@@ -189,9 +189,10 @@ def test_apache_authentication_events_are_visible_only_to_auditors(tmp_path):
     audit.touch()
     auth = tmp_path / "auth-audit.log"
     auth.write_bytes(
-        b"logon 1796904000 302 alice@example.test\n"
+        b"logon_result 1796904000 302 alice@example.test\n"
         b"logoff 1796904060 307 alice@example.test\n"
-        b"logon 1796904001 401 rejected-user\n"
+        b"logon_denied 1796904001 302 rejected-user\n"
+        b"logon 1796904002 302 ambiguous-old-user\n"
         b"logon 1796904002 200 error-page-user\n"
         b"logoff 1796904061 307 -\n"
     )
@@ -205,7 +206,7 @@ def test_apache_authentication_events_are_visible_only_to_auditors(tmp_path):
     assert page.index(b"<td>logoff</td>") < page.index(b"<td>logon</td>")
     assert b"Attempted account rejected-user" in page
     assert b"Sign-in denied" in page
-    assert b"error-page-user" not in page
+    assert b"error-page-user" not in page and b"ambiguous-old-user" not in page
     denied = _dispatch("action=audit&event=logon_denied&outcome=denied", auditor, config).body
     assert b"1 matching audit event(s)" in denied and b"<td>Denied</td>" in denied
     assert b"1 matching audit event(s)" in _dispatch("action=audit&event=logon", auditor, config).body

@@ -64,6 +64,7 @@
     AuthFormLocation httpd_location
 
     AuthFormLoginSuccessLocation /cgi-bin/provmanager.cgi
+    AuthFormLoginRequiredLocation /cgi-bin/provmanager.cgi?action=login_failed
     ErrorDocument 401 /cgi-bin/provmanager.cgi?action=login_failed
 
     Require valid-user
@@ -140,5 +141,6 @@
 
 # Server-level audit logs. Match the exact authentication handler paths.
 # Record the original authentication status and username, even after an error page redirect.
-GlobalLog "/var/log/provmanager/auth-audit.log" "logon %{sec}t %<s %<u" "expr=%{REQUEST_METHOD} == 'POST' && %{REQUEST_URI} == '/provmanager-login'"
+GlobalLog "/var/log/provmanager/auth-audit.log" "logon_denied %{sec}t %<s %<u" "expr=%{REQUEST_METHOD} == 'POST' && %{REQUEST_URI} == '/provmanager-login' && resp('Location') =~ m#/cgi-bin/provmanager[.]cgi[?]action=login_failed$#"
+GlobalLog "/var/log/provmanager/auth-audit.log" "logon_result %{sec}t %<s %<u" "expr=%{REQUEST_METHOD} == 'POST' && %{REQUEST_URI} == '/provmanager-login' && resp('Location') !~ m#/cgi-bin/provmanager[.]cgi[?]action=login_failed$#"
 GlobalLog "/var/log/provmanager/auth-audit.log" "logoff %{sec}t %<s %<u" "expr=%{REQUEST_URI} == '/provmanager-logout'"

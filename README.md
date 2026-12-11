@@ -429,7 +429,9 @@ Set `AUTH_AUDIT_LOG_FILE=/var/log/provmanager/auth-audit.log` and grant the
 CGI account read access to that file, including under SELinux. Use the same
 readable audit context documented under First-run setup. Apache owns and
 writes this separate log. Check the Apache configuration and reload it to
-activate the changes.
+activate the changes. The Apache example records the sign-in failure redirect separately from
+successful redirects. Older sign-in redirects logged without an outcome
+marker are ambiguous and are omitted from the Audit Log view.
 
 The CGI account needs read permission on `AUDIT_LOG_FILE` for this
 page. Rotate the log as part of regular administration.

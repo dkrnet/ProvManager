@@ -2523,14 +2523,18 @@ def _audit_record(line):
 
 
 def _authentication_audit_record(line):
-    match = re.fullmatch(rb"(logon|logoff) ([0-9]{1,12}) ([0-9]{3}) ([^\s]{1,256})\n", line)
+    match = re.fullmatch(rb"(logon_result|logon_denied|logon|logoff) ([0-9]{1,12}) ([0-9]{3}) ([^\s]{1,256})\n", line)
     if not match:
         return None
     action, seconds, status, user = match.groups()
-    if action == b"logon" and status in (b"401", b"403"):
+    if (action == b"logon_denied" and status in (b"302", b"401", b"403")) or (
+        action in (b"logon_result", b"logon") and status in (b"401", b"403")
+    ):
         event, outcome = "logon_denied", "denied"
-    elif (action, status) in ((b"logon", b"302"), (b"logoff", b"307")):
-        event, outcome = action.decode("ascii"), "saved"
+    elif action == b"logon_result" and status == b"302":
+        event, outcome = "logon", "saved"
+    elif action == b"logoff" and status == b"307":
+        event, outcome = "logoff", "saved"
     else:
         return None
     try:
