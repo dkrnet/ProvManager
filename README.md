@@ -43,7 +43,7 @@ Provisioning is organized into separate stages:
 4. **Apply** a saved snapshot after confirmation, backups, and revalidation.
 5. **Run Ansible manually** using the published inventory. In-app job submission, execution, and tracking are planned for a future release.
 
-Apply requires explicit permission and confirmation. DHCP service reload is manual.
+Apply requires explicit permission and confirmation. DHCP service restarts are manual.
 
 ## Access control
 
@@ -124,7 +124,8 @@ denials if validation cannot run.
 
 As a Provisioning Admin or Application Admin, select **Review DHCP reservations**
 on Operations. Review the proposed include and select **Apply DHCP reservations**
-if changes are needed. ProvManager tests a
+if changes are needed. **Cancel** returns to the page that opened the review.
+ProvManager checks the current proposal again before writing. It tests a
 temporary copy of the full configuration with `dhcpd -t -cf`, substituting
 the proposed reservations for the single standalone `DHCP_HOSTS_FILE` include
 line. Use absolute paths for other includes so the test and service resolve
@@ -210,9 +211,9 @@ installer sees. The configured Kickstart root controls where ProvManager writes.
 
 Publishing checks catalog readiness and template rendering. Full Anaconda
 syntax validation and retrieval checks are outside this step. Replacements
-save the previous file and a manifest under `BACKUP_DIR`. Archive older
-backups after ten replacements for the same target to make room for the next
-one.
+save the previous file and a manifest under `BACKUP_DIR`. When a target
+reaches `MAX_BACKUPS` (10 by default), delete selected backups through
+[Operations → Backups](#manage-backups) before retrying.
 
 ### Publish a per-host UEFI GRUB configuration
 
@@ -331,7 +332,7 @@ Hosts recorded in execution states appear in a separate note when present.
 
 With Apply permission, **Shared Configurations** compares DHCP reservations and the
 full Ansible inventory on disk with the output ProvManager would publish.
-Each reports **Current**, **Update required**, or **Unable to check**. Reload
+Each reports **Current**, **Update required**, or **Unable to check**. Restart
 the DHCP service manually after changing reservations. To enable restart
 detection on a systemd host, set `DHCP_SYSTEMCTL_FILE=/usr/bin/systemctl`
 (adjust to the local absolute path). Set `DHCP_SERVICE_UNIT` if the unit is
@@ -387,7 +388,8 @@ to create, link, and rename files in that directory and to write to
 
 Select **Review Ansible inventory** on Operations or **Inventory preview**
 on Ansible Roles. Review the complete YAML and select **Apply Ansible inventory**
-if changes are needed. **Cancel** returns to the page that opened the review. Publishing blocks sensitive inventory
+if changes are needed. **Cancel** returns to the page that opened the review.
+ProvManager checks the current proposal again before writing. Publishing blocks sensitive inventory
 variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.
@@ -418,7 +420,7 @@ recorded proposed checksum. Investigate any other difference before
 overwriting it. Restore the recorded owner, group, and mode, and verify
 SELinux labels. Once all destinations match the previous state, archive the
 recovery record and preview the restore again.
-Keep DHCP reload manual.
+Restart DHCP manually if the recovered reservations need to take effect.
 
 ### Browse the audit log
 
@@ -430,12 +432,11 @@ Set `AUTH_AUDIT_LOG_FILE=/var/log/provmanager/auth-audit.log` and grant the
 CGI account read access to that file, including under SELinux. Use the same
 readable audit context documented under First-run setup. Apache owns and
 writes this separate log. Check the Apache configuration and reload it to
-activate the changes. The Apache example records the sign-in failure redirect separately from
-successful redirects. Older sign-in redirects logged without an outcome
-marker are ambiguous and are omitted from the Audit Log view.
+activate the changes. The example distinguishes denied sign-ins from successful
+sign-ins, including when Apache redirects the browser after a denial.
 
 The CGI account needs read permission on `AUDIT_LOG_FILE` for this
-page. Rotate the log as part of regular administration.
+page. Rotate the application and authentication logs as part of regular administration.
 
 ### View effective settings
 
@@ -443,7 +444,7 @@ Open **Settings** to see effective values, their descriptions, and whether
 they came from the site configuration or built-in defaults. The page uses
 your role to determine which settings to display. Application Admins can
 select **Edit settings** to change the page size, description and template
-limits, or verbose file diagnostics. Other settings are managed directly
+limits, the per-target backup limit, or verbose file diagnostics. Other settings are managed directly
 in the site configuration.
 
 For web editing, use a dedicated site configuration directory and point
@@ -524,7 +525,9 @@ python3 -m venv .venv
    through the site's operating-system or NSS account service.
 3. **Create the four YAML catalogs.** Initialize `HOSTS_FILE`,
    `INSTALLERS_FILE`, `ROLES_FILE`, and `TEMPLATES_FILE` with the following
-   content, or use the [catalog examples](docs/catalog-schema.md).
+   content, or use the [catalog examples](docs/catalog-schema.md). To configure
+   managed networks, also initialize `NETWORKS_FILE` or create the first network
+   through **Networks → Add network**.
 
    ```yaml
    schema_version: 1
@@ -558,6 +561,13 @@ python3 -m venv .venv
    sudo setsebool -P httpd_mod_auth_pam on
    ```
 
+   The Apache example writes authentication events to
+   `/var/log/provmanager/auth-audit.log`. Before loading it, create the log
+   directory and log file. Give Apache write access and the CGI account read
+   access. If you change the path, update all three `GlobalLog` directives
+   and `AUTH_AUDIT_LOG_FILE` to match. On SELinux-enforcing RHEL 9, apply the
+   audit-file context in step 5 to the authentication log as well.
+
    Keep the secret outside Git and the web root. Run
    `sudo apachectl configtest`, then reload Apache if the check passes.
 5. **Provision write access for the features you use.** Give the CGI account
@@ -580,7 +590,9 @@ python3 -m venv .venv
    sudo restorecon -v /var/log/provmanager/audit.log
    ```
 
-   If you configure a different audit file, use its path in both commands.
+   For the authentication log, repeat these commands with
+   `'/var/log/provmanager/auth-audit\.log'` and `/var/log/provmanager/auth-audit.log`.
+   If you configure a different log path, use it in the corresponding commands.
    Use `-m` in place of `-a` if a local file-context rule already exists
    for that exact path. Verify access by saving an edit and opening
    **Audit Log** as an Application Admin.
@@ -705,7 +717,9 @@ use `ANSIBLE_ROOT`. Give the CGI account read access to the source directories
 and permission to replace files there if using the source editor.
 
 Choose the template type and an existing source file under that type's
-configured root. Enter optional and required variable names one per line. Declare each name once across both lists.
+configured root. Select **No installer** to leave the optional catalog
+association unset. A reusable boot template gets its installer paths from
+the installer selected on the host. Enter optional and required variable names one per line. Declare each name once across both lists.
 Enter variable defaults as one `key=value` pair per line. For example, use
 `site_name=lab`, `mirror_count=2`, or `use_proxy=false`. Use double quotes
 to keep a value such as `"false"` as text. ProvManager saves the pairs as
@@ -726,8 +740,8 @@ and to write to `LOCK_DIR`, `BACKUP_DIR`, and the audit log. Keep backups outsid
 
 ### Manage networks
 
-Open **Networks → Add network** to set the display name, template key, and
-optional default connection name. A template key such as `storage` is used
+Open **Networks → Add network** to set the display name, network key, and
+optional default connection name. A network key such as `storage` is used
 in a reference such as `networks.storage.ipv4_address`. The CGI creates
 `NETWORKS_FILE` at the first save if it is missing. Give the CGI account
 permission to create and replace the file in its parent directory.
@@ -758,11 +772,11 @@ IP addresses. All other IPv4 subnets must be non-overlapping across the
 catalog. The shared DHCP reservations file still requires distinct
 provisioning IPs because it has no separate address spaces.
 
-Use **Edit network** to change the display name, template key, connection
+Use **Edit network** to change the display name, network key, connection
 default, or subnet. The key change preview lists the affected host catalog, template
 catalog, and sources. Apply creates backups before updating dependent
 files. ProvManager retains published files and saved snapshots. A saved
-snapshot with managed networks resolves each network's current template
+snapshot with managed networks resolves each network's current network
 key when previewing a restore. **Delete network** is available once its
 host and template references have been removed.
 
@@ -776,7 +790,8 @@ retrying.
 On **Hosts**, filter by enabled status, provisioning state, installer,
 template, or Ansible role. Role filtering includes roles assigned directly
 and those inherited from selected templates. Filters combine with search
-and stay in effect when you sort or change pages.
+and stay in effect when you sort or change pages. Paginated lists show the
+visible range and total as **Showing X to Y of Z matches.**
 
 Select **Save this view** below a catalog list to remember its filters and
 sort order for your account. Opening that list again restores the saved
@@ -795,7 +810,7 @@ the search. **Manage search history** provides the same controls when
 JavaScript is disabled.
 
 Use **Add host** below the Hosts list to create a host. Enter its hostname,
-first interface name, and MAC address. Use **Add another interface** to
+first interface’s device name and MAC address. Use **Add another interface** to
 enter more NICs before saving. New hosts start as `unconfigured` and
 use the first NIC for provisioning unless you select another.
 
@@ -830,16 +845,22 @@ selected template requires another value, the submission returns the form
 with the missing value marked.
 
 For hosts with an `interfaces` mapping, **Provisioning interface** selects
-the NIC used by host views and provisioning previews. Enter network aliases
-in each NIC's **Network names** field as a comma-separated list. When adding
-or cloning a host, the **Add allowed network** picker offers the networks
-selected on the host's Kickstart template.
-The editor also accepts changes to the MAC, IPV4 address, netmask, gateway,
-and connection name of existing NICs.
-Open **Add interface** to add a NIC by name and MAC address. To replace the
-provisioning NIC in the same save, select **Use as provisioning interface**
-for the new NIC. Before removing a NIC, reassign the provisioning selection
-and any network aliases that still refer to it.
+the NIC used by host views and provisioning previews. Assign managed networks
+using the checkboxes for each interface. The selected Kickstart template
+determines which networks are available.
+
+Open **Add interface** and enter a device name and MAC address. The optional
+interface key defaults to the device name and stays fixed after creation.
+The editable interface name defaults to the key. You can edit the device
+name, connection name, MAC address, IP settings, VLAN ID, and firewall zone.
+Leave connection name, netmask, gateway, and firewall zone blank to use
+the applicable network defaults. To use a network's default VLAN ID, select
+**Use the selected network’s VLAN ID on save**.
+
+To assign provisioning to a new NIC in the same save, select **Use as
+provisioning interface**. Use **Remove interface** to discard an unsaved row
+or **Remove this interface on save** to remove an existing NIC. Reassign the
+provisioning selection and any networks you want to keep before removing a NIC.
 
 The host editor changes hostname, description, tags, installer, templates,
 and ordered Ansible roles. Enter tags one per line. Check roles to assign them
