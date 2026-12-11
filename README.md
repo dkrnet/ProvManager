@@ -122,8 +122,9 @@ permission to execute the validator and read the main DHCP configuration and
 any other include files. On SELinux systems, check the CGI domain for AVC
 denials if validation cannot run.
 
-As a Provisioning Admin or Application Admin, open **DHCP preview**, choose
-**Apply DHCP reservations**, then confirm. ProvManager tests a
+As a Provisioning Admin or Application Admin, select **Review DHCP reservations**
+on Operations. Review the proposed include and select **Apply DHCP reservations**
+if changes are needed. ProvManager tests a
 temporary copy of the full configuration with `dhcpd -t -cf`, substituting
 the proposed reservations for the single standalone `DHCP_HOSTS_FILE` include
 line. Use absolute paths for other includes so the test and service resolve
@@ -384,9 +385,9 @@ to create, link, and rename files in that directory and to write to
 `LOCK_DIR`, `BACKUP_DIR`, and the audit log. New inventory files use mode
 `0640`. Existing file modes are preserved.
 
-From **Ansible Roles → Inventory preview**, select **Review full inventory
-for publishing**. Review the complete YAML and confirm. Preview filters
-do not affect what is published. Publishing blocks sensitive inventory
+Select **Review Ansible inventory** on Operations or **Inventory preview**
+on Ansible Roles. Review the complete YAML and select **Apply Ansible inventory**
+if changes are needed. **Cancel** returns to the page that opened the review. Publishing blocks sensitive inventory
 variables and enabled Ready or Staged hosts with validation errors. Each
 replacement backs up the previous YAML with a manifest under `BACKUP_DIR`.
 Publishing writes the inventory file and records the operation in the audit log.

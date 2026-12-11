@@ -53,7 +53,7 @@ def test_retired_catalog_records_have_a_separate_collapsed_list(tmp_path: Path) 
 
         regular, retired = listing().split(f"<details><summary>Retired {label} (2)</summary>".encode(), 1)
         assert b"regular.example</a>" in regular and b"archived-a.example</a>" not in regular
-        assert b"1 matching record(s)" in regular
+        assert b"Showing 1 to 1 of 1 matches." in regular
         assert b"archived-a.example</a>" in retired and b"regular.example</a>" not in retired
         assert b'name="retired_page"' in retired
         second = listing("&retired_page=2")
@@ -148,7 +148,7 @@ def test_search_does_not_match_sensitive_variables(tmp_path: Path) -> None:
     )
     response = _request(config, "q=hidden-needle")
     assert b"alpha.example" not in response.body
-    assert b"0 matching record(s)" in response.body
+    assert b"Showing 0 to 0 of 0 matches." in response.body
 
 
 def test_enabled_filter_and_descending_sort(tmp_path: Path) -> None:
@@ -206,7 +206,7 @@ def test_upper_pagination_shares_summary_row_with_matching_count(tmp_path: Path)
     summary_start = response.body.index(b'<div class="list-summary">')
     summary_end = response.body.index(b"</div>", summary_start)
     summary = response.body[summary_start:summary_end]
-    assert b"1 matching record(s)" in summary
+    assert b"Showing 1 to 1 of 1 matches." in summary
     assert b'<select name="page" aria-label="Page"' in summary
     assert b'<option value="1" selected>1</option></select> of 1' in summary
     assert b".list-summary{display:flex;justify-content:space-between;align-items:center;gap:1rem}" in response.body
@@ -231,7 +231,7 @@ def test_host_filters_combine_and_are_preserved_across_navigation(tmp_path: Path
         Path(path).write_text(f"schema_version: 1\nrecords: [{{{metadata}}}]\n", encoding="utf-8")
     filters = "provisioning_state=ready&installer_id=i&template_id=ks&role_id=base&enabled=true&q=example"
     first = _request(config, filters).body
-    assert b"2 matching record(s)" in first and b">alpha.example</a>" in first
+    assert b"Showing 1 to 1 of 2 matches." in first and b">alpha.example</a>" in first
     assert b'<option value="i" selected>Rocky</option>' in first
     assert b'<option value="ks" selected>Setup</option>' in first
     assert b'<option value="base" selected>Base</option>' in first
@@ -239,8 +239,9 @@ def test_host_filters_combine_and_are_preserved_across_navigation(tmp_path: Path
     assert b'page=2&amp;sort=hostname&amp;direction=asc&amp;q=example&amp;enabled=true&amp;provisioning_state=ready' in first
     assert b'sort=hostname&amp;direction=desc&amp;q=example&amp;enabled=true&amp;provisioning_state=ready' in first
     second = _request(config, filters + "&page=2").body
+    assert b"Showing 2 to 2 of 2 matches." in second
     assert b">beta.example</a>" in second and b">charlie.example</a>" not in second
-    assert b"5 matching record(s)" in _request(config, "role_id=base").body
+    assert b"Showing 1 to 1 of 5 matches." in _request(config, "role_id=base").body
 
 
 def test_catalog_views_are_saved_explicitly_and_isolated_by_account(tmp_path: Path) -> None:

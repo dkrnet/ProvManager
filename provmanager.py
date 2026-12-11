@@ -2193,11 +2193,14 @@ def _operations_dashboard(config: Config, identity: Identity, secret="") -> str:
     sections.append('<h2 id="host-readiness">Host readiness</h2>' + readiness)
 
     shared_links = []
-    if can_preview:
-        shared_links.extend((
-            '<a href="?action=dhcp_preview">Preview DHCP reservations</a>',
-            '<a href="?action=preview">Preview Ansible inventory</a>',
-        ))
+    for label, preview_action, apply_action, enabled in (
+        ("DHCP reservations", "dhcp_preview", "apply", config.enable_dhcp_apply),
+        ("Ansible inventory", "preview", "inventory_publish", config.enable_inventory_publish),
+    ):
+        if can_apply and enabled:
+            shared_links.append(f'<a href="?action={apply_action}">Review {label}</a>')
+        elif can_preview:
+            shared_links.append(f'<a href="?action={preview_action}">Preview {label}</a>')
     if can_apply:
         shared = []
         for label, (status, explanation) in (
@@ -2218,10 +2221,6 @@ def _operations_dashboard(config: Config, identity: Identity, secret="") -> str:
                 detail += f'<br><small id="dhcp-service-status">{html.escape(service_detail)}</small>'
             shared.append((label, f"<strong>{status}</strong>{note}{detail}"))
         shared_table = _operations_summary_table("Shared Configurations", shared)
-        if config.enable_dhcp_apply:
-            shared_links.append('<a href="?action=apply">Apply DHCP reservations</a>')
-        if config.enable_inventory_publish:
-            shared_links.append('<a href="?action=inventory_publish">Publish Ansible inventory</a>')
     shared_actions = f'<p class="operations-table-links">{" · ".join(shared_links)}</p>' if shared_links else ""
     if can_apply:
         sections.append(
@@ -2452,8 +2451,14 @@ def _page_number(raw_value: str, page_count: int) -> int:
     return min(max(requested, 1), max(page_count, 1))
 
 
-def _matching_count(count: int, label: str, pagination: str = "") -> str:
-    return f'<div class="list-summary"><span>{count} matching {label}</span>{pagination}</div>'
+def _list_summary(message: str, pagination: str = "") -> str:
+    return f'<div class="list-summary"><span>{message}</span>{pagination}</div>'
+
+
+def _pagination_summary(total: int, start: int, size: int, pagination: str) -> str:
+    first = start + 1 if total else 0
+    last = min(start + size, total)
+    return _list_summary(f"Showing {first} to {last} of {total} matches.", pagination)
 
 
 def _pagination_controls(action, page, page_count, filters, *, page_key="page"):
@@ -2679,7 +2684,7 @@ def _audit_page(config, params):
     notice = f'<p>{skipped} unreadable or unsupported log entries were skipped.</p>' if skipped else ""
     if auth_unavailable:
         notice += "<p>The authentication audit log could not be read.</p>"
-    result = _matching_count(len(matches), "audit event(s)", pagination)
+    result = _pagination_summary(len(matches), (page - 1) * size, size, pagination)
     return (
         "".join(controls) + notice + result
         + f'<table><thead><tr>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table>' + pagination,
@@ -3496,7 +3501,7 @@ def _catalog_table(action: str, records: List[Dict[str, Any]], params: Mapping[s
             action, page, page_count, {"sort": selected_sort, "direction": direction, **filters, **other_page},
             page_key=page_key,
         )
-        summary = _matching_count(len(items), "record(s)", page_controls)
+        summary = _pagination_summary(len(items), start, config.list_page_size, page_controls)
         footer = page_controls
         if can_add_record and not retired_table and action in CATALOG_ADD_LINKS:
             create_action, label = CATALOG_ADD_LINKS[action]
@@ -3807,7 +3812,7 @@ def _findings_table(findings: List[Finding], params: Mapping[str, List[str]], ca
     if not rows:
         rows = '<tr><td colspan="3">No validation findings match the selected filters.</td></tr>'
     return '<p>Read-only validation; no files were changed.</p>{}{}{}<table><thead><tr><th scope="col">Severity</th><th scope="col">Resource</th><th scope="col">Finding</th></tr></thead><tbody>{}</tbody></table>'.format(
-        summary, controls, _matching_count(len(filtered), "finding(s)"), rows
+        summary, controls, _list_summary(f"{len(filtered)} matching finding(s)"), rows
     )
 
 
@@ -4105,10 +4110,31 @@ def _dhcp_restart_status(config):
     return False, "The running DHCP service started after or at the last include file update."
 
 
+def _shared_review_navigation(environ, review_action, submit_action):
+    params = parse_qs(environ.get("QUERY_STRING", ""))
+    origin = _query_value(params, "from")
+    host_id = _query_value(params, "return_host")
+    if review_action == "apply" and host_id and len(host_id) <= 256 and host_id.isprintable():
+        context = {"return_host": host_id}
+        back = {"action": "host_view", "id": host_id, "result": "dhcp_update"}
+    elif (review_action, origin) in (("apply", "hosts"), ("inventory_publish", "roles")):
+        context = {"from": origin}
+        back = {"action": origin}
+    else:
+        context = {}
+        back = {"action": "operations"}
+
+    def link(query):
+        return "?" + html.escape(urlencode(query), quote=True)
+
+    return (link({"action": review_action, **context}), link({"action": submit_action, **context}), link(back))
+
+
 def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Config, identity: Identity) -> Response:
-    title = "Apply DHCP reservations"
-    no_changes = ('<p>The managed DHCP include already matches the proposed reservations.</p>'
-                  '<p><a href="?action=dhcp_preview">Return to DHCP preview</a>.</p>')
+    title = "Review DHCP reservations"
+    review, submit, back = _shared_review_navigation(environ, "apply", "apply_submit")
+    no_changes = '<p>The managed DHCP include already matches the proposed reservations.</p>'
+    cancel = f'<a href="{back}">Cancel</a>'
 
     def page(content, status="200 OK"):
         return _html_response(title, content, status, public=False, identity=identity, config=config)
@@ -4142,18 +4168,18 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
         if action == "apply":
             previous = _read_managed_output(target, "DHCP include")
             content = _dhcp_candidate(*_validated_catalog_snapshot(config))
-            if content == previous:
-                return page(no_changes)
             revision = _host_catalog_revision(previous)
-            proposed = html.escape(content.decode("utf-8")) if content else "(No reservations. The managed include will be emptied.)"
+            proposed = html.escape(content.decode("utf-8")) if content else "(No reservations.)"
+            if content == previous:
+                return page(f'{no_changes}<h2>DHCP reservations</h2><pre>{proposed}</pre><p>{cancel}</p>')
             summary = _dhcp_change_summary(previous, content)
             return page(
-                f'<p>Replace <code>{html.escape(target)}</code> with these reservations?</p>'
-                '<p>ProvManager will validate the complete DHCP configuration and back up the current include before replacing it. Reload DHCP manually after applying.</p>'
-                f'{summary}<h2>Proposed include</h2><pre>{proposed}</pre><form method="post" action="?action=apply_submit">'
+                f'<p>Review the reservations for <code>{html.escape(target)}</code>.</p>'
+                '<p>ProvManager will validate the complete DHCP configuration and back up the current include before replacing it. Restart DHCP manually after applying.</p>'
+                f'{summary}<h2>Proposed include</h2><pre>{proposed}</pre><form method="post" action="{submit}">'
                 f'<input type="hidden" name="revision" value="{revision}">'
                 f'<input type="hidden" name="csrf" value="{token_for(revision, content)}">'
-                '<button type="submit">Apply DHCP reservations</button> <a href="?action=dhcp_preview">Cancel</a></form>'
+                f'<button type="submit">Apply DHCP reservations</button> {cancel}</form>'
             )
         if len(body) > HOST_FORM_LIMIT:
             return page("<p>The confirmation form is too large.</p>", "413 Payload Too Large")
@@ -4207,7 +4233,7 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
             step = "Record the completed DHCP update"
             _host_edit_audit(audit, identity, event_id, target, "saved", action)
     except HostCatalogConflict as error:
-        return page(f'<p>{html.escape(str(error))} <a href="?action=apply">Review DHCP reservations</a>.</p>', "409 Conflict")
+        return page(f'<p>{html.escape(str(error))} <a href="{review}">Review DHCP reservations</a>.</p>', "409 Conflict")
     except DhcpValidationRejected as error:
         return page(
             f'<p role="alert">{html.escape(str(error))}</p>'
@@ -4215,11 +4241,11 @@ def _dhcp_apply(action: str, environ: Mapping[str, str], body: bytes, config: Co
             '<h2>Repeat the configuration test</h2>'
             '<p>The rejected files are in a private directory under LOCK_DIR. Remove that directory after troubleshooting.</p>'
             f'<pre>{html.escape(error.reproduce_command)}</pre>'
-            '<p><a href="?action=apply">Review DHCP reservations</a></p>',
+            f'<p><a href="{review}">Review DHCP reservations</a></p>',
             "400 Bad Request",
         )
     except CatalogError as error:
-        return page(f'<p role="alert">{html.escape(str(error))}</p><p><a href="?action=apply">Review DHCP reservations</a></p>', "400 Bad Request")
+        return page(f'<p role="alert">{html.escape(str(error))}</p><p><a href="{review}">Review DHCP reservations</a></p>', "400 Bad Request")
     except OSError as error:
         return page("<p>The DHCP update could not be confirmed. Check the include and audit log before reloading DHCP.</p>"
                     + _file_error_detail(config, step, error), "500 Internal Server Error")
@@ -5319,7 +5345,7 @@ def _apply_snapshot(config, host_id, revision, environ, body, identity):
 
 
 def _publish_inventory(action, environ, body, config, identity):
-    title = "Publish Ansible inventory"
+    title = "Review Ansible inventory"
 
     def page(content, status="200 OK"):
         return _html_response(title, content, status, public=False, identity=identity, config=config)
@@ -5334,7 +5360,9 @@ def _publish_inventory(action, environ, body, config, identity):
     if len(secret) < 32:
         return page("<p>Publishing requires a configured CSRF secret.</p>", "503 Service Unavailable")
     target = config.inventory_output_file
-    review = '<p><a href="?action=inventory_publish">Review Ansible inventory</a>.</p>'
+    review_url, submit, back = _shared_review_navigation(environ, "inventory_publish", "inventory_publish_submit")
+    review = f'<p><a href="{review_url}">Review Ansible inventory</a>.</p>'
+    cancel = f'<a href="{back}">Cancel</a>'
 
     def token_for(revision, content):
         resolved_revision = _publication_revision(target, None, content)
@@ -5347,11 +5375,11 @@ def _publish_inventory(action, environ, body, config, identity):
             _, previous = _managed_file_snapshot(target, "Ansible inventory target", create=True)
             revision = _host_catalog_revision(previous) if previous is not None else "missing"
             confirmation = (
-                '<p>The published inventory already matches this output.</p>' if previous == content else
-                '<form method="post" action="?action=inventory_publish_submit">'
+                f'<p>The published inventory already matches this output.</p><p>{cancel}</p>' if previous == content else
+                f'<form method="post" action="{submit}">'
                 f'<input type="hidden" name="revision" value="{revision}">'
                 f'<input type="hidden" name="csrf" value="{token_for(revision, content)}">'
-                '<button type="submit">Publish Ansible inventory</button></form>'
+                f'<button type="submit">Apply Ansible inventory</button> {cancel}</form>'
             )
             return page(
                 f'<p>Publish the complete inventory to <code>{html.escape(target)}</code>.</p>'
@@ -8215,9 +8243,11 @@ def dispatch(
             action, records, params, active, finding_counts, can_add_record, filter_catalogs=filter_catalogs
         ) + view_controls
         if action == "hosts" and can_validate:
-            content = '<p><a href="?action=dhcp_preview">DHCP preview</a></p>' + content
+            dhcp_action = "apply&amp;from=hosts" if active.enable_dhcp_apply and "apply" in identity.capabilities else "dhcp_preview"
+            content = f'<p><a href="?action={dhcp_action}">DHCP preview</a></p>' + content
         if action == "roles" and {"preview", "hosts_read"}.issubset(identity.capabilities):
-            content = '<p><a href="?action=preview">Inventory preview</a></p>' + content
+            inventory_action = "inventory_publish&amp;from=roles" if active.enable_inventory_publish and "apply" in identity.capabilities else "preview"
+            content = f'<p><a href="?action={inventory_action}">Inventory preview</a></p>' + content
         return _html_response(
             title,
             content,
@@ -8257,7 +8287,8 @@ def dispatch(
             and _query_value(params, "result") == "dhcp_update"
         ):
             detail_query = html.escape(urlencode({"action": "host_view", "id": record_id}), quote=True)
-            dhcp_link = ' · <a href="?action=apply">Review DHCP reservations</a>' if "apply" in identity.capabilities else ""
+            review_query = html.escape(urlencode({"action": "apply", "return_host": record_id}), quote=True)
+            dhcp_link = f' · <a href="?{review_query}">Review DHCP reservations</a>' if "apply" in identity.capabilities else ""
             return _html_response(
                 "Host saved",
                 '<p role="status">The host was saved. Its changes affect the generated DHCP reservations.</p>'
@@ -8387,8 +8418,6 @@ def dispatch(
             return _html_response(title, "<p>Host read access is required.</p>", "403 Forbidden", public=False, identity=identity, config=active)
         catalogs, findings = _validated_catalog_snapshot(active)
         content = _dhcp_preview(active, catalogs["hosts"], findings)
-        if active.enable_dhcp_apply and "apply" in identity.capabilities:
-            content += '<p><a href="?action=apply">Apply DHCP reservations</a></p>'
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "preview":
         title = "Ansible inventory preview"
@@ -8399,10 +8428,8 @@ def dispatch(
         if host_error:
             return _html_response(title, f"<p>{html.escape(host_error.message)}</p>", "500 Internal Server Error", public=False, identity=identity, config=active)
         content = _inventory_preview(catalogs["hosts"], findings, _query_value(params, "group"))
-        if active.enable_inventory_publish and "apply" in identity.capabilities:
-            content += '<p><a href="?action=inventory_publish">Review full inventory for publishing</a></p>'
-            if _query_value(params, "result") == "inventory_published":
-                content = '<p role="status">Ansible inventory published successfully.</p>' + content
+        if active.enable_inventory_publish and "apply" in identity.capabilities and _query_value(params, "result") == "inventory_published":
+            content = '<p role="status">Ansible inventory published successfully.</p>' + content
         return _html_response(title, content, public=False, identity=identity, config=active)
     if action == "boot_kickstart_preview":
         title = "Boot and Kickstart preview"

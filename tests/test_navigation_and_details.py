@@ -165,12 +165,13 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
     assert result.body.count(b'<option value="3">3</option></select> of 3') == 2
     assert b"&lt;editor&gt;" in result.body
     assert b"Ansible role Base &lt;Team&gt; (role-a)" in result.body
-    assert b"1 matching audit event" in _dispatch("action=audit&resource=base", auditor, config).body
+    assert b"Showing 1 to 1 of 1 matches." in _dispatch("action=audit&resource=base", auditor, config).body
     assert b"<td><editor></td>" not in result.body and b"invalid log data" not in result.body
     assert b"1 unreadable or unsupported log entries" in result.body
-    assert b'<div class="list-summary"><span>3 matching audit event(s)</span><form class="pagination"' in result.body
+    assert b'<div class="list-summary"><span>Showing 1 to 1 of 3 matches.</span><form class="pagination"' in result.body
     assert b'</form></div><table>' in result.body
     page_two = _dispatch("action=audit&page=2", auditor, config)
+    assert b"Showing 2 to 2 of 3 matches." in page_two.body
     assert b"snapshot-host" in page_two.body and b"secret details" not in page_two.body
     assert page_two.body.count(b'<option value="2" selected>2</option>') == 2
     assert b"Host host-a" in _dispatch("action=audit&page=3", auditor, config).body
@@ -178,7 +179,7 @@ def test_audit_log_filters_and_paginates_safe_fields(tmp_path: Path) -> None:
         "action=audit&from=2026-11-30&actor=admin&resource=snapshot-host&event=snapshot_apply&outcome=any_failure",
         auditor, config,
     )
-    assert b"1 matching audit event" in filtered.body and b"Rolled back" in filtered.body
+    assert b"Showing 1 to 1 of 1 matches." in filtered.body and b"Rolled back" in filtered.body
     assert filtered.body.count(b'<input type="hidden" name="resource" value="snapshot-host">') == 2
     assert _dispatch("action=audit&from=2026-12-01&to=2026-11-30", auditor, config).status.startswith("400")
     assert log.read_bytes() == original
@@ -201,15 +202,15 @@ def test_apache_authentication_events_are_visible_only_to_auditors(tmp_path):
     viewer = replace(auditor, capabilities=ROLE_CAPABILITIES["provisioning_viewer"])
     assert _dispatch("action=audit", viewer, config).status == "403 Forbidden"
     page = _dispatch("action=audit", auditor, config).body
-    assert b"3 matching audit event(s)" in page
+    assert b"Showing 1 to 3 of 3 matches." in page
     assert b"Account alice@example.test" in page
     assert page.index(b"<td>logoff</td>") < page.index(b"<td>logon</td>")
     assert b"Attempted account rejected-user" in page
     assert b"Sign-in denied" in page
     assert b"error-page-user" not in page and b"ambiguous-old-user" not in page
     denied = _dispatch("action=audit&event=logon_denied&outcome=denied", auditor, config).body
-    assert b"1 matching audit event(s)" in denied and b"<td>Denied</td>" in denied
-    assert b"1 matching audit event(s)" in _dispatch("action=audit&event=logon", auditor, config).body
+    assert b"Showing 1 to 1 of 1 matches." in denied and b"<td>Denied</td>" in denied
+    assert b"Showing 1 to 1 of 1 matches." in _dispatch("action=audit&event=logon", auditor, config).body
     auth.unlink()
     assert b"The authentication audit log could not be read." in _dispatch("action=audit", auditor, config).body
 
@@ -232,11 +233,11 @@ def test_audit_collapses_only_equivalent_prepared_and_saved_records(tmp_path):
     config = replace(config, audit_log_file=str(log))
     auditor = Identity("auditor", "Auditor", frozenset(), ROLE_CAPABILITIES["application_auditor"])
     all_events = _dispatch("action=audit", auditor, config).body
-    assert b"5 matching audit event(s)" in all_events
+    assert b"Showing 1 to 5 of 5 matches." in all_events
     assert all_events.count(b"<td>Prepared</td>") == 2
     assert b"<td>Rolled back</td>" in all_events
     prepared = _dispatch("action=audit&outcome=prepared", auditor, config).body
-    assert b"2 matching audit event(s)" in prepared
+    assert b"Showing 1 to 2 of 2 matches." in prepared
     assert log.read_bytes() == original
 
 
@@ -808,6 +809,12 @@ def test_direct_dhcp_apply_requires_fresh_confirmation_and_backs_up_include(tmp_
     unchanged = request("apply")
     assert b"already matches the proposed reservations" in unchanged.body
     assert b'action="?action=apply_submit"' not in unchanged.body
+    assert b"fixed-address 192.0.2.11;" in unchanged.body
+    assert b'href="?action=apply">Review DHCP reservations</a>' in dashboard
+    assert b'href="?action=dhcp_preview">Preview DHCP reservations</a>' not in dashboard
+    assert b'href="?action=hosts">Cancel</a>' in request("apply&from=hosts").body
+    assert b'href="?action=host_view&amp;id=host&amp;result=dhcp_update">Cancel</a>' in request("apply&return_host=host").body
+    assert b'href="?action=operations">Cancel</a>' in request("apply&from=https://example.test").body
     assert list(tmp_path.glob("dhcp-reservations-*.bak")) == [backup]
     interface["ipv4_address"] = "192.0.2.12"
     assert b"<strong>Update required</strong>" in request("operations").body
@@ -1306,7 +1313,7 @@ def test_host_snapshots_save_clone_apply_and_roll_back(tmp_path: Path, monkeypat
         assert created_snapshot["id"].encode() in revised_query
     auditor = replace(admin, capabilities=ROLE_CAPABILITIES["application_auditor"])
     clone_audit = request("action=audit&event=snapshot_clone&resource=Baseline", identity=auditor).body
-    assert b"1 matching audit event(s)" in clone_audit
+    assert b"Showing 1 to 1 of 1 matches." in clone_audit
     assert b"Source snapshot Baseline" in clone_audit and b"Created snapshot Alternate address" in clone_audit
     assert snapshot.read_bytes() == snapshot_before
     assert all(path.read_bytes() == content for path, content in before_revise.items())
@@ -1671,8 +1678,13 @@ def test_publish_inventory_reviews_full_output_and_backs_up_previous_file(tmp_pa
 
     assert request("inventory_publish", identity=viewer).status.startswith("403")
     assert request("inventory_publish_submit").status.startswith("405")
-    assert b"Review full inventory for publishing" in request("preview").body
+    assert b'action=inventory_publish' not in request("preview").body
+    roles_review = request("inventory_publish&from=roles").body
+    assert b'href="?action=roles">Cancel</a>' in roles_review
+    assert b'name="csrf"' in roles_review
     dashboard = request("operations").body
+    assert b'href="?action=inventory_publish">Review Ansible inventory</a>' in dashboard
+    assert b'href="?action=preview">Preview Ansible inventory</a>' not in dashboard
     assert b"<strong>Unable to check</strong><br><small>The published inventory is missing." in dashboard
     reviewed = confirmation()
     assert not target.exists()
