@@ -20,17 +20,19 @@ to the start of the record.
 ## Minimal examples
 
 Hosts can store each NIC's configuration together. Select a provisioning NIC
-by its name in the mapping:
+by its stable key in the mapping:
 
 ```yaml
 provisioning_interface: eno1
 interfaces:
   eno1:
+    device_name: eno1
     mac_address: "52:54:00:12:34:01"
     ipv4_address: 192.0.2.21
     ipv4_netmask: 255.255.255.0
     ipv4_gateway: 192.0.2.1
   eno2:
+    device_name: eno2
     mac_address: "52:54:00:12:34:02"
     ipv4_address: 198.51.100.21
     ipv4_netmask: 255.255.255.0
@@ -53,7 +55,6 @@ in the `interfaces` mapping. The key stays fixed when you edit the device
 name. The optional **Interface name** is an editable label and defaults to
 the key. For example, use `{{ interfaces.eno2.device_name }}`,
 `{{ networks.storage.device_name }}`, or `{{ provisioning_device_name }}`.
-Existing records without a `device_name` use their interface key as the device name.
 
 Set `vlan_id: 120` to tag a host interface. Valid VLAN IDs are 1 through
 4094. Leave the field blank for an untagged interface. Templates can use
@@ -117,10 +118,10 @@ variable is derived from the top-level hostname, so `node01.example.com`
 and `node01` both yield `node01`.
 
 Boot and Kickstart templates can also allowlist `ipv4_address`,
-`mac_address` (the first MAC), `mac_addresses` (all MACs), and
+`mac_address` (the provisioning NIC’s MAC), `mac_addresses` (all interface MACs), and
 `role_ids` (directly assigned Ansible role IDs). The two list variables
-render as comma-separated text in host record order. These reserved variables
-use the top-level host fields. A host without role assignments renders an
+render as comma-separated text in host record order. The provisioning NIC
+supplies `ipv4_address` and `mac_address`. A host without role assignments renders an
 empty string for `role_ids`.
 
 To use boot paths from the installer selected by the host's `installer_id`,
@@ -138,7 +139,7 @@ by the target. Catalog validation checks syntax without opening the targets.
 
 For per-host Kickstart retrieval, set an installer pattern such as
 `kickstart_path: 'http://provisioning.example.com/kickstart/{{ short_hostname }}.cfg'`.
-For `build01.example.com`, **Preview boot and Kickstart** shows the resolved
+For `build01.example.com`, **Create snapshot** shows the resolved
 URL and the proposed local file `build01.cfg` under `KICKSTART_ROOT`.
 Configure the HTTP server separately to serve that directory. Literal
 retrieval locations also work for shared Kickstart files. Validation flags
@@ -161,8 +162,11 @@ schema_version: 1
 records:
   - id: host-001
     hostname: build01.example.test
-    mac_addresses:
-      - "02:00:00:00:00:01"
+    provisioning_interface: eno1
+    interfaces:
+      eno1:
+        device_name: eno1
+        mac_address: "02:00:00:00:00:01"
     provisioning_state: unconfigured
     enabled: true
 ```
@@ -222,8 +226,9 @@ records:
     enabled: true
 ```
 
-Template `installer_id` and ordered `role_ids` entries must reference records in
-their respective catalogs. Duplicate, malformed, or missing role references are
+The optional template `installer_id` and ordered `role_ids` entries must
+reference records in their respective catalogs when set. The host’s installer
+supplies installer variables when rendering. Duplicate, malformed, or missing role references are
 reported by read-only validation.
 
 Use an absolute `content_path`. Boot and Kickstart templates use
@@ -242,8 +247,8 @@ A template can provide fallback values for names in either list with
 For ready and staged hosts, validation checks required names against the host's
 `variables` first and then the selected template's `variable_defaults` when the
 host omits a name. An explicit YAML null counts as missing. False and zero count
-as values. Host Detail links to a read-only rendered preview using the same
-precedence. Use `{{ name }}` for allowlisted scalar values. The preview supports
+as values. On the host detail page, **Create snapshot** opens a read-only rendered
+preview using the same precedence. Use `{{ name }}` for allowlisted scalar values. The preview supports
 plain substitution and redacts values for names recognized as sensitive.
 Both the source and rendered text are subject to `MAX_TEMPLATE_BYTES`.
 Catalog validation checks source placeholders without selecting a host. It
