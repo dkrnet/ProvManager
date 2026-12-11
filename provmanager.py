@@ -208,6 +208,7 @@ class Config:
     templates_file: str = "/data/provisioning/templates.yaml"
     networks_file: str = "/data/provisioning/networks.yaml"
     audit_log_file: str = "/var/log/provmanager/audit.log"
+    auth_audit_log_file: str = ""
     installer_roots: Tuple[str, ...] = ()
     tftp_root: str = "/var/lib/tftpboot/efi/"
     boot_output_subdir: str = ""
@@ -299,6 +300,9 @@ def _host_edit_token(secret: str, actor: str, record_id: str, revision: str, act
 
 
 AUDIT_ACTIONS = {
+    "logon": ("Account", "Signed in"),
+    "logon_denied": ("Attempted account", "Sign-in denied"),
+    "logoff": ("Account", "Signed out"),
     "network_change": ("Network", "Network catalog change"),
     **{action: (label, f"{label} {operation}")
        for kind, label in (("installer", "Installer"), ("role", "Ansible role"), ("template", "Template"))
@@ -2518,6 +2522,47 @@ def _audit_record(line):
         return None
 
 
+def _authentication_audit_record(line):
+    match = re.fullmatch(rb"(logon_result|logon_denied|logon|logoff) ([0-9]{1,12}) ([0-9]{3}) ([^\s]{1,256})\n", line)
+    if not match:
+        return None
+    action, seconds, status, user = match.groups()
+    if (action == b"logon_denied" and status in (b"302", b"401", b"403")) or (
+        action in (b"logon_result", b"logon") and status in (b"401", b"403")
+    ):
+        event, outcome = "logon_denied", "denied"
+    elif action == b"logon_result" and status == b"302":
+        event, outcome = "logon", "saved"
+    elif action == b"logoff" and status == b"307":
+        event, outcome = "logoff", "saved"
+    else:
+        return None
+    try:
+        actor = user.decode("utf-8")
+        timestamp = datetime.fromtimestamp(int(seconds), timezone.utc)
+    except (UnicodeError, OverflowError, OSError, ValueError):
+        return None
+    if actor == "-" or not actor.isprintable():
+        return None
+    return timestamp, actor, event, outcome, [actor], None, None
+
+
+def _audit_records(path, parser):
+    if not os.path.isabs(path):
+        raise OSError
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError
+        while line := stream.readline(65537):
+            if len(line) > 65536:
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(65537)
+                yield None
+            else:
+                yield parser(line) if line.endswith(b"\n") else None
+
+
 def _audit_page(config, params):
     filters = {name: _query_value(params, name) for name in ("from", "to", "actor", "event", "resource", "outcome")}
     outcome_choices = {**AUDIT_OUTCOMES, "any_failure": "Any failure"}
@@ -2539,22 +2584,15 @@ def _audit_page(config, params):
     skipped = 0
     name_indexes = {}
     resource_catalogs = {"Network": "networks", "Host": "hosts", "Installer": "installers", "Ansible role": "roles", "Template": "templates"}
-    try:
-        if not os.path.isabs(config.audit_log_file):
-            raise OSError
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        with os.fdopen(os.open(config.audit_log_file, flags), "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise OSError
-            while line := stream.readline(65537):
-                if len(line) > 65536:
-                    while line and not line.endswith(b"\n"):
-                        line = stream.readline(65537)
-                    skipped += 1
-                    continue
-                record = _audit_record(line) if line.endswith(b"\n") else None
+    auth_unavailable = False
+    sources = [(config.audit_log_file, _audit_record)]
+    if config.auth_audit_log_file:
+        sources.append((config.auth_audit_log_file, _authentication_audit_record))
+    for path, parser in sources:
+        try:
+            for record in _audit_records(path, parser):
                 if record is None:
-                    skipped += 1
+                    skipped += parser is _audit_record
                     continue
                 timestamp, actor, action, outcome, targets, clone, correlation = record
                 if outcome == "saved" and correlation:
@@ -2604,8 +2642,10 @@ def _audit_page(config, params):
                     if outcome == "prepared" and correlation:
                         prepared.setdefault(correlation, []).append(len(matches))
                     matches.append((timestamp, actor, action, outcome, resource_text))
-    except OSError:
-        return "<p>The audit log could not be read. Check the configured path and CGI read permissions.</p>", "503 Service Unavailable"
+        except OSError:
+            if parser is _audit_record:
+                return "<p>The audit log could not be read. Check the configured path and CGI read permissions.</p>", "503 Service Unavailable"
+            auth_unavailable = True
 
     controls = ['<form method="get"><input type="hidden" name="action" value="audit">']
     for key, label, kind in (
@@ -2637,6 +2677,8 @@ def _audit_page(config, params):
         rows.append("<tr>" + "".join(f"<td>{html.escape(value)}</td>" for value in columns) + "</tr>")
     headings = "".join(f'<th scope="col">{label}</th>' for label in ("Timestamp (UTC)", "Actor", "Action", "Resource", "Outcome", "Description"))
     notice = f'<p>{skipped} unreadable or unsupported log entries were skipped.</p>' if skipped else ""
+    if auth_unavailable:
+        notice += "<p>The authentication audit log could not be read.</p>"
     result = _matching_count(len(matches), "audit event(s)", pagination)
     return (
         "".join(controls) + notice + result

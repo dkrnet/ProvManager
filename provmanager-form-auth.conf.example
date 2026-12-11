@@ -23,6 +23,7 @@
 #   authz_core_module
 #   authnz_pam_module
 #   headers_module
+#   log_config_module
 #
 # The CGI handler itself also requires the CGI module/configuration appropriate
 # to the Apache installation (commonly cgi_module or cgid_module).
@@ -64,6 +65,7 @@
 
     AuthFormLoginSuccessLocation /cgi-bin/provmanager.cgi
     AuthFormLoginRequiredLocation /cgi-bin/provmanager.cgi?action=login_failed
+    ErrorDocument 401 /cgi-bin/provmanager.cgi?action=login_failed
 
     Require valid-user
 </Location>
@@ -121,14 +123,24 @@
 # This matches the default LOGOUT_URL=/provmanager-logout. If the site changes
 # that application setting, change this Location path as well.
 #
-# Session invalidation details can vary between Apache/session packages. Test
-# this endpoint with the installed modules; if it does not clear the session,
-# replace it with the session backend's supported logout mechanism.
-
+# The authenticated logout handler clears the session before redirecting.
 <Location "/provmanager-logout">
     Session On
     SessionCookieName provmanager_session path=/;httponly;secure;samesite=Strict
     SessionMaxAge 28800
-    Header always set Set-Cookie "provmanager_session=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict"
-    Redirect 303 /cgi-bin/provmanager.cgi?action=logged_out
+
+    SetHandler form-logout-handler
+    AuthType form
+    AuthName "ProvManager"
+    AuthFormProvider PAM
+    AuthPAMService httpd
+    AuthFormLogoutLocation /cgi-bin/provmanager.cgi?action=logged_out
+    ErrorDocument 401 /cgi-bin/provmanager.cgi?action=login
+    Require valid-user
 </Location>
+
+# Server-level audit logs. Match the exact authentication handler paths.
+# Record the original authentication status and username, even after an error page redirect.
+GlobalLog "/var/log/provmanager/auth-audit.log" "logon_denied %{sec}t %<s %<u" "expr=%{REQUEST_METHOD} == 'POST' && %{REQUEST_URI} == '/provmanager-login' && resp('Location') =~ m#/cgi-bin/provmanager[.]cgi[?]action=login_failed$#"
+GlobalLog "/var/log/provmanager/auth-audit.log" "logon_result %{sec}t %<s %<u" "expr=%{REQUEST_METHOD} == 'POST' && %{REQUEST_URI} == '/provmanager-login' && resp('Location') !~ m#/cgi-bin/provmanager[.]cgi[?]action=login_failed$#"
+GlobalLog "/var/log/provmanager/auth-audit.log" "logoff %{sec}t %<s %<u" "expr=%{REQUEST_URI} == '/provmanager-logout'"

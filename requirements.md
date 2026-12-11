@@ -52,6 +52,7 @@ The following names define the application's configuration and defaults. Constan
 | `ROLES_FILE` | `/data/provisioning/roles.yaml` | Ansible role catalog/metadata |
 | `TEMPLATES_FILE` | `/data/provisioning/templates.yaml` | Provisioning template catalog |
 | `AUDIT_LOG_FILE` | `/var/log/provmanager/audit.log` | Persistent audit log |
+| `AUTH_AUDIT_LOG_FILE` | empty | Optional HTTP-server authentication audit log displayed with application events |
 | `INSTALLER_ROOTS` | empty | Comma-separated approved roots for file-backed installer sources |
 | `TFTP_ROOT` | `/var/lib/tftpboot/efi/` | EFI/TFTP boot root |
 | `BOOT_OUTPUT_SUBDIR` | Empty | Optional relative directory beneath `TFTP_ROOT` for per-host GRUB files |
@@ -523,7 +524,7 @@ Controlled Ansible execution, including job review, submission, worker integrati
 
 ## Audit Log — `action=audit`
 
-- Only Application Admin and Application Auditor may browse the audit log.
+- Only Application Admin and Application Auditor may browse the audit log. Display successful and denied logons and explicit logoffs from the configured HTTP-server audit log alongside application events. Public support page requests do not create authentication events.
 - Display timestamp, actor, action, resource type/ID, outcome, and a concise sanitized description; allow filters for date, actor, action, resource, and success/failure.
 - Show newest first, with pagination and read-only detail views where appropriate.
 - The log shall be append-only under normal application operations, with timestamps in UTC and sufficient record identity to correlate a change to a user.
