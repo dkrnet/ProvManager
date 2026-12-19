@@ -718,8 +718,9 @@ and permission to replace files there if using the source editor.
 
 Choose the template type and an existing source file under that type's
 configured root. Select **No installer** to leave the optional catalog
-association unset. A reusable boot template gets its installer paths from
-the installer selected on the host. Enter optional and required variable names one per line. Declare each name once across both lists.
+association unset and reuse the template with any installer. If a selected
+template specifies an installer, it must match the host’s installer. Boot
+templates get their installer paths from the installer selected on the host. Enter optional and required variable names one per line. Declare each name once across both lists.
 Enter variable defaults as one `key=value` pair per line. For example, use
 `site_name=lab`, `mirror_count=2`, or `use_proxy=false`. Use double quotes
 to keep a value such as `"false"` as text. ProvManager saves the pairs as

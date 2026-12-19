@@ -274,6 +274,7 @@ Each catalog entry shall support `id`, `name`, `description`, `role_path`, optio
 ## Provisioning Templates (`TEMPLATES_FILE`)
 
 Each template record shall support `id`, `name`, `description`, `template_type`, `content_path` or managed content, optional `installer_id`, ordered `role_ids`, allowed variable names, enabled flag, and common metadata.
+Every template selected by a host that specifies an installer shall match the host’s installer. A template without an installer association may be used with any installer. Report mismatches as host validation errors, including on host save.
 
 - `template_type` shall distinguish `kickstart`, `boot`, `ansible`, and other explicitly supported renderer types.
 - Template bodies are source content, not Markdown descriptions; they must be displayed/edited as escaped plaintext with monospace formatting.
