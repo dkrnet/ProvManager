@@ -298,6 +298,7 @@ Ensure group enumeration covers a user's primary group and supplementary members
 - `template_preview` shall render a selected authorized host/template pair without file writes or execution.
 - Missing required variables, unsafe renderer expressions, unsupported types, duplicate output targets, and invalid references shall prevent staging/apply.
 - Template updates shall mark related generated artifacts stale without touching deployed files.
+- Verify that host validation rejects each selected template whose installer differs from the host’s installer, and accepts matching templates and templates with no installer association.
 
 # 15. Validation, Preview, and Generation
 

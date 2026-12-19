@@ -580,3 +580,30 @@ def test_installer_symlink_cannot_escape_configured_root(tmp_path: Path) -> None
     _catalog(Path(config.installers_file), "  - {id: installer-1, name: Escaped, source_type: tree, source_path: '" + str(link) + "'}\n")
     messages = [finding.message for finding in validate_catalogs(config)]
     assert "Installer source path is outside the approved installer roots." in messages
+
+
+def test_selected_templates_must_match_host_installer_when_specified(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _catalog(Path(config.installers_file), "  - {id: rh8, name: RH8}\n  - {id: rh9, name: RH9}\n")
+    _catalog(
+        Path(config.hosts_file),
+        "  - id: host\n    hostname: host.example\n    mac_addresses: ['02:00:00:00:00:01']\n"
+        "    installer_id: rh8\n    kickstart_template_id: ks\n    boot_template_id: boot\n",
+    )
+    source = Path(config.templates_root) / "source.cfg"
+    source.write_text("# template\n", encoding="utf-8")
+    for installer, expected in (
+        ("rh9", {"kickstart template", "boot template"}),
+        ("rh8", set()),
+        ("", set()),
+    ):
+        _catalog(
+            Path(config.templates_file),
+            f"  - {{id: ks, name: Kickstart, template_type: kickstart, content_path: '{source}', installer_id: '{installer}'}}\n"
+            f"  - {{id: boot, name: Boot, template_type: boot, content_path: '{source}', installer_id: '{installer}'}}\n",
+        )
+        findings = [item for item in validate_catalogs(config) if item.catalog == "hosts" and item.severity == "error"]
+        assert {item.message for item in findings} == {
+            f"The selected {label} specifies an installer that must match the host's installer."
+            for label in expected
+        }

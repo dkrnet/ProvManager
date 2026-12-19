@@ -1599,6 +1599,8 @@ def _validated_catalog_snapshot(config: Config, host_payload: Optional[bytes] = 
                 report("hosts", host, Finding("error", resource, "Referenced {} does not exist.".format(label)), field)
             elif HOST_TEMPLATE_TYPES.get(field) and index[reference].get("template_type") != HOST_TEMPLATE_TYPES[field]:
                 report("hosts", host, Finding("error", resource, f"Referenced {label} must have template_type: {HOST_TEMPLATE_TYPES[field]}."), field)
+            elif field in HOST_TEMPLATE_TYPES and index[reference].get("installer_id") not in (None, "", host.get("installer_id")):
+                report("hosts", host, Finding("error", resource, f"The selected {label} specifies an installer that must match the host's installer."), field)
             elif requires_dependencies and index[reference].get("enabled", True) is False:
                 report("hosts", host, Finding("error", resource, f"Referenced {label} is disabled."), field)
         role_ids = host.get("role_ids", [])
